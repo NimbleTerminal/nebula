@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nimbleterminal.dev/schemas/ntnodegraph/v1.schema.json",
+  "title": "ntnodegraph Specification v1",
+  "description": "Declarative node-graph topology, static parameters, capability declarations, and editor UI metadata. Contains no control flow or expressions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "nodes", "edges"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Specification format version."
+    },
+    "name": {
+      "$ref": "#/$defs/identifier",
+      "description": "Graph identifier."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional human- or LLM-readable summary of the graph."
+    },
+    "inlets": {
+      "type": "array",
+      "description": "Reserved boundary inlets for flatten-at-load reusable graph/ subgraphs.",
+      "items": { "$ref": "#/$defs/exposedPort" }
+    },
+    "outlets": {
+      "type": "array",
+      "description": "Reserved boundary outlets for flatten-at-load reusable graph/ subgraphs.",
+      "items": { "$ref": "#/$defs/exposedPort" }
+    },
+    "groups": {
+      "type": "object",
+      "description": "Editor-only visual node groupings; ignored by execution backends.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/group" }
+    },
+    "nodes": {
+      "type": "object",
+      "description": "Map of node instance IDs to node declarations.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/node" }
+    },
+    "edges": {
+      "type": "array",
+      "description": "Directed port-to-port connections from an outlet to an inlet.",
+      "items": { "$ref": "#/$defs/edge" }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "typeId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}/[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?@[1-9][0-9]*$",
+      "description": "Versioned node type identifier in namespace/name@major form."
+    },
+    "portRef": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+      "description": "Port reference in node.port form."
+    },
+    "dataType": {
+      "type": "string",
+      "pattern": "^(bytes|string|number|bool|json|any|(table|document|frame|texture|event)(<[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?>)?)$",
+      "description": "Port static data type with optional specialization parameter."
+    },
+    "capability": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(:[^\\s\u0000-\u001F\u007F]+)?$",
+      "description": "Host capability declaration in kind or kind:scope form."
+    },
+    "exposedPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "target"],
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "type": { "$ref": "#/$defs/dataType" },
+        "target": { "$ref": "#/$defs/portRef" },
+        "description": { "type": "string" }
+      }
+    },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string" },
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "collapsed": { "type": "boolean" },
+        "ui": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "width": { "type": "number", "minimum": 0 },
+            "height": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "$ref": "#/$defs/typeId" },
+        "capabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/capability" }
+        },
+        "params": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/identifier" }
+        },
+        "ui": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "label": { "type": "string" },
+            "collapsed": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "$ref": "#/$defs/portRef" },
+        "to": { "$ref": "#/$defs/portRef" },
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        }
+      }
+    }
+  }
+}

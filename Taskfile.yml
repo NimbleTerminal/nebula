@@ -1,0 +1,144 @@
+# nebula - Copyright (c) 2026 Neomantra Corp.
+version: '3'
+
+env:
+  GOWORK: 'off'
+  CGO_ENABLED: '0'
+  GIT_PAGER: 'cat'
+
+vars:
+  EXE: '{{if eq OS "windows"}}.exe{{end}}'
+  RACE: '{{if eq OS "darwin"}}-race{{end}}'
+  WASM_PKGS: ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec
+  GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+  GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
+
+tasks:
+  default:
+    desc: Build the library, CLI, and examples
+    cmds:
+      - task: build
+
+  list:
+    desc: List available tasks
+    cmds:
+      - task --list-all
+
+  ci:
+    desc: Run formatting, module, lint, vulnerability, test, vet, WASM, notices, build, and fuzz checks
+    cmds:
+      - task: fmt-check
+      - task: go-tidy-check
+      - task: go-verify
+      - task: lint
+      - task: vuln
+      - task: check
+      - task: build
+      - task: fuzz
+
+  fmt:
+    desc: Format Go source
+    cmds:
+      - go fmt ./...
+
+  fmt-check:
+    desc: Check Go formatting and whitespace without changing files
+    cmds:
+      - |
+        set -eu
+        files=$(gofmt -l .)
+        if [ -n "$files" ]; then
+          printf '%s\n' "$files"
+          exit 1
+        fi
+      - git --no-pager diff --check
+
+  go-tidy:
+    desc: Tidy Go module dependencies
+    cmds:
+      - go mod tidy
+
+  go-tidy-check:
+    desc: Check dependency files without changing them
+    cmds:
+      - go mod tidy -diff
+
+  go-verify:
+    desc: Verify downloaded dependencies
+    cmds:
+      - go mod verify
+
+  lint:
+    desc: Run golangci-lint (.golangci.yml)
+    cmds:
+      - go run {{.GOLANGCI_LINT}} run ./...
+
+  vuln:
+    desc: Check module against the Go vulnerability database (needs network)
+    cmds:
+      - go run {{.GOVULNCHECK}} ./...
+
+  fuzz:
+    desc: 'Fuzz untrusted spec and type parsers, DURATION each (default 5s)'
+    vars:
+      DURATION: '{{default "5s" .DURATION}}'
+      TARGETS: >-
+        ./internal/nodegraph:FuzzParseYAML
+        ./internal/nodegraph:FuzzParseJSON
+        ./internal/nodegraph:FuzzParseDataType
+        ./internal/nodegraph:FuzzParseTypeID
+    env:
+      NEBULA_FUZZ_DURATION: '{{.DURATION}}'
+    cmds:
+      - for: { var: TARGETS }
+        cmd: go test -mod=readonly -run='^$' -fuzz='^{{index (splitList ":" .ITEM) 1}}$' -fuzztime="$NEBULA_FUZZ_DURATION" -parallel=2 {{index (splitList ":" .ITEM) 0}}
+
+  build:
+    desc: Build all packages, bin/nebula, and milestone examples
+    cmds:
+      - go build -mod=readonly ./...
+      - go build -mod=readonly -o bin/nebula{{.EXE}} ./cmd/nebula
+      - go build -mod=readonly -o bin/m1-hn-spec{{.EXE}} ./examples/m1-hn-spec
+
+  test:
+    desc: Run the test suite under the race detector
+    cmds:
+      - go test {{.RACE}} -count=1 {{.CLI_ARGS}} ./...
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet -mod=readonly ./...
+
+  wasm:
+    desc: Compile packages for js/wasm (browser gate from Milestone 1)
+    env:
+      GOOS: js
+      GOARCH: wasm
+    cmds:
+      - go build {{.WASM_PKGS}}
+
+  notices:
+    desc: Regenerate THIRD_PARTY_NOTICES.md from the modules linked by cmd/nebula
+    cmds:
+      - go run ./internal/tools/notices > THIRD_PARTY_NOTICES.md
+
+  notices-check:
+    desc: Check generated notices without modifying tracked files
+    cmds:
+      - mkdir -p dist
+      - go run ./internal/tools/notices > dist/THIRD_PARTY_NOTICES.md
+      - cmp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
+
+  check:
+    desc: Vet, race tests, WASM compile gate, and dependency notices
+    cmds:
+      - task: vet
+      - task: test
+      - task: wasm
+      - task: notices-check
+
+  example-m1:
+    desc: Run the Milestone 1 Hacker News spec, validation, and diff example
+    cmds:
+      - go run ./examples/m1-hn-spec
