@@ -1,0 +1,62 @@
+version: 1
+name: hn-filtered-dual-surface
+description: Milestone 3 fourth-node test splicing a keyword filter and adding a truecolor raster image preview surface purely via spec edits.
+nodes:
+  filter:
+    type: transform/filter@1
+    params:
+      field: title
+      keyword: Go
+    ui: {x: 240, y: 120}
+  hn:
+    type: source/http@1
+    capabilities: ['net:hacker-news.firebaseio.com']
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui: {x: 40, y: 120}
+  matched_log:
+    type: surface/log@1
+    params:
+      prefix: matched_stories
+    ui: {x: 460, y: 20}
+  preview:
+    type: surface/image@1
+    params:
+      columns: 56
+      max_rows: 22
+      mode: halfblock
+      title: NT HTML Raster Preview
+    ui: {x: 920, y: 240}
+  raster:
+    type: surface/nthtml@1
+    params:
+      mode: raster
+      width: 520
+    ui: {x: 680, y: 240}
+  typeset:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 30
+      title: Hacker News — Filtered Stories
+    ui: {x: 460, y: 120}
+  view:
+    type: surface/nthtml@1
+    params:
+      columns: 84
+      mode: tty
+    ui: {x: 680, y: 80}
+edges:
+  - from: filter.count
+    to: matched_log.in
+  - from: filter.out
+    to: typeset.json
+  - from: hn.body
+    to: filter.in
+  - from: raster.frame
+    to: preview.frame
+    kind: frame
+  - from: typeset.document
+    to: raster.document
+  - from: typeset.document
+    to: view.document

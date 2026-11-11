@@ -12,8 +12,10 @@ func RegisterCore(cat *nebula.Catalog) error {
 	for _, desc := range []nebula.NodeDescriptor{
 		HTTPSourceDescriptor(),
 		TimerSourceDescriptor(),
+		FilterTransformDescriptor(),
 		HNTypesetterDescriptor(),
 		NTHTMLSurfaceDescriptor(),
+		ImageSurfaceDescriptor(),
 		LogSurfaceDescriptor(),
 	} {
 		if err := cat.Register(desc); err != nil {

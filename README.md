@@ -17,14 +17,16 @@ Requires Go 1.26.8+ and [Task](https://taskfile.dev).
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1 spec/diff example and Milestone 2 Hacker News runtime example
+# Run the Milestone 1–3 examples
 task example-m1
 task example-m2
+task example-m3
 
 # Inspect node catalog, validate, format, or run graph specs via the CLI
 ./bin/nebula catalog
-./bin/nebula validate examples/m2-hn-runtime/hn-frontpage.yaml
-./bin/nebula run --once --cap net:hacker-news.firebaseio.com examples/m2-hn-runtime/hn-frontpage.yaml
+./bin/nebula validate examples/m3-fourth-node/hn-filtered-dual-surface.yaml
+./bin/nebula diff examples/m2-hn-runtime/hn-frontpage.yaml examples/m3-fourth-node/hn-filtered-dual-surface.yaml
+./bin/nebula run --once --cap net:hn.algolia.com examples/m3-fourth-node/hn-algolia-live.yaml
 ./bin/nebula fmt examples/m2-hn-runtime/hn-frontpage.yaml
 ./bin/nebula schema
 
@@ -64,7 +66,7 @@ edges:
 
 - [x] **Milestone 1 — Spec and model:** `internal/nodegraph` types, YAML/JSON codecs, validator, Draft 2020-12 JSON Schema, headless edit & diff API, round-trip & fuzz tests (`examples/m1-hn-spec`, [design note](docs/design/2026-11-10-m1-nodegraph-spec-and-model.md)).
 - [x] **Milestone 2 — Nebula minimal runtime:** Native Go nodes (`source/http@1`, `source/timer@1`, `transform/hn-typesetter@1`, `surface/nthtml@1`, `surface/log@1`), hot/cold inlets, 60 Hz frame clock, `signal`/`frame`/`event` edges, fail-closed host capability & SSRF policy, Hacker News graph into `surface/nthtml` (`examples/m2-hn-runtime`, [design note](docs/design/2026-11-10-m2-nebula-minimal-runtime.md)).
-- [ ] **Milestone 3 — The fourth-node test:** Add an unplanned transform or second surface by editing only the spec.
+- [x] **Milestone 3 — The fourth-node test:** Spliced `transform/filter@1` and fanned out to a second visual surface (`surface/image@1` truecolor half-block preview) purely via spec edits with zero changes to `internal/nodegraph` or `nebula.Engine` (`examples/m3-fourth-node`, [design note](docs/design/2026-11-11-m3-fourth-node-test.md)).
 - [ ] **Milestone 4 — WASM hosting:** WASI node execution under Extism/wazero behind `NodeHost`, capability enforcement, call-overhead benchmark.
 - [ ] **Milestone 5 — Hot reload:** Live graph rewiring without restarting unaffected nodes.
 - [ ] **Milestone 6 — `ntnodegraph` editor:** Visual vector-surface node editor emitting spec edits to a live Nebula runtime.
