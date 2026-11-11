@@ -25,7 +25,7 @@ nodes:
     params:
       columns: 56
       max_rows: 22
-      mode: halfblock
+      mode: auto
       title: NT HTML Raster Preview
     ui: {x: 920, y: 240}
   raster:

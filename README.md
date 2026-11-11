@@ -11,7 +11,7 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 
 ## Quick Start
 
-Requires Go 1.26.8+ and [Task](https://taskfile.dev).
+Requires Go 1.26.8+ (`go.mod` pins `toolchain go1.27.4` for builds and `govulncheck`) and [Task](https://taskfile.dev).
 
 ```sh
 # Build library, bin/nebula CLI, and examples
@@ -66,7 +66,7 @@ edges:
 
 - [x] **Milestone 1 — Spec and model:** `internal/nodegraph` types, YAML/JSON codecs, validator, Draft 2020-12 JSON Schema, headless edit & diff API, round-trip & fuzz tests (`examples/m1-hn-spec`, [design note](docs/design/2026-11-10-m1-nodegraph-spec-and-model.md)).
 - [x] **Milestone 2 — Nebula minimal runtime:** Native Go nodes (`source/http@1`, `source/timer@1`, `transform/hn-typesetter@1`, `surface/nthtml@1`, `surface/log@1`), hot/cold inlets, 60 Hz frame clock, `signal`/`frame`/`event` edges, fail-closed host capability & SSRF policy, Hacker News graph into `surface/nthtml` (`examples/m2-hn-runtime`, [design note](docs/design/2026-11-10-m2-nebula-minimal-runtime.md)).
-- [x] **Milestone 3 — The fourth-node test:** Spliced `transform/filter@1` and fanned out to a second visual surface (`surface/image@1` truecolor half-block preview) purely via spec edits with zero changes to `internal/nodegraph` or `nebula.Engine` (`examples/m3-fourth-node`, [design note](docs/design/2026-11-11-m3-fourth-node-test.md)).
+- [x] **Milestone 3 — The fourth-node test:** Spliced `transform/filter@1` and fanned out to a second visual surface (`surface/image@1` backed by `ntpicture` Kitty graphics + half-block glyphs) purely via spec edits with zero scheduler/model changes (`examples/m3-fourth-node`, [design note](docs/design/2026-11-11-m3-fourth-node-test.md)).
 - [ ] **Milestone 4 — WASM hosting:** WASI node execution under Extism/wazero behind `NodeHost`, capability enforcement, call-overhead benchmark.
 - [ ] **Milestone 5 — Hot reload:** Live graph rewiring without restarting unaffected nodes.
 - [ ] **Milestone 6 — `ntnodegraph` editor:** Visual vector-surface node editor emitting spec edits to a live Nebula runtime.

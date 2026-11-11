@@ -252,7 +252,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 
 	outWriter := io.Discard
 	if opts.Output != nil {
-		outWriter = &syncWriter{w: opts.Output}
+		outWriter = wrapSyncWriter(opts.Output)
 	}
 
 	eng := &Engine{
@@ -1086,4 +1086,21 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.Write(p)
+}
+
+type fdSyncWriter struct {
+	syncWriter
+	fd uintptr
+}
+
+func (f *fdSyncWriter) Fd() uintptr { return f.fd }
+
+func wrapSyncWriter(w io.Writer) io.Writer {
+	if fw, ok := w.(interface{ Fd() uintptr }); ok {
+		return &fdSyncWriter{
+			syncWriter: syncWriter{w: w},
+			fd:         fw.Fd(),
+		}
+	}
+	return &syncWriter{w: w}
 }

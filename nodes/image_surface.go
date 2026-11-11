@@ -7,10 +7,14 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/charmbracelet/x/term"
+	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/nodegraph"
@@ -19,16 +23,21 @@ import (
 // ImageSurfaceID is the node type identifier for the terminal raster image surface.
 var ImageSurfaceID = nodegraph.MustParseTypeID("surface/image@1")
 
+// maxImageSurfacePixels caps the source frame area accepted by surface/image@1
+// (matching ntpicture.MaxImagePixels = 32 Mi pixels).
+const maxImageSurfacePixels = int64(ntpicture.MaxImagePixels)
+
 // ImageSurfaceDescriptor returns the NodeDescriptor for surface/image@1.
 //
 // surface/image@1 is FrameBound: incoming frames on its hot "frame" inlet
-// coalesce to the global 60 Hz frame clock and downsample to truecolor ANSI
-// Unicode half-block cells, while cold inlet "columns" adjusts output width.
+// coalesce to the global 60 Hz frame clock and render through ntpicture
+// (Kitty graphics when supported by the terminal, colored half-block glyphs
+// elsewhere), while cold inlet "columns" adjusts output width.
 func ImageSurfaceDescriptor() nebula.NodeDescriptor {
 	return nebula.NodeDescriptor{
 		TypeDef: nodegraph.TypeDef{
 			ID:          ImageSurfaceID,
-			Description: "Renders CPU image frames as truecolor ANSI Unicode half-block graphics.",
+			Description: "Renders CPU image frames to the terminal via ntpicture (Kitty graphics or half-block glyphs).",
 			Inlets: []nodegraph.PortDef{
 				{Name: "frame", Type: nodegraph.TypeFrame, Required: true, Description: "Image frame to display (hot)."},
 				{Name: "columns", Type: nodegraph.TypeNumber, Description: "Terminal cell width override 8..240 (cold)."},
@@ -40,9 +49,9 @@ func ImageSurfaceDescriptor() nebula.NodeDescriptor {
 				{
 					Name:        "mode",
 					Type:        nodegraph.ParamString,
-					Default:     "halfblock",
-					Enum:        []string{"halfblock", "discard"},
-					Description: "Surface output backend: halfblock (truecolor Unicode ▄ cells) or discard.",
+					Default:     "auto",
+					Enum:        []string{"auto", "kitty", "glyph", "halfblock", "discard"},
+					Description: "Surface output mode: auto (Kitty graphics when supported, else half-block glyphs), kitty, glyph/halfblock, or discard.",
 				},
 				{
 					Name:        "columns",
@@ -64,7 +73,7 @@ func ImageSurfaceDescriptor() nebula.NodeDescriptor {
 					Name:        "title",
 					Type:        nodegraph.ParamString,
 					Default:     "",
-					Description: "Optional single-line caption printed above half-block output.",
+					Description: "Optional single-line caption printed above rendered output.",
 				},
 			},
 			Backends: []string{nebula.BackendName},
@@ -75,7 +84,7 @@ func ImageSurfaceDescriptor() nebula.NodeDescriptor {
 }
 
 // ImageSurface is the concrete runtime instance for surface/image@1, exposing
-// thread-safe snapshots of the latest rendered frame and ANSI half-block text.
+// thread-safe snapshots of the latest rendered frame and terminal output string.
 type ImageSurface struct {
 	host       nebula.HostServices
 	mode       string
@@ -90,9 +99,9 @@ type ImageSurface struct {
 }
 
 func newImageSurfaceNode(init nebula.NodeInit) (nebula.Node, error) {
-	mode := init.Params.String("mode", "halfblock")
+	mode := init.Params.String("mode", "auto")
 	switch mode {
-	case "halfblock", "discard":
+	case "auto", "kitty", "glyph", "halfblock", "discard":
 	default:
 		return nil, fmt.Errorf("%w: unsupported mode %q", nodegraph.ErrInvalidParam, mode)
 	}
@@ -136,6 +145,9 @@ func (s *ImageSurface) OnFrame(
 	if frm.Format() != "" && frm.Format() != "rgba8" {
 		return fmt.Errorf("%w: surface/image unsupported frame format %q", nebula.ErrInvalidValue, frm.Format())
 	}
+	if err := validateImageSurfaceDimensions(frm.Width(), frm.Height()); err != nil {
+		return err
+	}
 
 	cols := s.defaultCol
 	if cv, ok := state.Get("columns"); ok {
@@ -146,12 +158,22 @@ func (s *ImageSurface) OnFrame(
 	}
 
 	var ansiText string
-	if s.mode == "halfblock" {
+	if s.mode != "discard" {
 		img := frm.RGBA()
 		if img == nil {
 			return fmt.Errorf("%w: surface/image received empty RGBA buffer", nebula.ErrInvalidValue)
 		}
-		ansiText = renderHalfBlockANSI(img, cols, s.maxRows, s.title)
+
+		rendered, err := renderWithNTPicture(img, s.mode, s.host.Output(), cols, s.maxRows)
+		if err != nil {
+			return fmt.Errorf("ntpicture render: %w", err)
+		}
+
+		if s.title != "" {
+			ansiText = fmt.Sprintf("%s (%dx%d)\n%s", s.title, frm.Width(), frm.Height(), rendered)
+		} else {
+			ansiText = rendered
+		}
 		if _, err := fmt.Fprintln(s.host.Output(), ansiText); err != nil {
 			return fmt.Errorf("image surface output write: %w", err)
 		}
@@ -189,11 +211,50 @@ func (s *ImageSurface) LastFrame() *nebula.Frame {
 	return s.lastFrame
 }
 
-// LastANSI returns the most recently rendered truecolor half-block string (in "halfblock" mode).
+// LastANSI returns the most recently rendered terminal output string (Kitty APC+grid or half-block glyphs).
 func (s *ImageSurface) LastANSI() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.lastANSI
+}
+
+func renderWithNTPicture(img image.Image, mode string, out io.Writer, cols, maxRows int) (string, error) {
+	var renderMode ntpicture.RenderMode
+	switch mode {
+	case "kitty":
+		renderMode = ntpicture.RenderKitty
+	case "glyph", "halfblock":
+		renderMode = ntpicture.RenderGlyph
+	default: // "auto"
+		renderMode = ntpicture.RenderAuto
+	}
+
+	opts := ntpicture.RenderOptions{
+		MaxWidth:  cols,
+		MaxHeight: maxRows,
+		Fit:       ntpicture.FitContain,
+		Mode:      renderMode,
+		Output:    out,
+	}
+
+	if isTerminalWriter(out) {
+		rendered, _, err := ntpicture.Render(img, opts)
+		return rendered, err
+	}
+
+	// Non-terminal writers (bytes.Buffer, pipes, files, WASM) go through
+	// ntpicture.Print into an in-memory builder so ntpicture never opens /dev/tty
+	// and uses deterministic 8x16 cell geometry.
+	var sb strings.Builder
+	if err := ntpicture.Print(&sb, img, opts); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(sb.String(), "\n"), nil
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	fw, ok := w.(interface{ Fd() uintptr })
+	return ok && term.IsTerminal(fw.Fd())
 }
 
 func sanitizeSingleLineTitle(raw string) string {
@@ -208,83 +269,18 @@ func sanitizeSingleLineTitle(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func renderHalfBlockANSI(img *image.RGBA, maxCols, maxRows int, title string) string {
-	bounds := img.Bounds()
-	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= 0 || srcH <= 0 {
-		return ""
+func validateImageSurfaceDimensions(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("%w: surface/image non-positive frame dimensions %dx%d", nebula.ErrInvalidValue, w, h)
 	}
-
-	dstW := maxCols
-	dstH := max(2, int(math.Round(float64(srcH)*float64(dstW)/float64(srcW))))
-	if dstH%2 != 0 {
-		dstH++
+	if int64(w)*int64(h) > maxImageSurfacePixels {
+		return fmt.Errorf(
+			"%w: surface/image frame %dx%d exceeds max %d pixels",
+			nebula.ErrInvalidValue,
+			w,
+			h,
+			maxImageSurfacePixels,
+		)
 	}
-	maxPixH := maxRows * 2
-	if dstH > maxPixH {
-		dstH = maxPixH
-		dstW = max(2, min(maxCols, int(math.Round(float64(srcW)*float64(dstH)/float64(srcH)))))
-	}
-
-	cellRows := dstH / 2
-	var sb strings.Builder
-	sb.Grow(cellRows * dstW * 38)
-
-	if title != "" {
-		fmt.Fprintf(&sb, "%s (%dx%d -> %dx%d cells)\n", title, srcW, srcH, dstW, cellRows)
-	}
-
-	for row := range cellRows {
-		if row > 0 {
-			sb.WriteByte('\n')
-		}
-		yTop := row * 2
-		yBot := yTop + 1
-		for x := range dstW {
-			tr, tg, tb := sampleBoxRGB(img, x, yTop, dstW, dstH)
-			br, bg, bb := sampleBoxRGB(img, x, yBot, dstW, dstH)
-			fmt.Fprintf(&sb, "\x1b[48;2;%d;%d;%dm\x1b[38;2;%d;%d;%dm▄", tr, tg, tb, br, bg, bb)
-		}
-		sb.WriteString("\x1b[0m")
-	}
-	return sb.String()
-}
-
-// sampleBoxRGB area-averages the source rectangle mapping to destination pixel
-// (dstX, dstY) and composites premultiplied RGBA8 over a dark (#111111) matte.
-func sampleBoxRGB(img *image.RGBA, dstX, dstY, dstW, dstH int) (uint8, uint8, uint8) {
-	b := img.Bounds()
-	srcW, srcH := b.Dx(), b.Dy()
-
-	x0 := dstX * srcW / dstW
-	x1 := max(x0+1, (dstX+1)*srcW/dstW)
-	x1 = min(x1, srcW)
-
-	y0 := dstY * srcH / dstH
-	y1 := max(y0+1, (dstY+1)*srcH/dstH)
-	y1 = min(y1, srcH)
-
-	var sumR, sumG, sumB, count uint64
-	const matte = 17
-	for y := y0; y < y1; y++ {
-		rowOff := img.PixOffset(b.Min.X+x0, b.Min.Y+y)
-		for x := x0; x < x1; x++ {
-			p := img.Pix[rowOff : rowOff+4 : rowOff+4]
-			r, g, bl, a := uint64(p[0]), uint64(p[1]), uint64(p[2]), uint64(p[3])
-			invA := 255 - a
-			cr := min(255, r+(matte*invA+127)/255)
-			cg := min(255, g+(matte*invA+127)/255)
-			cb := min(255, bl+(matte*invA+127)/255)
-			sumR += cr
-			sumG += cg
-			sumB += cb
-			count++
-			rowOff += 4
-		}
-	}
-	if count == 0 {
-		return 0, 0, 0
-	}
-	half := count / 2
-	return uint8((sumR + half) / count), uint8((sumG + half) / count), uint8((sumB + half) / count)
+	return nil
 }

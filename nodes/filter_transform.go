@@ -167,22 +167,18 @@ func (n *filterTransformNode) filterPayload(ctx context.Context, raw []byte, key
 	case '[':
 		var elems []json.RawMessage
 		if err := json.Unmarshal(trimmed, &elems); err != nil {
-			return nil, 0, 0, fmt.Errorf("%w: filter: invalid JSON array: %v", nebula.ErrInvalidValue, err)
+			return nil, 0, 0, fmt.Errorf("%w: filter: invalid JSON array", nebula.ErrInvalidValue)
 		}
 		kept, err := n.filterRawElements(ctx, elems, keyword)
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		encoded, err := marshalRawArray(kept)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		return encoded, len(kept), len(elems), nil
+		return spliceRawArray(kept), len(kept), len(elems), nil
 
 	case '{':
 		var env map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &env); err != nil {
-			return nil, 0, 0, fmt.Errorf("%w: filter: invalid JSON object: %v", nebula.ErrInvalidValue, err)
+			return nil, 0, 0, fmt.Errorf("%w: filter: invalid JSON object", nebula.ErrInvalidValue)
 		}
 		targetKey, err := resolveEnvelopeArrayKey(env, n.arrayField)
 		if err != nil {
@@ -191,17 +187,13 @@ func (n *filterTransformNode) filterPayload(ctx context.Context, raw []byte, key
 
 		var elems []json.RawMessage
 		if err := json.Unmarshal(env[targetKey], &elems); err != nil {
-			return nil, 0, 0, fmt.Errorf("%w: filter: field %q is not a JSON array: %v", nebula.ErrInvalidValue, targetKey, err)
+			return nil, 0, 0, fmt.Errorf("%w: filter: field %q is not a JSON array", nebula.ErrInvalidValue, targetKey)
 		}
 		kept, err := n.filterRawElements(ctx, elems, keyword)
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		encodedArr, err := marshalRawArray(kept)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		env[targetKey] = json.RawMessage(encodedArr)
+		env[targetKey] = json.RawMessage(spliceRawArray(kept))
 
 		encodedObj, err := marshalDeterministicObject(env)
 		if err != nil {
@@ -328,17 +320,17 @@ func containsKeyword(haystack, needle string, caseSensitive bool) bool {
 	return strings.Contains(strings.ToLower(haystack), needle)
 }
 
-func marshalRawArray(elems []json.RawMessage) ([]byte, error) {
-	if elems == nil {
-		elems = []json.RawMessage{}
-	}
+func spliceRawArray(elems []json.RawMessage) []byte {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(elems); err != nil {
-		return nil, err
+	buf.WriteByte('[')
+	for i, raw := range elems {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(bytes.TrimSpace(raw))
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	buf.WriteByte(']')
+	return buf.Bytes()
 }
 
 func marshalDeterministicObject(env map[string]json.RawMessage) ([]byte, error) {
@@ -357,12 +349,7 @@ func marshalDeterministicObject(env map[string]json.RawMessage) ([]byte, error) 
 		}
 		buf.Write(bytes.TrimSuffix(keyBuf.Bytes(), []byte("\n")))
 		buf.WriteByte(':')
-
-		var valBuf bytes.Buffer
-		if err := json.Compact(&valBuf, env[k]); err != nil {
-			return nil, err
-		}
-		buf.Write(valBuf.Bytes())
+		buf.Write(bytes.TrimSpace(env[k]))
 	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil

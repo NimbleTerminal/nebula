@@ -7,11 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"unicode/utf8"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 )
 
 func FuzzHNTypesetter(f *testing.F) {
@@ -41,11 +41,11 @@ func FuzzHNTypesetter(f *testing.F) {
 }
 
 func FuzzFilterTransform(f *testing.F) {
-	f.Add([]byte(`[{"id":1,"title":"Go and WASM","by":"alice"},{"id":2,"title":"Rust GPU","by":"bob"}]`), "go", "title", false, false)
-	f.Add([]byte(`{"hits":[{"title":"NimbleTerminal","tags":["tui","go"]}],"nbHits":1}`), "tui", "tags", false, false)
+	f.Add([]byte(`[{"id": 9007199254740993, "title": "Go <3 WASM", "by": "alice"}, {"id": 2, "title": "Rust GPU", "by": "bob"}]`), "go", "title", false, false)
+	f.Add([]byte(`{"z_page": 0, "hits": [{"title": "NimbleTerminal", "tags": ["tui", "go"]}], "a_nbHits": 1}`), "tui", "tags", false, false)
 	f.Add([]byte(`[43910101, 43910042, 43909918]`), "101", "", true, true)
 	f.Add([]byte(`[]`), "", "", false, false)
-	f.Add([]byte(`{"stories":[]}`), "x", "meta.topic", true, false)
+	f.Add([]byte(`{"stories": []}`), "x", "meta.topic", true, false)
 
 	f.Fuzz(func(t *testing.T, data []byte, keyword, field string, caseSensitive, invert bool) {
 		if len(data) > 64<<10 || len(keyword) > 256 || len(field) > 128 {
@@ -81,7 +81,7 @@ func FuzzFilterTransform(f *testing.F) {
 			t.Fatalf("invalid filter counts kept=%d total=%d", kept1, total1)
 		}
 
-		// Verify byte-for-byte determinism across repeated evaluations.
+		// 1. Verify byte-for-byte determinism across repeated evaluations.
 		out2, kept2, total2, err2 := fn.filterPayload(context.Background(), data, keyword)
 		if err2 != nil {
 			t.Fatalf("second filterPayload failed: %v", err2)
@@ -89,6 +89,113 @@ func FuzzFilterTransform(f *testing.F) {
 		if kept1 != kept2 || total1 != total2 || !bytes.Equal(out1, out2) {
 			t.Fatalf("non-deterministic output:\n1: %s\n2: %s", out1, out2)
 		}
-		_ = nodegraph.TypeJSON
+
+		// 2. Verify sorted top-level envelope keys and byte-verbatim kept elements.
+		trimmed := bytes.TrimSpace(data)
+		switch trimmed[0] {
+		case '[':
+			var inElems, outElems []json.RawMessage
+			if err := json.Unmarshal(trimmed, &inElems); err != nil {
+				t.Fatalf("unmarshal input array: %v", err)
+			}
+			if err := json.Unmarshal(out1, &outElems); err != nil {
+				t.Fatalf("unmarshal output array: %v", err)
+			}
+			if len(outElems) != kept1 || len(inElems) != total1 {
+				t.Fatalf("count mismatch: len(out)=%d kept=%d len(in)=%d total=%d", len(outElems), kept1, len(inElems), total1)
+			}
+			if !isVerbatimSubsequence(outElems, inElems) {
+				t.Fatalf("output elements are not a byte-verbatim subsequence of input:\nin:  %s\nout: %s", trimmed, out1)
+			}
+
+		case '{':
+			topKeys, err := readTopLevelObjectKeys(out1)
+			if err != nil {
+				t.Fatalf("readTopLevelObjectKeys: %v", err)
+			}
+			if !slices.IsSorted(topKeys) {
+				t.Fatalf("envelope keys are not sorted in wire order: %v", topKeys)
+			}
+			var inEnv, outEnv map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &inEnv); err != nil {
+				t.Fatalf("unmarshal input object: %v", err)
+			}
+			if err := json.Unmarshal(out1, &outEnv); err != nil {
+				t.Fatalf("unmarshal output object: %v", err)
+			}
+			targetKey, err := resolveEnvelopeArrayKey(inEnv, fn.arrayField)
+			if err != nil {
+				t.Fatalf("resolveEnvelopeArrayKey: %v", err)
+			}
+			var inElems, outElems []json.RawMessage
+			if err := json.Unmarshal(inEnv[targetKey], &inElems); err != nil {
+				t.Fatalf("unmarshal input envelope array: %v", err)
+			}
+			if err := json.Unmarshal(outEnv[targetKey], &outElems); err != nil {
+				t.Fatalf("unmarshal output envelope array: %v", err)
+			}
+			if !isVerbatimSubsequence(outElems, inElems) {
+				t.Fatalf("envelope output elements are not byte-verbatim:\nin:  %s\nout: %s", inEnv[targetKey], outEnv[targetKey])
+			}
+			for k, inRaw := range inEnv {
+				if k == targetKey {
+					continue
+				}
+				if !bytes.Equal(bytes.TrimSpace(outEnv[k]), bytes.TrimSpace(inRaw)) {
+					t.Fatalf("sibling envelope field %q was mutated:\nin:  %s\nout: %s", k, inRaw, outEnv[k])
+				}
+			}
+		}
 	})
+}
+
+func isVerbatimSubsequence(kept, original []json.RawMessage) bool {
+	if len(kept) == 0 {
+		return true
+	}
+	j := 0
+	for _, k := range kept {
+		want := bytes.TrimSpace(k)
+		found := false
+		for j < len(original) {
+			cand := bytes.TrimSpace(original[j])
+			j++
+			if bytes.Equal(want, cand) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func readTopLevelObjectKeys(raw []byte) ([]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, err
+	}
+	var keys []string
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k, ok := kt.(string)
+		if !ok {
+			return nil, err
+		}
+		keys = append(keys, k)
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil, err
+		}
+	}
+	return keys, nil
 }

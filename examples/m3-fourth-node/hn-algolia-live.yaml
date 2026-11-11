@@ -25,7 +25,7 @@ nodes:
     params:
       columns: 60
       max_rows: 24
-      mode: halfblock
+      mode: auto
       title: Live HN Raster Thumbnail
     ui: {x: 920, y: 240}
   raster:

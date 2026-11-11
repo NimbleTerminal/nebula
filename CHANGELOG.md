@@ -5,9 +5,11 @@ All notable changes to `nebula` and `internal/nodegraph` are documented in this 
 ## [Unreleased]
 
 ### Added (2026-11-11 — Milestone 3: The Fourth-Node Test)
-- `nodes`: `transform/filter@1` JSON array and story/hit envelope substring filter (hot `in` inlet, cold `keyword` inlet, nested `field` path lookup, `case_sensitive` / `invert` controls, verbatim `json.RawMessage` preservation, and deterministic sorted envelope serialization) plus `FuzzFilterTransform`.
-- `nodes`: `surface/image@1` frame-bound terminal raster preview surface rendering `frame<rgba8>` inputs as box-downsampled truecolor ANSI Unicode half-block (`▄`) graphics with cold `columns` resize support.
-- `examples/m3-fourth-node`: runnable fourth-node demonstration (`hn-filtered-dual-surface.yaml` and `hn-algolia-live.yaml`) splicing `transform/filter@1` and fanning out to `surface/log@1`, `surface/nthtml@1` (TTY), and `surface/nthtml@1` (raster) -> `surface/image@1` (half-block preview) with zero modifications to `internal/nodegraph` or `nebula.Engine`.
+- `nodes`: `transform/filter@1` JSON array and story/hit envelope substring filter (hot `in` inlet, cold `keyword` inlet, nested `field` path lookup, `case_sensitive` / `invert` controls, byte-verbatim `json.RawMessage` splicing, and deterministic sorted envelope serialization) plus `FuzzFilterTransform`.
+- `nodes`: `surface/image@1` frame-bound terminal raster preview surface backed by `nimbleterminal.dev/ntpicture` (`v0.2.0`), rendering `frame<rgba8>` inputs via Kitty graphics where supported with truecolor half-block (`▄`) glyph fallback (`mode: auto | kitty | glyph | halfblock | discard`) and cold `columns` resize support.
+- `nebula`: `HostServices.Output()` preserves `Fd() uintptr` when wrapping `*os.File` so terminal-aware surfaces (`ntpicture`) detect interactive TTYs while keeping buffers, pipes, and redirected files non-interactive.
+- `examples/m3-fourth-node`: runnable fourth-node demonstration (`hn-filtered-dual-surface.yaml` and `hn-algolia-live.yaml`) splicing `transform/filter@1` and fanning out to `surface/log@1`, `surface/nthtml@1` (TTY), and `surface/nthtml@1` (raster) -> `surface/image@1` (`ntpicture` preview) with zero modifications to `internal/nodegraph` or Nebula's routing/scheduler semantics.
+- `go.mod`: pin `toolchain go1.27.4` (retaining `go 1.26.8` module minimum) to pick up the `net/http` `GO-2026-6859` standard library fix.
 
 ### Added (2026-11-10 — Milestone 2: Nebula Minimal Runtime)
 - `nebula`: push-based, frame-synchronous `Engine`, `Catalog`, `NodeDescriptor`, `Clock` (`TickerClock` at default 60 Hz and deterministic `ManualClock`), immutable `Value` + edge boundary `CoerceValue`, Max/MSP hot/cold inlets (leftmost hot by default), `signal`/`frame`/`event` routing (`frame` coalescing + feedback cycle breaking), and node error/panic fault isolation.
