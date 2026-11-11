@@ -27,13 +27,9 @@ var (
 	ErrGPUUnavailable = errors.New("nebula: GPU texture bridge unavailable")
 )
 
-// Document is an immutable constrained HTML/CSS typeset document payload
-// matching nodegraph's "document" base type.
-//
-// Storing constrained HTML/CSS bytes as the canonical wire representation
-// allows both native Go nodes and future WASI/Extism nodes to produce identical
-// documents without sharing Go pointers across linear memory, while caching the
-// parsed nthtml Document lazily in-process.
+// Document is an immutable constrained UTF-8 HTML/CSS document payload
+// matching nodegraph's "document" base type. Parse caches the parsed nthtml
+// Document tree on first use.
 type Document struct {
 	title string
 	html  []byte

@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -183,5 +185,52 @@ func TestForbiddenIPRangesAndIPv6Transitions(t *testing.T) {
 		if isForbiddenIP(ip) {
 			t.Errorf("expected public IP %s to be allowed", s)
 		}
+	}
+}
+
+func TestRedirectHopCapExactFive(t *testing.T) {
+	makeFetcher := func(totalRedirects int) *scopedHTTPFetcher {
+		p := Policy{
+			Grants: []nodegraph.Capability{nodegraph.MustParseCapability("net:api.example.com")},
+			HTTPTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				stepStr := strings.TrimPrefix(req.URL.Path, "/hop/")
+				step, err := strconv.Atoi(stepStr)
+				if err != nil {
+					return nil, err
+				}
+				if step < totalRedirects {
+					hdr := make(http.Header)
+					hdr.Set("Location", fmt.Sprintf("https://api.example.com/hop/%d", step+1))
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+						Header:     hdr,
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("done")),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		}
+		return newScopedHTTPFetcher(
+			"n",
+			[]nodegraph.Capability{nodegraph.MustParseCapability("net:api.example.com")},
+			p,
+		)
+	}
+
+	// 5 redirect hops (6 requests total) must succeed.
+	resp, err := makeFetcher(5).Fetch(context.Background(), http.MethodGet, "https://api.example.com/hop/0")
+	if err != nil || resp.StatusCode != http.StatusOK || string(resp.Body) != "done" {
+		t.Fatalf("5 redirects failed: resp=%+v err=%v", resp, err)
+	}
+
+	// 6 redirect hops must fail closed with ErrNetworkBlocked ("exceeded 5 redirects").
+	if _, err := makeFetcher(6).Fetch(context.Background(), http.MethodGet, "https://api.example.com/hop/0"); !errors.Is(err, ErrNetworkBlocked) {
+		t.Fatalf("6 redirects = %v, want ErrNetworkBlocked", err)
 	}
 }

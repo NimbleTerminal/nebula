@@ -18,6 +18,7 @@ import (
 const (
 	defaultIngressBuffer   = 256
 	defaultMaxStepsPerWave = 65536
+	maxPendingAsyncDiags   = 4096
 )
 
 // Sentinel errors returned by Engine lifecycle operations.
@@ -88,9 +89,14 @@ type EngineOptions struct {
 	StopAfterFirstRender bool
 
 	// OnDiagnostic receives structured runtime diagnostics.
+	// Invoked synchronously on the Engine coordinator goroutine; callbacks may
+	// mutate caller-owned state without locks and must not block on re-entrant
+	// Engine.Inject, Engine.Barrier, or ManualClock.Advance calls.
 	OnDiagnostic func(Diagnostic)
 
 	// OnRender receives completed FrameRenderEvents from surface nodes.
+	// Invoked synchronously on the Engine coordinator goroutine; callbacks must
+	// not block on re-entrant Engine or ManualClock calls.
 	OnRender func(FrameRenderEvent)
 
 	// TextureBridge optionally provides CPU<->GPU frame/texture conversions.
@@ -115,18 +121,19 @@ type frameSlot struct {
 }
 
 type nodeRuntime struct {
-	id         string
-	desc       NodeDescriptor
-	instance   Node
-	sourceNode SourceNode
-	inputNode  InputNode
-	frameNode  FrameNode
-	outlets    map[string]nodegraph.DataType
-	inlets     map[string]Value
-	dirty      bool
-	rendered   bool
-	faulted    bool
-	closed     bool
+	id           string
+	desc         NodeDescriptor
+	instance     Node
+	sourceNode   SourceNode
+	inputNode    InputNode
+	frameNode    FrameNode
+	outlets      map[string]nodegraph.DataType
+	inlets       map[string]Value
+	sourceActive bool
+	dirty        bool
+	rendered     bool
+	faulted      bool
+	closed       bool
 }
 
 func (nr *nodeRuntime) inletsSnapshot() InletState {
@@ -162,6 +169,12 @@ type signalDelivery struct {
 	val    Value
 }
 
+type sourceExitEvent struct {
+	nodeID   string
+	err      error
+	panicked bool
+}
+
 // Engine executes a validated nodegraph.Spec in Nebula's push-based,
 // frame-synchronous runtime model.
 type Engine struct {
@@ -177,12 +190,16 @@ type Engine struct {
 	frameMailbox        []frameSlot
 	reachableFrameNodes map[string]bool
 
-	ingressCh chan asyncEmission
-	injectCh  chan injectReq
-	barrierCh chan chan struct{}
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	started   atomic.Bool
+	ingressCh    chan asyncEmission
+	sourceExitCh chan sourceExitEvent
+	injectCh     chan injectReq
+	barrierCh    chan chan struct{}
+	diagNotifyCh chan struct{}
+	diagMu       sync.Mutex
+	pendingDiags []Diagnostic
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	started      atomic.Bool
 
 	framesCount         atomic.Uint64
 	emittedCount        atomic.Uint64
@@ -248,8 +265,10 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		topoOrder:        append([]string(nil), report.TopologicalOrder...),
 		outgoingByOutlet: make(map[nodegraph.PortRef][]int),
 		ingressCh:        make(chan asyncEmission, opts.IngressBuffer),
+		sourceExitCh:     make(chan sourceExitEvent, max(1, len(spec.Nodes))),
 		injectCh:         make(chan injectReq),
 		barrierCh:        make(chan chan struct{}),
+		diagNotifyCh:     make(chan struct{}, 1),
 		stopCh:           make(chan struct{}),
 	}
 
@@ -474,6 +493,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		if nr.sourceNode == nil {
 			continue
 		}
+		nr.sourceActive = true
 		sourceCount++
 		sourceWG.Add(1)
 		em := &asyncEmitter{eng: e, nr: nr}
@@ -507,36 +527,44 @@ loop:
 		case <-sourcesDoneCh:
 			sourcesExited = true
 			sourcesDoneCh = nil
-			// Drain any final async emissions placed onto ingressCh right before exit.
-			e.drainIngressNonBlocking(runCtx)
+			e.drainPendingAsync(runCtx)
 			if e.shouldAutoStop(sourcesExited) {
 				break loop
 			}
 
+		case ev := <-e.sourceExitCh:
+			e.handleSourceExit(ev)
+
+		case <-e.diagNotifyCh:
+			e.flushAsyncDiags()
+
 		case req := <-e.injectCh:
 			err := e.processEmissionWave(runCtx, req.em)
+			e.flushAsyncDiags()
 			req.resp <- err
 
 		case em := <-e.ingressCh:
 			_ = e.processEmissionWave(runCtx, em)
+			e.flushAsyncDiags()
 
 		case ack := <-e.barrierCh:
-			e.drainIngressNonBlocking(runCtx)
+			e.drainPendingAsync(runCtx)
 			close(ack)
 
 		case tick, ok := <-tickCh:
 			if !ok {
 				break loop
 			}
-			// Process any pending async emissions that arrived before the tick.
-			e.drainIngressNonBlocking(runCtx)
+			e.drainPendingAsync(runCtx)
 			e.processFrameTick(runCtx, tick)
+			e.flushAsyncDiags()
 		}
 	}
 
 	cancelRun()
 	e.Stop()
 	sourceWG.Wait()
+	e.drainExitsAndDiags()
 
 	// Close all remaining nodes in reverse topological order.
 	for i := len(e.topoOrder) - 1; i >= 0; i-- {
@@ -553,15 +581,26 @@ func (e *Engine) shouldAutoStop(sourcesExited bool) bool {
 		return false
 	}
 	if len(e.reachableFrameNodes) > 0 {
-		allRendered := true
+		allSettled := true
+		var liveReachable map[string]bool
 		for id := range e.reachableFrameNodes {
 			nr := e.nodes[id]
-			if nr != nil && !nr.rendered && !nr.faulted {
-				allRendered = false
+			if nr == nil || nr.rendered || nr.faulted {
+				continue
+			}
+			if e.hasPendingFrameWork() {
+				allSettled = false
+				break
+			}
+			if liveReachable == nil {
+				liveReachable = e.computeLiveSourceReachability()
+			}
+			if liveReachable[id] {
+				allSettled = false
 				break
 			}
 		}
-		if allRendered {
+		if allSettled {
 			return true
 		}
 		if sourcesExited && !e.hasPendingFrameWork() {
@@ -572,8 +611,36 @@ func (e *Engine) shouldAutoStop(sourcesExited bool) bool {
 	return sourcesExited
 }
 
+func (e *Engine) computeLiveSourceReachability() map[string]bool {
+	visited := make(map[string]bool, len(e.nodes))
+	var queue []string
+	for _, id := range e.topoOrder {
+		nr := e.nodes[id]
+		if nr != nil && nr.sourceActive && !nr.faulted {
+			visited[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, re := range e.edges {
+			if re.from.Node != cur {
+				continue
+			}
+			next := e.nodes[re.to.Node]
+			if next == nil || next.faulted || visited[next.id] {
+				continue
+			}
+			visited[next.id] = true
+			queue = append(queue, next.id)
+		}
+	}
+	return visited
+}
+
 func (e *Engine) hasPendingFrameWork() bool {
-	if len(e.ingressCh) > 0 {
+	if len(e.ingressCh) > 0 || len(e.sourceExitCh) > 0 {
 		return true
 	}
 	for i := range e.frameMailbox {
@@ -589,29 +656,92 @@ func (e *Engine) hasPendingFrameWork() bool {
 	return false
 }
 
-func (e *Engine) drainIngressNonBlocking(ctx context.Context) {
+func (e *Engine) drainPendingAsync(ctx context.Context) {
 	for {
-		select {
-		case em := <-e.ingressCh:
-			_ = e.processEmissionWave(ctx, em)
-		default:
+		progressed := false
+		for {
+			select {
+			case em := <-e.ingressCh:
+				_ = e.processEmissionWave(ctx, em)
+				progressed = true
+			default:
+				goto drainedIngress
+			}
+		}
+	drainedIngress:
+		for {
+			select {
+			case ev := <-e.sourceExitCh:
+				e.handleSourceExit(ev)
+				progressed = true
+			default:
+				goto drainedExits
+			}
+		}
+	drainedExits:
+		e.flushAsyncDiags()
+		if !progressed {
 			return
 		}
 	}
 }
 
+func (e *Engine) drainExitsAndDiags() {
+	for {
+		select {
+		case ev := <-e.sourceExitCh:
+			e.handleSourceExit(ev)
+		default:
+			e.flushAsyncDiags()
+			return
+		}
+	}
+}
+
+func (e *Engine) handleSourceExit(ev sourceExitEvent) {
+	nr := e.nodes[ev.nodeID]
+	if nr == nil {
+		return
+	}
+	nr.sourceActive = false
+	if ev.err == nil || errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, ErrEngineStopped) {
+		return
+	}
+	if nr.faulted {
+		return
+	}
+	nr.faulted = true
+	closeErr := nr.closeOnce()
+	e.faultsCounterAdd()
+
+	msg := "source exited with error; node isolated"
+	if ev.panicked || errors.Is(ev.err, ErrFatalNode) {
+		msg = "source fatal fault; node isolated"
+	}
+	e.emitDiagnostic(DiagFault, nr.id, msg, ev.err)
+	if closeErr != nil {
+		e.errorsCount.Add(1)
+		e.emitDiagnostic(DiagError, nr.id, "Close failed during source isolation", closeErr)
+	}
+}
+
 func (e *Engine) runSourceSupervised(ctx context.Context, nr *nodeRuntime, out Emitter) {
+	var (
+		exitErr  error
+		panicked bool
+	)
 	defer func() {
 		if r := recover(); r != nil {
-			e.faultsCounterAdd()
-			e.emitDiagnostic(DiagFault, nr.id, fmt.Sprintf("source panic recovered: %v", r), ErrFatalNode)
+			panicked = true
+			exitErr = fmt.Errorf("%w: source panic: %v", ErrFatalNode, r)
+		}
+		e.sourceExitCh <- sourceExitEvent{
+			nodeID:   nr.id,
+			err:      exitErr,
+			panicked: panicked,
 		}
 	}()
-	err := nr.sourceNode.Run(ctx, out)
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrEngineStopped) {
-		e.errorsCount.Add(1)
-		e.emitDiagnostic(DiagError, nr.id, "source exited with error", err)
-	}
+	exitErr = nr.sourceNode.Run(ctx, out)
 }
 
 func (e *Engine) processEmissionWave(ctx context.Context, root asyncEmission) error {
@@ -903,8 +1033,48 @@ func (h *nodeHost) NotifyRender(ev FrameRenderEvent) {
 	}
 }
 
+func (e *Engine) enqueueAsyncDiagnostic(level DiagnosticLevel, nodeID, msg string, err error) {
+	if e.opts.OnDiagnostic == nil {
+		return
+	}
+	d := Diagnostic{
+		Time:    time.Now(),
+		Level:   level,
+		NodeID:  nodeID,
+		Message: msg,
+		Err:     err,
+	}
+	e.diagMu.Lock()
+	if len(e.pendingDiags) < maxPendingAsyncDiags {
+		e.pendingDiags = append(e.pendingDiags, d)
+	}
+	e.diagMu.Unlock()
+	select {
+	case e.diagNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) flushAsyncDiags() {
+	e.diagMu.Lock()
+	if len(e.pendingDiags) == 0 {
+		e.diagMu.Unlock()
+		return
+	}
+	batch := e.pendingDiags
+	e.pendingDiags = nil
+	e.diagMu.Unlock()
+
+	if e.opts.OnDiagnostic == nil {
+		return
+	}
+	for _, d := range batch {
+		e.opts.OnDiagnostic(d)
+	}
+}
+
 func (h *nodeHost) Logf(format string, args ...any) {
-	h.eng.emitDiagnostic(DiagInfo, h.nodeID, fmt.Sprintf(format, args...), nil)
+	h.eng.enqueueAsyncDiagnostic(DiagInfo, h.nodeID, fmt.Sprintf(format, args...), nil)
 }
 
 type syncWriter struct {

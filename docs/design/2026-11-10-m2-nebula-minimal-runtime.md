@@ -19,7 +19,8 @@ Milestone 2 delivers the minimal native Nebula dataflow runtime consuming `inter
 - **Why:**
   1. **Zero data races and zero lock ordering hazards** across inlet state maps, `frame` edge mailboxes, and `FrameBound` dirty flags.
   2. **Self-deadlock impossibility:** A node emitting many messages inside `OnInput` or `OnFrame` never blocks on a channel read only by the coordinator itself.
-  3. **Hot-reload readiness (Milestone 5):** Keeping all live topology and inlet state owned by one coordinator loop means `Reload(newSpec)` in Milestone 5 will swap routing tables atomically between waves without pausing or locking dozens of per-edge goroutines.
+  3. **Single-threaded observer callbacks:** Source exit/fault events and background `HostServices.Logf` messages are funneled back to the coordinator loop so `OnDiagnostic` and `OnRender` both run strictly single-threaded on the coordinator goroutine, and faulting sources are marked `faulted`, closed after `Run` unwinds, and isolated identically to `OnInput`/`OnFrame` faults.
+  4. **Hot-reload readiness (Milestone 5):** Keeping all live topology and inlet state owned by one coordinator loop means `Reload(newSpec)` in Milestone 5 will swap routing tables atomically between waves without pausing or locking dozens of per-edge goroutines.
 
 ### 2.2 Keeping Hot/Cold Inlets and `FrameBound` Scheduling in `NodeDescriptor`
 - **Choice:** `nebula.NodeDescriptor` wraps `nodegraph.TypeDef` with `InletHot map[string]bool` and `FrameBound bool`. `IsInletHot` implements Max/MSP's rule: `TypeDef.Inlets[0]` is hot (`true`) and `TypeDef.Inlets[1:]` are cold (`false`) unless explicitly overridden in `InletHot`.
@@ -32,7 +33,7 @@ Milestone 2 delivers the minimal native Nebula dataflow runtime consuming `inter
   - `event` edges carry trigger/bang semantics (`BangValue` / `EventValue`).
   - `ManualClock` + `Engine.Inject` + `Engine.Barrier` allow deterministic, sleep-free unit tests of frame boundaries and feedback loops.
 
-### 2.4Portable `Document` Representation Backed by Real `nthtml` & `nttypeset`
+### 2.4 Portable `Document` Representation Backed by Real `nthtml` & `nttypeset`
 - **Question:** Should `nebula.Document` wrap an in-memory `*nthtml.Result` pointer or constrained HTML/CSS markup bytes with lazy host-side parsing?
 - **Choice:** `nebula.Document` stores immutable UTF-8 constrained HTML/CSS bytes (`NewDocument`) alongside a lazy, mutex-guarded `*nthtml/document.Document` cache, and `surface/nthtml@1` renders it through `nimbleterminal.dev/nthtml/document` (`TTY` mode) and `nimbleterminal.dev/nthtml/typeset` + `nttypeset` (`raster` RGBA8 frame mode).
 - **Why:** In Milestone 4, `transform/hn-typesetter@1` will be compiled to `GOOS=wasip1 GOARCH=wasm` behind an Extism-style byte ABI where Go pointers cannot cross linear memory. Using constrained HTML/CSS bytes as the wire format means native Go nodes (M2) and sandboxed WASI nodes (M4) produce the exact same `document` payload with zero adapter glue.

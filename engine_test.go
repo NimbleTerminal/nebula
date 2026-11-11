@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,4 +417,245 @@ type panicNode struct{ noopNode }
 
 func (panicNode) OnInput(context.Context, string, Value, InletState, Emitter) error {
 	panic("simulated WASM/node fault")
+}
+
+type failingHybridSourceNode struct {
+	host           HostServices
+	panicInRun     bool
+	inRun          atomic.Bool
+	closedWhileRun atomic.Bool
+	closeCount     atomic.Int32
+	inputCount     atomic.Int32
+}
+
+func (n *failingHybridSourceNode) Run(_ context.Context, _ Emitter) error {
+	n.inRun.Store(true)
+	defer n.inRun.Store(false)
+	n.host.Logf("hybrid source starting before failure")
+	if n.panicInRun {
+		panic("boom in SourceNode.Run")
+	}
+	return errors.New("fatal source startup failure")
+}
+
+func (n *failingHybridSourceNode) OnInput(context.Context, string, Value, InletState, Emitter) error {
+	n.inputCount.Add(1)
+	return nil
+}
+
+func (n *failingHybridSourceNode) Close() error {
+	if n.inRun.Load() {
+		n.closedWhileRun.Store(true)
+	}
+	n.closeCount.Add(1)
+	return nil
+}
+
+type tickerTestSource struct{ noopNode }
+
+func (tickerTestSource) Run(ctx context.Context, out Emitter) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			_ = out.Emit(ctx, "out", BangValue())
+		}
+	}
+}
+
+func TestSourceFaultIsolationAndSingleThreadedDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		panicInRun bool
+	}{
+		{name: "source_panic", panicInRun: true},
+		{name: "source_run_error", panicInRun: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cat := registerTestMathNodes(t)
+			var hybridInst *failingHybridSourceNode
+			cat.MustRegister(NodeDescriptor{
+				TypeDef: nodegraph.TypeDef{
+					ID: nodegraph.MustParseTypeID("source/hybrid@1"),
+					Inlets: []nodegraph.PortDef{
+						{Name: "trigger", Type: nodegraph.TypeEvent},
+					},
+					Outlets: []nodegraph.PortDef{
+						{Name: "out", Type: nodegraph.TypeNumber},
+					},
+				},
+				Factory: func(init NodeInit) (Node, error) {
+					hybridInst = &failingHybridSourceNode{
+						host:       init.Host,
+						panicInRun: tc.panicInRun,
+					}
+					return hybridInst, nil
+				},
+			})
+
+			spec, err := nodegraph.ParseYAML([]byte(`
+version: 1
+name: source-fault-isolation
+nodes:
+  trig_src:
+    type: source/manual@1
+  hybrid:
+    type: source/hybrid@1
+  healthy_sink:
+    type: surface/immediate-sink@1
+  frame_sink:
+    type: surface/frame-sink@1
+edges:
+  - from: trig_src.out
+    to: hybrid.trigger
+    kind: event
+  - from: trig_src.out
+    to: healthy_sink.in
+  - from: hybrid.out
+    to: frame_sink.in
+`))
+			if err != nil {
+				t.Fatalf("ParseYAML: %v", err)
+			}
+
+			// Mutate an unsynchronized slice inside OnDiagnostic: under -race this
+			// proves OnDiagnostic is strictly serialized on the coordinator goroutine.
+			var diags []Diagnostic
+			faultSeen := make(chan struct{})
+			var faultClosed bool
+
+			clk := NewManualClock(time.Time{})
+			eng, err := NewEngine(spec, cat, EngineOptions{
+				Clock: clk,
+				OnDiagnostic: func(d Diagnostic) {
+					diags = append(diags, d)
+					if d.Level == DiagFault && !faultClosed {
+						faultClosed = true
+						close(faultSeen)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- eng.Run(ctx) }()
+
+			// Wait for the coordinator to process the source fault and synchronize.
+			<-faultSeen
+			if err := eng.Barrier(ctx); err != nil {
+				t.Fatalf("Barrier: %v", err)
+			}
+
+			// 1. Source fault must have closed hybrid once (strictly after Run unwound) and marked it faulted.
+			if hybridInst.closedWhileRun.Load() {
+				t.Fatal("Close() raced with active SourceNode.Run")
+			}
+			if got := hybridInst.closeCount.Load(); got != 1 {
+				t.Fatalf("closeCount after fault = %d, want 1", got)
+			}
+			if got := eng.Stats().FaultedNodes; got != 1 {
+				t.Fatalf("FaultedNodes = %d, want 1", got)
+			}
+
+			// 2. Subsequent hot trigger deliveries to hybrid must be skipped, while healthy_sink keeps working.
+			v7, _ := NumberValue(7)
+			if err := eng.Inject(ctx, "trig_src", "out", v7); err != nil {
+				t.Fatalf("Inject(7): %v", err)
+			}
+			if got := hybridInst.inputCount.Load(); got != 0 {
+				t.Fatalf("faulted source received %d OnInput calls, want 0", got)
+			}
+			healthyNode, _ := eng.Node("healthy_sink")
+			if vals, _, _ := healthyNode.(*collectorNode).snapshot(); !slices.Equal(vals, []float64{7}) {
+				t.Fatalf("healthy_sink = %v, want [7]", vals)
+			}
+
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Engine.Run exit: %v", err)
+			}
+			// Final shutdown must not double-close an already isolated source node.
+			if got := hybridInst.closeCount.Load(); got != 1 {
+				t.Fatalf("closeCount after shutdown = %d, want 1", got)
+			}
+			if len(diags) < 2 {
+				t.Fatalf("expected both Logf info and DiagFault diagnostics, got %+v", diags)
+			}
+		})
+	}
+
+	// Verify StopAfterFirstRender (--once) does NOT hang when a downstream source faults
+	// even while an upstream trigger timer keeps running.
+	t.Run("auto_stop_when_upstream_timer_feeds_faulted_source", func(t *testing.T) {
+		cat := registerTestMathNodes(t)
+		cat.MustRegister(NodeDescriptor{
+			TypeDef: nodegraph.TypeDef{
+				ID: nodegraph.MustParseTypeID("source/tick@1"),
+				Outlets: []nodegraph.PortDef{
+					{Name: "out", Type: nodegraph.TypeEvent},
+				},
+			},
+			Factory: func(NodeInit) (Node, error) { return tickerTestSource{}, nil },
+		})
+		cat.MustRegister(NodeDescriptor{
+			TypeDef: nodegraph.TypeDef{
+				ID: nodegraph.MustParseTypeID("source/dead-http@1"),
+				Inlets: []nodegraph.PortDef{
+					{Name: "trigger", Type: nodegraph.TypeEvent},
+				},
+				Outlets: []nodegraph.PortDef{
+					{Name: "out", Type: nodegraph.TypeNumber},
+				},
+			},
+			Factory: func(init NodeInit) (Node, error) {
+				return &failingHybridSourceNode{
+					host:       init.Host,
+					panicInRun: true,
+				}, nil
+			},
+		})
+
+		spec, err := nodegraph.ParseYAML([]byte(`
+version: 1
+name: auto-stop-dead-branch
+nodes:
+  timer:
+    type: source/tick@1
+  dead:
+    type: source/dead-http@1
+  view:
+    type: surface/frame-sink@1
+edges:
+  - from: timer.out
+    to: dead.trigger
+    kind: event
+  - from: dead.out
+    to: view.in
+`))
+		if err != nil {
+			t.Fatalf("ParseYAML: %v", err)
+		}
+
+		eng, err := NewEngine(spec, cat, EngineOptions{
+			StopAfterFirstRender: true,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := eng.Run(ctx); err != nil {
+			t.Fatalf("Engine.Run hung or failed: %v", err)
+		}
+		if eng.Stats().FaultedNodes != 1 {
+			t.Fatalf("FaultedNodes = %d, want 1", eng.Stats().FaultedNodes)
+		}
+	})
 }

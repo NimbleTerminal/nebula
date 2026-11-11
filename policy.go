@@ -134,7 +134,7 @@ func newScopedHTTPFetcher(nodeID string, nodeCaps []nodegraph.Capability, policy
 	f.client = &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= defaultMaxRedirects {
+			if len(via) > defaultMaxRedirects {
 				return fmt.Errorf("%w: exceeded %d redirects", ErrNetworkBlocked, defaultMaxRedirects)
 			}
 			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
