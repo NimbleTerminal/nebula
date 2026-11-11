@@ -7,6 +7,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -605,22 +607,30 @@ func (c Capability) String() string {
 // Matching is fail-closed and conservative:
 //   - Kinds must match exactly.
 //   - If req has no scope, any capability of the same Kind covers it.
-//   - Scope "*" covers any scope of the same Kind.
+//   - Scope "*" covers any valid scope of the same Kind.
 //   - For Kind == "net", host comparisons are ASCII case-insensitive, and a
 //     leading "*." wildcard (e.g. "net:*.firebaseio.com") covers strict
 //     subdomains ("hacker-news.firebaseio.com") without covering the bare parent
 //     ("firebaseio.com").
-//   - For Kind == "fs", prefix scopes ending in "/*" cover paths beneath that
-//     directory prefix.
+//   - For Kind == "fs", slash-separated scopes are normalized with path.Clean,
+//     any scope retaining a ".." segment is rejected, and prefix scopes ending
+//     in "/*" cover only paths strictly beneath that cleaned directory.
 func (c Capability) Covers(req Capability) bool {
 	if c.Kind == "" || c.Kind != req.Kind {
 		return false
 	}
 	if req.Scope == "" {
+		if c.Kind == "fs" && c.Scope != "" && c.Scope != "*" {
+			_, ok := cleanFSScopeBase(c.Scope)
+			return ok
+		}
 		return true
 	}
 	if c.Scope == "" {
 		return false
+	}
+	if c.Kind == "fs" {
+		return fsCovers(c.Scope, req.Scope)
 	}
 	if c.Scope == "*" || c.Scope == req.Scope {
 		return true
@@ -637,11 +647,80 @@ func (c Capability) Covers(req Capability) bool {
 		}
 		return false
 	}
-	if c.Kind == "fs" && strings.HasSuffix(c.Scope, "/*") {
-		prefix := strings.TrimSuffix(c.Scope, "*")
-		return strings.HasPrefix(req.Scope, prefix) && len(req.Scope) > len(prefix)
-	}
 	return false
+}
+
+func cleanFSPath(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, '\\') {
+		return "", false
+	}
+	cleaned := path.Clean(raw)
+	if slices.Contains(strings.Split(cleaned, "/"), "..") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func cleanFSScopeBase(scope string) (string, bool) {
+	if strings.HasSuffix(scope, "/*") {
+		rawDir := strings.TrimSuffix(scope, "/*")
+		if rawDir == "" {
+			return "/", true
+		}
+		return cleanFSPath(rawDir)
+	}
+	return cleanFSPath(scope)
+}
+
+func isStrictSubpath(dir, target string) bool {
+	if dir == "." {
+		return target != "." && !strings.HasPrefix(target, "/")
+	}
+	if dir == "/" {
+		return strings.HasPrefix(target, "/") && target != "/"
+	}
+	return strings.HasPrefix(target, dir+"/") && len(target) > len(dir)+1
+}
+
+func fsCovers(grantScope, reqScope string) bool {
+	if grantScope == "*" {
+		if reqScope == "*" {
+			return true
+		}
+		if strings.HasSuffix(reqScope, "/*") {
+			base, ok := cleanFSScopeBase(reqScope)
+			return ok && base != ""
+		}
+		_, ok := cleanFSPath(reqScope)
+		return ok
+	}
+	if reqScope == "*" {
+		return false
+	}
+	if strings.HasSuffix(grantScope, "/*") {
+		grantDir, ok := cleanFSScopeBase(grantScope)
+		if !ok || grantDir == "" {
+			return false
+		}
+		if strings.HasSuffix(reqScope, "/*") {
+			reqDir, reqOK := cleanFSScopeBase(reqScope)
+			if !reqOK || reqDir == "" {
+				return false
+			}
+			return reqDir == grantDir || isStrictSubpath(grantDir, reqDir)
+		}
+		cleanReq, reqOK := cleanFSPath(reqScope)
+		if !reqOK {
+			return false
+		}
+		return isStrictSubpath(grantDir, cleanReq)
+	}
+	if strings.HasSuffix(reqScope, "/*") {
+		return false
+	}
+	cleanGrant, gOK := cleanFSPath(grantScope)
+	cleanReq, rOK := cleanFSPath(reqScope)
+	return gOK && rOK && cleanGrant == cleanReq
 }
 
 // CompareCapability orders capabilities deterministically by Kind then Scope.

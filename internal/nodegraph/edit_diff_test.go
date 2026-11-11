@@ -77,4 +77,28 @@ func TestHeadlessEditsAndStructuralDiff(t *testing.T) {
 	if base.Nodes["typeset"].Params["limit"] != origTypesetLimit {
 		t.Fatalf("ApplyEdits mutated input spec on failure")
 	}
+
+	// 4. Direct AddNode(...).Apply on a zero Spec allocates Nodes instead of panicking,
+	// and nil Spec inputs fail cleanly with ErrInvalidSpec.
+	var zeroSpec Spec
+	if err := AddNode("n1", NodeSpec{Type: MustParseTypeID("source/timer@1")}).Apply(&zeroSpec); err != nil {
+		t.Fatalf("AddNode on zero Spec failed: %v", err)
+	}
+	if _, ok := zeroSpec.Nodes["n1"]; !ok {
+		t.Fatalf("expected n1 in zeroSpec.Nodes")
+	}
+	if err := AddNode("n2", NodeSpec{Type: MustParseTypeID("source/timer@1")}).Apply(nil); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("AddNode(nil) = %v, want ErrInvalidSpec", err)
+	}
+	if err := RemoveNode("n1").Apply(nil); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("RemoveNode(nil) = %v, want ErrInvalidSpec", err)
+	}
+
+	// 5. Diff detects Version changes as runtime-affecting changes.
+	v2 := base.Clone()
+	v2.Version = 2
+	vDiff := Diff(base, v2)
+	if !vDiff.VersionChanged || vDiff.IsEmpty() || !vDiff.HasRuntimeChanges() {
+		t.Fatalf("expected VersionChanged runtime diff, got %+v", vDiff)
+	}
 }

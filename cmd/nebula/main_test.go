@@ -58,4 +58,103 @@ func TestCLISubcommands(t *testing.T) {
 	if !strings.Contains(out.String(), "runtime_changes: false") {
 		t.Fatalf("expected UI-only diff (runtime_changes: false), got:\n%s", out.String())
 	}
+
+	// Verify nebula diff text mode renders structural metadata, node type/capabilities, and edge kinds.
+	cPath := filepath.Join(dir, "c.yaml")
+	dPath := filepath.Join(dir, "d.yaml")
+	specC := `version: 1
+name: before-name
+description: before
+inlets:
+  - name: in
+    type: bytes
+    target: n1.in
+outlets:
+  - name: out
+    type: bytes
+    target: n2.out
+nodes:
+  n1:
+    type: source/http@1
+    capabilities: [net:a.example.com]
+  n2:
+    type: transform/pass@1
+edges:
+  - from: n1.out
+    to: n2.in
+`
+	specD := `version: 1
+name: after-name
+description: after
+inlets:
+  - name: in2
+    type: bytes
+    target: n1.in
+outlets:
+  - name: out2
+    type: bytes
+    target: n2.out
+nodes:
+  n1:
+    type: source/ws@1
+    capabilities: [net:b.example.com]
+  n2:
+    type: transform/pass@1
+edges:
+  - from: n1.out
+    to: n2.in
+    kind: frame
+groups:
+  g1:
+    label: Main
+    nodes: [n1]
+`
+	if err := os.WriteFile(cPath, []byte(specC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dPath, []byte(specD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", cPath, dPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("diff c d exit %d: %s", code, errBuf.String())
+	}
+	diffText := out.String()
+	for _, wantSub := range []string{
+		"runtime_changes: true",
+		"~ name: before-name -> after-name",
+		"~ description",
+		"~ inlets",
+		"~ outlets",
+		"~ groups",
+		"~ node n1 (runtime=true type=true capabilities=true ui=false params=[])",
+		"+ edge n1.out -> n2.in [kind=frame]",
+		"- edge n1.out -> n2.in\n",
+	} {
+		if !strings.Contains(diffText, wantSub) {
+			t.Errorf("diff output missing %q:\n%s", wantSub, diffText)
+		}
+	}
+
+	// Verify nebula fmt -w preserves restrictive 0600 file permissions.
+	privPath := filepath.Join(dir, "private.yaml")
+	if err := os.WriteFile(privPath, []byte(specA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(privPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"fmt", "-w", privPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("fmt -w exit %d: %s", code, errBuf.String())
+	}
+	info, err := os.Stat(privPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
+		t.Fatalf("fmt -w changed file permissions from 0600 to %04o", gotPerm)
+	}
 }

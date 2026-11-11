@@ -6,6 +6,7 @@ package nodegraph
 import (
 	"bytes"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 )
@@ -170,6 +171,11 @@ func TestStrictDecodeRejections(t *testing.T) {
 			want: ErrInvalidSpec,
 		},
 		{
+			name: "yaml anchor without alias forbidden",
+			in:   "version: 1\nname: bad\nnodes:\n  a:\n    type: &t source/timer@1\nedges: []\n",
+			want: ErrInvalidSpec,
+		},
+		{
 			name: "multiple yaml docs",
 			in:   "version: 1\nname: one\nnodes: {}\nedges: []\n---\nversion: 1\nname: two\nnodes: {}\nedges: []\n",
 			want: ErrInvalidSpec,
@@ -216,5 +222,181 @@ func TestStrictDecodeRejections(t *testing.T) {
 
 	if _, err := ParseYAMLWithLimits([]byte(hnBriefYAML), ParseLimits{MaxBytes: 32}); !errors.Is(err, ErrSpecTooLarge) {
 		t.Fatalf("expected ErrSpecTooLarge, got %v", err)
+	}
+}
+
+func TestNumericParsingFidelity(t *testing.T) {
+	// Reject non-decimal YAML integer notations and out-of-range int64 tokens.
+	for _, badToken := range []string{
+		"010",
+		"01",
+		"-01",
+		"0x10",
+		"0b10",
+		"+10",
+		"9223372036854775808",
+		"9223372036854775809",
+		"-9223372036854775809",
+	} {
+		yamlDoc := "version: 1\nname: num\nnodes:\n  n:\n    type: source/timer@1\n    params:\n      v: " + badToken + "\nedges: []\n"
+		if _, err := ParseYAML([]byte(yamlDoc)); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("ParseYAML(v=%s) got %v, want ErrInvalidSpec", badToken, err)
+		}
+	}
+
+	for _, badJSON := range []string{
+		"9223372036854775808",
+		"9223372036854775809",
+		"-9223372036854775809",
+	} {
+		jsonDoc := `{"version":1,"name":"num","nodes":{"n":{"type":"source/timer@1","params":{"v":` + badJSON + `}}},"edges":[]}`
+		if _, err := ParseJSON([]byte(jsonDoc)); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("ParseJSON(v=%s) got %v, want ErrInvalidSpec", badJSON, err)
+		}
+	}
+
+	// Quoted "010" remains a string; exact int64 boundaries and >2^53 integers preserve precision;
+	// scientific floats >= 2^63 round-trip across YAML and JSON cleanly.
+	validYAML := `version: 1
+name: fidelity
+nodes:
+  n:
+    type: source/timer@1
+    params:
+      big_float: 1e+19
+      exact_above_53b: 9007199254740993
+      max_i64: 9223372036854775807
+      min_i64: -9223372036854775808
+      octal_str: "010"
+edges: []
+`
+	sp, err := ParseYAML([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("ParseYAML(validYAML): %v", err)
+	}
+	params := sp.Nodes["n"].Params
+	if got, ok := params["octal_str"].(string); !ok || got != "010" {
+		t.Fatalf("octal_str = %#v, want \"010\"", params["octal_str"])
+	}
+	if got, ok := params["exact_above_53b"].(int64); !ok || got != 9007199254740993 {
+		t.Fatalf("exact_above_53b = %#v, want int64(9007199254740993)", params["exact_above_53b"])
+	}
+	if got, ok := params["max_i64"].(int64); !ok || got != math.MaxInt64 {
+		t.Fatalf("max_i64 = %#v, want MaxInt64", params["max_i64"])
+	}
+	if got, ok := params["min_i64"].(int64); !ok || got != math.MinInt64 {
+		t.Fatalf("min_i64 = %#v, want MinInt64", params["min_i64"])
+	}
+
+	js, err := MarshalJSON(sp)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+	fromJS, err := ParseJSON(js)
+	if err != nil {
+		t.Fatalf("ParseJSON(MarshalJSON): %v\nJSON: %s", err, js)
+	}
+	if got := fromJS.Nodes["n"].Params["exact_above_53b"]; got != int64(9007199254740993) {
+		t.Fatalf("JSON round-trip lost int64 precision: got %#v", got)
+	}
+
+	// uint64 above math.MaxInt64 must be rejected in programmatic edits and marshaling.
+	if _, err := ApplyEdits(sp, SetParam("n", "overflow", uint64(math.MaxInt64)+1)); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("SetParam(uint64 > MaxInt64) got %v, want ErrInvalidSpec", err)
+	}
+}
+
+func TestMaxDepthCountsMapsAndSlicesUniformly(t *testing.T) {
+	makeNestedMaps := func(levels int) any {
+		var v any = "leaf"
+		for range levels {
+			v = map[string]any{"k": v}
+		}
+		return v
+	}
+	makeNestedSlices := func(levels int) any {
+		var v any = "leaf"
+		for range levels {
+			v = []any{v}
+		}
+		return v
+	}
+
+	base, err := NewSpec("depth-check")
+	if err != nil {
+		t.Fatalf("NewSpec: %v", err)
+	}
+	base, err = ApplyEdits(base, AddNode("n", NodeSpec{Type: MustParseTypeID("source/timer@1")}))
+	if err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+
+	// Depth == DefaultMaxDepth (32) must succeed for both maps and slices across Edit, YAML, and JSON.
+	for name, nested := range map[string]any{
+		"maps_32":   makeNestedMaps(DefaultMaxDepth),
+		"slices_32": makeNestedSlices(DefaultMaxDepth),
+	} {
+		t.Run(name, func(t *testing.T) {
+			edited, err := ApplyEdits(base, SetParam("n", "v", nested))
+			if err != nil {
+				t.Fatalf("SetParam(%s) unexpected error: %v", name, err)
+			}
+			yb, err := MarshalYAML(edited)
+			if err != nil {
+				t.Fatalf("MarshalYAML(%s): %v", name, err)
+			}
+			if _, err := ParseYAML(yb); err != nil {
+				t.Fatalf("ParseYAML(%s): %v", name, err)
+			}
+			jb, err := MarshalJSON(edited)
+			if err != nil {
+				t.Fatalf("MarshalJSON(%s): %v", name, err)
+			}
+			if _, err := ParseJSON(jb); err != nil {
+				t.Fatalf("ParseJSON(%s): %v", name, err)
+			}
+		})
+	}
+
+	// Depth == DefaultMaxDepth + 1 (33) must fail for both maps and slices across Edit, YAML, and JSON.
+	for name, nested := range map[string]any{
+		"maps_33":   makeNestedMaps(DefaultMaxDepth + 1),
+		"slices_33": makeNestedSlices(DefaultMaxDepth + 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ApplyEdits(base, SetParam("n", "v", nested))
+			if !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("SetParam(%s) got %v, want ErrInvalidSpec", name, err)
+			}
+			if !strings.Contains(err.Error(), "depth 33 exceeds max 32") {
+				t.Fatalf("SetParam(%s) error %q did not report exact depth 33 exceeds max 32", name, err.Error())
+			}
+		})
+	}
+
+	// Also verify ParseYAMLWithLimits and ParseJSONWithLimits at custom MaxDepth: 4.
+	sp4, err := ApplyEdits(base, SetParam("n", "v", makeNestedMaps(4)))
+	if err != nil {
+		t.Fatalf("ApplyEdits(maps_4): %v", err)
+	}
+	yb4, err := MarshalYAML(sp4)
+	if err != nil {
+		t.Fatalf("MarshalYAML(maps_4): %v", err)
+	}
+	jb4, err := MarshalJSON(sp4)
+	if err != nil {
+		t.Fatalf("MarshalJSON(maps_4): %v", err)
+	}
+	if _, err := ParseYAMLWithLimits(yb4, ParseLimits{MaxDepth: 4}); err != nil {
+		t.Fatalf("ParseYAMLWithLimits(MaxDepth=4) failed at depth 4: %v", err)
+	}
+	if _, err := ParseYAMLWithLimits(yb4, ParseLimits{MaxDepth: 3}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("ParseYAMLWithLimits(MaxDepth=3) got %v, want ErrInvalidSpec", err)
+	}
+	if _, err := ParseJSONWithLimits(jb4, ParseLimits{MaxDepth: 4}); err != nil {
+		t.Fatalf("ParseJSONWithLimits(MaxDepth=4) failed at depth 4: %v", err)
+	}
+	if _, err := ParseJSONWithLimits(jb4, ParseLimits{MaxDepth: 3}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("ParseJSONWithLimits(MaxDepth=3) got %v, want ErrInvalidSpec", err)
 	}
 }

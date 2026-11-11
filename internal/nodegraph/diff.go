@@ -26,6 +26,7 @@ func (c NodeChange) RuntimeChanged() bool {
 
 // SpecDiff is a deterministic structural diff between two Specs.
 type SpecDiff struct {
+	VersionChanged     bool         `json:"version_changed,omitempty"`
 	NameChanged        bool         `json:"name_changed,omitempty"`
 	DescriptionChanged bool         `json:"description_changed,omitempty"`
 	InletsChanged      bool         `json:"inlets_changed,omitempty"`
@@ -41,7 +42,8 @@ type SpecDiff struct {
 // IsEmpty reports whether before and after are structurally identical after
 // canonicalization.
 func (d SpecDiff) IsEmpty() bool {
-	return !d.NameChanged &&
+	return !d.VersionChanged &&
+		!d.NameChanged &&
 		!d.DescriptionChanged &&
 		!d.InletsChanged &&
 		!d.OutletsChanged &&
@@ -53,11 +55,11 @@ func (d SpecDiff) IsEmpty() bool {
 		len(d.RemovedEdges) == 0
 }
 
-// HasRuntimeChanges reports whether the diff affects runtime execution
-// topology, node types, capabilities, parameters, or exposed boundary ports
-// (ignoring pure UI layout, description, name, and group edits).
+// HasRuntimeChanges reports whether the diff affects spec version, runtime
+// execution topology, node types, capabilities, parameters, or exposed boundary
+// ports (ignoring pure UI layout, description, name, and group edits).
 func (d SpecDiff) HasRuntimeChanges() bool {
-	if d.InletsChanged || d.OutletsChanged ||
+	if d.VersionChanged || d.InletsChanged || d.OutletsChanged ||
 		len(d.AddedNodes) > 0 || len(d.RemovedNodes) > 0 ||
 		len(d.AddedEdges) > 0 || len(d.RemovedEdges) > 0 {
 		return true
@@ -85,6 +87,7 @@ func Diff(before, after *Spec) SpecDiff {
 	}
 
 	var out SpecDiff
+	out.VersionChanged = a.Version != b.Version
 	out.NameChanged = a.Name != b.Name
 	out.DescriptionChanged = a.Description != b.Description
 	out.InletsChanged = !slices.Equal(a.Inlets, b.Inlets)

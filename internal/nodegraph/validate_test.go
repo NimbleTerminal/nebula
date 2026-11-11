@@ -215,6 +215,44 @@ edges: []
 		if _, err := Validate(wildcardHost, reg, ValidateOptions{Backend: backend}); err != nil {
 			t.Fatalf("wildcard host capability should succeed, got: %v", err)
 		}
+
+		// Empty, missing, hostless, or non-string URL param must fail closed with ErrInvalidParam,
+		// even when another net:* capability is present.
+		emptyURL, _ := ApplyEdits(
+			spec,
+			SetParam("hn", "url", ""),
+			SetCapabilities("hn", MustParseCapability("net:example.com")),
+		)
+		if _, err := Validate(emptyURL, reg, ValidateOptions{Backend: backend}); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("empty url param: got %v, want ErrInvalidParam", err)
+		}
+
+		hostlessURL, _ := ApplyEdits(
+			spec,
+			SetParam("hn", "url", "https:///v0/topstories.json"),
+			SetCapabilities("hn", MustParseCapability("net:example.com")),
+		)
+		if _, err := Validate(hostlessURL, reg, ValidateOptions{Backend: backend}); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("hostless url param: got %v, want ErrInvalidParam", err)
+		}
+
+		missingURL, _ := ApplyEdits(
+			spec,
+			DeleteParam("hn", "url"),
+			SetCapabilities("hn", MustParseCapability("net:example.com")),
+		)
+		if _, err := Validate(missingURL, reg, ValidateOptions{Backend: backend}); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("missing url param: got %v, want ErrInvalidParam", err)
+		}
+
+		nonStringURL, _ := ApplyEdits(
+			spec,
+			SetParam("hn", "url", 123),
+			SetCapabilities("hn", MustParseCapability("net:example.com")),
+		)
+		if _, err := Validate(nonStringURL, reg, ValidateOptions{Backend: backend}); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("non-string url param: got %v, want ErrInvalidParam", err)
+		}
 	})
 
 	t.Run("cycle forbidden vs cycle breaking edge kind", func(t *testing.T) {
@@ -248,6 +286,17 @@ edges:
 		delayedBackend.CycleBreakingEdgeKinds = []string{"frame"}
 		if _, err := Validate(spec, reg, ValidateOptions{Backend: &delayedBackend}); err != nil {
 			t.Fatalf("expected frame feedback edge to break cycle when configured, got: %v", err)
+		}
+
+		allowCyclesBackend := *backend
+		allowCyclesBackend.AllowCycles = true
+		cyclicReport, err := Validate(spec, reg, ValidateOptions{Backend: &allowCyclesBackend})
+		if err != nil {
+			t.Fatalf("expected AllowCycles backend to accept cycle, got: %v", err)
+		}
+		wantOrder := []string{"a", "b"}
+		if !slices.Equal(cyclicReport.TopologicalOrder, wantOrder) {
+			t.Fatalf("AllowCycles TopologicalOrder = %v, want %v", cyclicReport.TopologicalOrder, wantOrder)
 		}
 	})
 

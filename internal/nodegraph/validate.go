@@ -458,7 +458,7 @@ func validateNodeParams(
 }
 
 func validateParamValue(pdef ParamDef, raw any) error {
-	norm, err := normalizeParamScalarOrContainer(raw, 0, DefaultMaxDepth)
+	norm, err := normalizeParamValue(raw, 0, DefaultMaxDepth)
 	if err != nil {
 		return err
 	}
@@ -570,22 +570,66 @@ func validateNodeCapabilities(
 	for _, rule := range def.Capabilities {
 		required := Capability{Kind: rule.Kind, Scope: rule.Scope}
 		if rule.HostFromURLParam != "" {
-			if rawURL, ok := node.Params[rule.HostFromURLParam]; ok {
-				if urlStr, ok := rawURL.(string); ok && urlStr != "" {
-					u, err := url.Parse(urlStr)
-					if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-						addIssue(
-							IssueInvalidParam,
-							"nodes."+nid+".params."+rule.HostFromURLParam,
-							ErrInvalidParam,
-							"parameter %q must be a valid http(s) URL with hostname, got %q",
-							rule.HostFromURLParam, urlStr,
-						)
-						continue
-					}
-					required.Scope = strings.ToLower(u.Hostname())
-				}
+			pdef, hasPDef := def.Param(rule.HostFromURLParam)
+			rawURL, hasVal := node.Params[rule.HostFromURLParam]
+			if (!hasVal || rawURL == nil) && hasPDef && pdef.Default != nil {
+				rawURL = pdef.Default
+				hasVal = true
 			}
+			if !hasVal || rawURL == nil {
+				if !hasPDef || !pdef.Required || pdef.Default != nil {
+					addIssue(
+						IssueInvalidParam,
+						"nodes."+nid+".params."+rule.HostFromURLParam,
+						ErrInvalidParam,
+						"missing URL parameter %q required for %q capability host check",
+						rule.HostFromURLParam, rule.Kind,
+					)
+				}
+				hasKindDecl := false
+				for _, decl := range node.Capabilities {
+					if decl.Kind == rule.Kind && (!rule.RequireScope || decl.Scope != "") {
+						hasKindDecl = true
+						break
+					}
+				}
+				if !hasKindDecl {
+					addIssue(
+						IssueUndeclaredCapability,
+						capPath,
+						ErrUndeclaredCapability,
+						"node %q (%s) requires a scoped %q capability (e.g. \"%s:<host>\")",
+						nid, def.ID, rule.Kind, rule.Kind,
+					)
+				}
+				continue
+			}
+
+			urlStr, isStr := rawURL.(string)
+			if !isStr {
+				if !hasPDef || pdef.Type == ParamJSON {
+					addIssue(
+						IssueInvalidParam,
+						"nodes."+nid+".params."+rule.HostFromURLParam,
+						ErrInvalidParam,
+						"parameter %q must be an http(s) URL string, got %T",
+						rule.HostFromURLParam, rawURL,
+					)
+				}
+				continue
+			}
+			u, err := url.Parse(urlStr)
+			if urlStr == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+				addIssue(
+					IssueInvalidParam,
+					"nodes."+nid+".params."+rule.HostFromURLParam,
+					ErrInvalidParam,
+					"parameter %q must be a valid http(s) URL with hostname, got %q",
+					rule.HostFromURLParam, urlStr,
+				)
+				continue
+			}
+			required.Scope = strings.ToLower(u.Hostname())
 		}
 
 		covered := false
@@ -628,9 +672,12 @@ func validateNodeCapabilities(
 	}
 }
 
-// analyzeTopology builds a deterministic topological sort over instantaneous
-// edges using Kahn's algorithm with a sorted ready queue, and extracts the
-// lexicographically first directed cycle if one exists.
+// analyzeTopology builds a deterministic node ordering over instantaneous edges
+// using Kahn's algorithm with a sorted ready queue, and extracts a deterministic
+// directed cycle (visited in sorted node and edge order) if one exists. When
+// cycles remain, unscheduled nodes are appended by iteratively breaking the
+// lexicographically smallest remaining node so AllowCycles backends still
+// receive a complete, deterministic node schedule.
 func analyzeTopology(
 	sortedNodes []string,
 	edges []EdgeSpec,
@@ -678,24 +725,47 @@ func analyzeTopology(
 		}
 	}
 
-	topo = make([]string, 0, len(sortedNodes))
-	for len(ready) > 0 {
-		u := ready[0]
-		ready = ready[1:]
-		topo = append(topo, u)
-		for _, v := range adj[u] {
-			indeg[v]--
-			if indeg[v] == 0 {
-				insertIdx, _ := slices.BinarySearch(ready, v)
-				ready = slices.Insert(ready, insertIdx, v)
+	scheduled := make(map[string]bool, len(sortedNodes))
+	drainReady := func() {
+		for len(ready) > 0 {
+			u := ready[0]
+			ready = ready[1:]
+			if scheduled[u] {
+				continue
+			}
+			scheduled[u] = true
+			topo = append(topo, u)
+			for _, v := range adj[u] {
+				if scheduled[v] {
+					continue
+				}
+				indeg[v]--
+				if indeg[v] <= 0 {
+					idx, found := slices.BinarySearch(ready, v)
+					if !found {
+						ready = slices.Insert(ready, idx, v)
+					}
+				}
 			}
 		}
 	}
 
+	topo = make([]string, 0, len(sortedNodes))
+	drainReady()
 	if len(topo) == len(sortedNodes) {
 		return topo, nil
 	}
-	return nil, findDeterministicCycle(sortedNodes, adj)
+
+	cycle = findDeterministicCycle(sortedNodes, adj)
+	for _, n := range sortedNodes {
+		if scheduled[n] {
+			continue
+		}
+		indeg[n] = 0
+		ready = append(ready, n)
+		drainReady()
+	}
+	return topo, cycle
 }
 
 func findDeterministicCycle(sortedNodes []string, adj map[string][]string) []string {

@@ -97,7 +97,7 @@ func ParseYAMLWithLimits(data []byte, limits ParseLimits) (*Spec, error) {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: multiple YAML documents are not allowed", ErrInvalidSpec)
 	}
-	if err := rejectYAMLAliases(&doc, 0, lim.MaxDepth+8); err != nil {
+	if err := validateYAMLTree(&doc, 0, lim.MaxDepth+8); err != nil {
 		return nil, err
 	}
 
@@ -110,7 +110,7 @@ func ParseYAMLWithLimits(data []byte, limits ParseLimits) (*Spec, error) {
 	return convertRawSpec(&raw, lim)
 }
 
-func rejectYAMLAliases(n *yaml.Node, depth, maxDepth int) error {
+func validateYAMLTree(n *yaml.Node, depth, maxDepth int) error {
 	if n == nil {
 		return nil
 	}
@@ -120,12 +120,110 @@ func rejectYAMLAliases(n *yaml.Node, depth, maxDepth int) error {
 	if n.Kind == yaml.AliasNode {
 		return fmt.Errorf("%w: YAML aliases are forbidden in spec documents", ErrInvalidSpec)
 	}
+	if n.Anchor != "" {
+		return fmt.Errorf("%w: YAML anchors are forbidden in spec documents", ErrInvalidSpec)
+	}
+	if n.Tag == "!!merge" {
+		return fmt.Errorf("%w: YAML merge keys are forbidden in spec documents", ErrInvalidSpec)
+	}
+	if n.Kind == yaml.ScalarNode {
+		switch n.Tag {
+		case "!!int":
+			if !isCanonicalDecimalInt(n.Value) {
+				return fmt.Errorf("%w: non-decimal or zero-padded YAML integer %q", ErrInvalidSpec, n.Value)
+			}
+			if _, err := strconv.ParseInt(n.Value, 10, 64); err != nil {
+				return fmt.Errorf("%w: integer %q overflows int64", ErrInvalidSpec, n.Value)
+			}
+		case "!!float":
+			if !isCanonicalDecimalFloat(n.Value) {
+				return fmt.Errorf("%w: invalid YAML float literal %q", ErrInvalidSpec, n.Value)
+			}
+			f, err := strconv.ParseFloat(n.Value, 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("%w: non-finite or out-of-range float %q", ErrInvalidSpec, n.Value)
+			}
+		}
+	}
 	for _, child := range n.Content {
-		if err := rejectYAMLAliases(child, depth+1, maxDepth); err != nil {
+		if err := validateYAMLTree(child, depth+1, maxDepth); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func isCanonicalDecimalInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	if s == "0" {
+		return true
+	}
+	if s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalDecimalFloat(s string) bool {
+	if s == "" || !strings.ContainsAny(s, ".eE") {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	if s[i] == '0' {
+		i++
+		if i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			return false
+		}
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		startFrac := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == startFrac {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		startExp := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == startExp {
+			return false
+		}
+	}
+	return i == len(s)
 }
 
 // ParseJSON parses and structurally normalizes a JSON node-graph Spec using DefaultParseLimits.
@@ -250,9 +348,11 @@ func convertJSONNumberValue(v any) (any, error) {
 	case json.Number:
 		s := x.String()
 		if !strings.ContainsAny(s, ".eE") {
-			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return i, nil
+			i, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: integer %q overflows int64", ErrInvalidSpec, s)
 			}
+			return i, nil
 		}
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
@@ -393,7 +493,7 @@ func convertRawSpec(raw *rawSpec, lim ParseLimits) (*Spec, error) {
 				caps = append(caps, c)
 			}
 		}
-		params, err := normalizeParamMap(rn.Params, 0, lim.MaxDepth)
+		params, err := normalizeNodeParams(rn.Params, lim.MaxDepth)
 		if err != nil {
 			return nil, fmt.Errorf("node %q: %w", id, err)
 		}
@@ -557,7 +657,7 @@ func preflightEncode(s *Spec) error {
 				return fmt.Errorf("node %q: %w: %q", id, ErrInvalidCapability, c)
 			}
 		}
-		if _, err := normalizeParamMap(n.Params, 0, DefaultMaxDepth); err != nil {
+		if _, err := normalizeNodeParams(n.Params, DefaultMaxDepth); err != nil {
 			return fmt.Errorf("node %q: %w", id, err)
 		}
 		if n.UI != nil {
@@ -764,6 +864,51 @@ func encodeParamValueYAML(v any) (*yaml.Node, error) {
 	}
 }
 
+type canonicalJSONFloat float64
+
+func (f canonicalJSONFloat) MarshalJSON() ([]byte, error) {
+	v := float64(f)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, fmt.Errorf("%w: non-finite float", ErrInvalidSpec)
+	}
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return []byte(s), nil
+}
+
+func wrapParamsForJSON(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = wrapValueForJSON(v)
+	}
+	return out
+}
+
+func wrapValueForJSON(v any) any {
+	switch x := v.(type) {
+	case float64:
+		return canonicalJSONFloat(x)
+	case map[string]any:
+		if len(x) == 0 {
+			return map[string]any{}
+		}
+		return wrapParamsForJSON(x)
+	case []any:
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = wrapValueForJSON(elem)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 // MarshalJSON encodes s into canonical, two-space-indented, trailing-newline
 // JSON with HTML escaping disabled (so '<' in types like "frame<rgba8>" stays
 // readable and diff-friendly). It does not mutate s.
@@ -774,6 +919,12 @@ func MarshalJSON(s *Spec) ([]byte, error) {
 	canon := s.Canonicalize()
 	if err := preflightEncode(canon); err != nil {
 		return nil, err
+	}
+	for id, n := range canon.Nodes {
+		if len(n.Params) > 0 {
+			n.Params = wrapParamsForJSON(n.Params)
+			canon.Nodes[id] = n
+		}
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

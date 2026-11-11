@@ -71,9 +71,9 @@ func (l ParseLimits) withDefaults() ParseLimits {
 
 // Spec is the top-level declarative node-graph document.
 //
-// Inlets and Outlets are reserved from Milestone 1 for flatten-at-load
-// reusable subgraphs (namespace "graph/"). Groups are pure editor UI metadata
-// and have no effect on runtime execution.
+// Inlets and Outlets expose boundary ports for flatten-at-load subgraphs
+// (namespace "graph/"). Groups hold editor-only layout metadata and are
+// ignored by execution backends.
 type Spec struct {
 	Version     int                  `json:"version"`
 	Name        string               `json:"name"`
@@ -86,7 +86,7 @@ type Spec struct {
 }
 
 // ExposedPortSpec declares a subgraph boundary port mapped to an internal node
-// port (reserved for flatten-at-load "graph/" subgraphs).
+// port.
 type ExposedPortSpec struct {
 	Name        string   `json:"name"`
 	Type        DataType `json:"type"`
@@ -298,7 +298,7 @@ func (s *Spec) Canonicalize() *Spec {
 		}
 		if len(n.Params) == 0 {
 			n.Params = nil
-		} else if norm, err := normalizeParamMap(n.Params, 0, DefaultMaxDepth); err == nil {
+		} else if norm, err := normalizeNodeParams(n.Params, DefaultMaxDepth); err == nil {
 			n.Params = norm
 		}
 		cp.Nodes[id] = n
@@ -313,26 +313,20 @@ func (s *Spec) Canonicalize() *Spec {
 	return cp
 }
 
-// normalizeParamMap normalizes YAML/JSON decoded parameter maps into uniform Go
-// scalar types (bool, int64 for exact integers, float64 for fractional numbers,
-// string, []any, map[string]any, nil) and rejects NaN/Inf or excessive nesting.
-func normalizeParamMap(in map[string]any, depth, maxDepth int) (map[string]any, error) {
-	if depth > maxDepth {
-		return nil, fmt.Errorf("%w: parameter nesting exceeds depth %d", ErrInvalidSpec, maxDepth)
-	}
+// normalizeNodeParams validates top-level node parameter keys and normalizes
+// values into uniform Go types (bool, int64, float64, string, []any,
+// map[string]any, nil), rejecting NaN/Inf, out-of-range integers, and
+// container nesting beyond maxDepth.
+func normalizeNodeParams(in map[string]any, maxDepth int) (map[string]any, error) {
 	if len(in) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		if depth == 0 {
-			if !IsValidID(k) {
-				return nil, fmt.Errorf("%w: invalid parameter key %q", ErrInvalidSpec, k)
-			}
-		} else if k == "" || len(k) > MaxIDLen {
-			return nil, fmt.Errorf("%w: invalid nested parameter key %q", ErrInvalidSpec, k)
+		if !IsValidID(k) {
+			return nil, fmt.Errorf("%w: invalid parameter key %q", ErrInvalidSpec, k)
 		}
-		nv, err := normalizeParamScalarOrContainer(v, depth+1, maxDepth)
+		nv, err := normalizeParamValue(v, 0, maxDepth)
 		if err != nil {
 			return nil, fmt.Errorf("param %q: %w", k, err)
 		}
@@ -341,9 +335,11 @@ func normalizeParamMap(in map[string]any, depth, maxDepth int) (map[string]any, 
 	return out, nil
 }
 
-func normalizeParamScalarOrContainer(v any, depth, maxDepth int) (any, error) {
+// normalizeParamValue normalizes a parameter value, counting one depth level
+// per array or object container entered inside the parameter value.
+func normalizeParamValue(v any, depth, maxDepth int) (any, error) {
 	if depth > maxDepth {
-		return nil, fmt.Errorf("%w: parameter nesting exceeds depth %d", ErrInvalidSpec, maxDepth)
+		return nil, fmt.Errorf("%w: parameter nesting depth %d exceeds max %d", ErrInvalidSpec, depth, maxDepth)
 	}
 	switch x := v.(type) {
 	case nil, bool, string:
@@ -360,7 +356,7 @@ func normalizeParamScalarOrContainer(v any, depth, maxDepth int) (any, error) {
 		return x, nil
 	case uint:
 		if uint64(x) > math.MaxInt64 {
-			return float64(x), nil
+			return nil, fmt.Errorf("%w: integer %d overflows int64", ErrInvalidSpec, x)
 		}
 		return int64(x), nil
 	case uint8:
@@ -371,7 +367,7 @@ func normalizeParamScalarOrContainer(v any, depth, maxDepth int) (any, error) {
 		return int64(x), nil
 	case uint64:
 		if x > math.MaxInt64 {
-			return float64(x), nil
+			return nil, fmt.Errorf("%w: integer %d overflows int64", ErrInvalidSpec, x)
 		}
 		return int64(x), nil
 	case float32:
@@ -386,9 +382,13 @@ func normalizeParamScalarOrContainer(v any, depth, maxDepth int) (any, error) {
 		}
 		return normalizeFloat(x), nil
 	case []any:
+		nextDepth := depth + 1
+		if nextDepth > maxDepth {
+			return nil, fmt.Errorf("%w: parameter nesting depth %d exceeds max %d", ErrInvalidSpec, nextDepth, maxDepth)
+		}
 		out := make([]any, len(x))
 		for i, elem := range x {
-			ne, err := normalizeParamScalarOrContainer(elem, depth+1, maxDepth)
+			ne, err := normalizeParamValue(elem, nextDepth, maxDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -396,16 +396,35 @@ func normalizeParamScalarOrContainer(v any, depth, maxDepth int) (any, error) {
 		}
 		return out, nil
 	case []string:
+		nextDepth := depth + 1
+		if nextDepth > maxDepth {
+			return nil, fmt.Errorf("%w: parameter nesting depth %d exceeds max %d", ErrInvalidSpec, nextDepth, maxDepth)
+		}
 		out := make([]any, len(x))
 		for i, elem := range x {
 			out[i] = elem
 		}
 		return out, nil
 	case map[string]any:
+		nextDepth := depth + 1
+		if nextDepth > maxDepth {
+			return nil, fmt.Errorf("%w: parameter nesting depth %d exceeds max %d", ErrInvalidSpec, nextDepth, maxDepth)
+		}
 		if len(x) == 0 {
 			return map[string]any{}, nil
 		}
-		return normalizeParamMap(x, depth+1, maxDepth)
+		out := make(map[string]any, len(x))
+		for k, elem := range x {
+			if k == "" || len(k) > MaxIDLen {
+				return nil, fmt.Errorf("%w: invalid nested parameter key %q", ErrInvalidSpec, k)
+			}
+			ne, err := normalizeParamValue(elem, nextDepth, maxDepth)
+			if err != nil {
+				return nil, fmt.Errorf("key %q: %w", k, err)
+			}
+			out[k] = ne
+		}
+		return out, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported parameter value type %T", ErrInvalidSpec, v)
 	}

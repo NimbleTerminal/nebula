@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Neomantra Corp. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
 
-// Command nebula is the CLI for inspecting, formatting, diffing, and (starting
-// in Milestone 2) executing ntnodegraph specifications.
+// Command nebula is the CLI for inspecting, formatting, and diffing
+// ntnodegraph specifications.
 package main
 
 import (
@@ -72,7 +72,7 @@ func runFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "nebula fmt: expected at most one input file (or stdin)")
 		return 2
 	}
-	if *writeInPlace && fs.NArg() == 0 {
+	if *writeInPlace && (fs.NArg() == 0 || fs.Arg(0) == "-") {
 		fmt.Fprintln(stderr, "nebula fmt: --write requires a file path")
 		return 2
 	}
@@ -111,7 +111,7 @@ func runFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if *writeInPlace {
-		if err := os.WriteFile(path, out, 0o644); err != nil {
+		if err := writeFilePreserveMode(path, out); err != nil {
 			fmt.Fprintf(stderr, "nebula fmt: write: %v\n", err)
 			return 1
 		}
@@ -119,6 +119,43 @@ func runFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	_, _ = stdout.Write(out)
 	return 0
+}
+
+func writeFilePreserveMode(path string, data []byte) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	perm := info.Mode().Perm()
+	if linfo, err := os.Lstat(path); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return os.WriteFile(path, data, perm)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".nebula-fmt-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func runDiff(args []string, stdout, stderr io.Writer) int {
@@ -169,6 +206,24 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintf(stdout, "runtime_changes: %v\n", d.HasRuntimeChanges())
+	if d.VersionChanged {
+		fmt.Fprintf(stdout, "~ version: %d -> %d\n", before.Version, after.Version)
+	}
+	if d.NameChanged {
+		fmt.Fprintf(stdout, "~ name: %s -> %s\n", before.Name, after.Name)
+	}
+	if d.DescriptionChanged {
+		fmt.Fprintln(stdout, "~ description")
+	}
+	if d.InletsChanged {
+		fmt.Fprintln(stdout, "~ inlets")
+	}
+	if d.OutletsChanged {
+		fmt.Fprintln(stdout, "~ outlets")
+	}
+	if d.GroupsChanged {
+		fmt.Fprintln(stdout, "~ groups")
+	}
 	for _, id := range d.AddedNodes {
 		fmt.Fprintf(stdout, "+ node %s\n", id)
 	}
@@ -176,13 +231,29 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "- node %s\n", id)
 	}
 	for _, m := range d.ModifiedNodes {
-		fmt.Fprintf(stdout, "~ node %s (runtime=%v ui=%v params=%v)\n", m.ID, m.RuntimeChanged(), m.UIChanged, m.ChangedParams)
+		fmt.Fprintf(
+			stdout,
+			"~ node %s (runtime=%v type=%v capabilities=%v ui=%v params=%v)\n",
+			m.ID,
+			m.RuntimeChanged(),
+			m.TypeChanged,
+			m.CapabilitiesChanged,
+			m.UIChanged,
+			m.ChangedParams,
+		)
 	}
 	for _, e := range d.AddedEdges {
-		fmt.Fprintf(stdout, "+ edge %s -> %s\n", e.From, e.To)
+		fmt.Fprintf(stdout, "+ edge %s\n", formatDiffEdge(e))
 	}
 	for _, e := range d.RemovedEdges {
-		fmt.Fprintf(stdout, "- edge %s -> %s\n", e.From, e.To)
+		fmt.Fprintf(stdout, "- edge %s\n", formatDiffEdge(e))
 	}
 	return 0
+}
+
+func formatDiffEdge(e nodegraph.EdgeSpec) string {
+	if e.Kind != "" {
+		return fmt.Sprintf("%s -> %s [kind=%s]", e.From, e.To, e.Kind)
+	}
+	return fmt.Sprintf("%s -> %s", e.From, e.To)
 }

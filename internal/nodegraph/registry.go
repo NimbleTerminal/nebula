@@ -43,8 +43,6 @@ func (pt ParamType) Valid() bool {
 }
 
 // PortDef describes a named inlet or outlet on a node type.
-// Execution semantics such as hot/cold inlet triggering belong to the runtime
-// (for example Nebula), never to nodegraph's PortDef.
 type PortDef struct {
 	Name        string   `json:"name"`
 	Type        DataType `json:"type"`

@@ -58,6 +58,7 @@
     "typeId": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]{0,63}/[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?@[1-9][0-9]*$",
+      "not": { "pattern": "\\.\\." },
       "description": "Versioned node type identifier in namespace/name@major form."
     },
     "portRef": {
@@ -74,7 +75,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^[a-z][a-z0-9_-]{0,63}(:[^\\s\u0000-\u001F\u007F]+)?$",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(:[^\\s\u0000-\u001F\u007F-\u009F\u00A0]+)?$",
       "description": "Host capability declaration in kind or kind:scope form."
     },
     "exposedPort": {

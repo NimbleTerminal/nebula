@@ -68,11 +68,13 @@ func TestJSONSchemaV1Compliance(t *testing.T) {
 
 	// 2. Invalid JSON documents must fail JSON Schema validation.
 	invalidDocs := map[string]string{
-		"wrong_version":   `{"version":2,"name":"bad","nodes":{},"edges":[]}`,
-		"extra_top_field": `{"version":1,"name":"bad","eval":"1+1","nodes":{},"edges":[]}`,
-		"bad_type_id":     `{"version":1,"name":"bad","nodes":{"n":{"type":"not-a-type-id"}},"edges":[]}`,
-		"bad_port_ref":    `{"version":1,"name":"bad","nodes":{},"edges":[{"from":"onlynode","to":"a.b"}]}`,
-		"bad_data_type":   `{"version":1,"name":"bad","inlets":[{"name":"in","type":"any<bad>","target":"a.b"}],"nodes":{},"edges":[]}`,
+		"wrong_version":         `{"version":2,"name":"bad","nodes":{},"edges":[]}`,
+		"extra_top_field":       `{"version":1,"name":"bad","eval":"1+1","nodes":{},"edges":[]}`,
+		"bad_type_id":           `{"version":1,"name":"bad","nodes":{"n":{"type":"not-a-type-id"}},"edges":[]}`,
+		"double_dot_type_id":    `{"version":1,"name":"bad","nodes":{"n":{"type":"source/a..b@1"}},"edges":[]}`,
+		"c1_control_capability": `{"version":1,"name":"bad","nodes":{"n":{"type":"source/http@1","capabilities":["net:example.com\u0085"]}},"edges":[]}`,
+		"bad_port_ref":          `{"version":1,"name":"bad","nodes":{},"edges":[{"from":"onlynode","to":"a.b"}]}`,
+		"bad_data_type":         `{"version":1,"name":"bad","inlets":[{"name":"in","type":"any<bad>","target":"a.b"}],"nodes":{},"edges":[]}`,
 	}
 	for name, docStr := range invalidDocs {
 		var inst any

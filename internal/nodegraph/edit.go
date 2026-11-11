@@ -69,6 +69,9 @@ func ApplyEdits(spec *Spec, ops ...EditOp) (*Spec, error) {
 // AddNode inserts a new node into the graph, failing if id already exists.
 func AddNode(id string, node NodeSpec) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		if !IsValidID(id) {
 			return fmt.Errorf("%w: %q", ErrInvalidID, id)
 		}
@@ -83,7 +86,7 @@ func AddNode(id string, node NodeSpec) EditOp {
 				return fmt.Errorf("node %q: %w: %q", id, ErrInvalidCapability, c)
 			}
 		}
-		normParams, err := normalizeParamMap(node.Params, 0, DefaultMaxDepth)
+		normParams, err := normalizeNodeParams(node.Params, DefaultMaxDepth)
 		if err != nil {
 			return fmt.Errorf("node %q: %w", id, err)
 		}
@@ -91,6 +94,9 @@ func AddNode(id string, node NodeSpec) EditOp {
 			if err := checkFiniteUI(node.UI.X, node.UI.Y); err != nil {
 				return fmt.Errorf("node %q: %w", id, err)
 			}
+		}
+		if spec.Nodes == nil {
+			spec.Nodes = make(map[string]NodeSpec)
 		}
 		cp := cloneNodeSpec(node)
 		cp.Params = normParams
@@ -103,6 +109,9 @@ func AddNode(id string, node NodeSpec) EditOp {
 // any UI groups and exposed ports.
 func RemoveNode(id string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		if _, exists := spec.Nodes[id]; !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, id)
 		}
@@ -135,6 +144,9 @@ func RemoveNode(id string) EditOp {
 // SetParam sets or updates parameter key on node id.
 func SetParam(nodeID, key string, value any) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		node, exists := spec.Nodes[nodeID]
 		if !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
@@ -142,7 +154,7 @@ func SetParam(nodeID, key string, value any) EditOp {
 		if !IsValidID(key) {
 			return fmt.Errorf("%w: param %q", ErrInvalidID, key)
 		}
-		nv, err := normalizeParamScalarOrContainer(value, 0, DefaultMaxDepth)
+		nv, err := normalizeParamValue(value, 0, DefaultMaxDepth)
 		if err != nil {
 			return fmt.Errorf("node %q param %q: %w", nodeID, key, err)
 		}
@@ -158,6 +170,9 @@ func SetParam(nodeID, key string, value any) EditOp {
 // DeleteParam removes parameter key from node id.
 func DeleteParam(nodeID, key string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		node, exists := spec.Nodes[nodeID]
 		if !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
@@ -174,6 +189,9 @@ func DeleteParam(nodeID, key string) EditOp {
 // SetCapabilities replaces the declared capability list on node id.
 func SetCapabilities(nodeID string, caps ...Capability) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		node, exists := spec.Nodes[nodeID]
 		if !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
@@ -197,6 +215,9 @@ func SetCapabilities(nodeID string, caps ...Capability) EditOp {
 // existing UI label or collapsed state.
 func MoveNode(nodeID string, x, y float64) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		node, exists := spec.Nodes[nodeID]
 		if !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
@@ -220,6 +241,9 @@ func MoveNode(nodeID string, x, y float64) EditOp {
 // SetNodeLabel updates the editor UI display label on node id.
 func SetNodeLabel(nodeID, label string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		node, exists := spec.Nodes[nodeID]
 		if !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
@@ -242,6 +266,9 @@ func SetNodeLabel(nodeID, label string) EditOp {
 // Connect adds an edge from outlet to inlet with optional delivery kind.
 func Connect(from, to PortRef, kind string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		if !from.Valid() {
 			return fmt.Errorf("%w: %q", ErrInvalidPortRef, from)
 		}
@@ -273,6 +300,9 @@ func Connect(from, to PortRef, kind string) EditOp {
 // regardless of kind, removes that edge.
 func Disconnect(from, to PortRef, kind string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		exactIdx := -1
 		var anyMatches []int
 		for i, e := range spec.Edges {
@@ -299,6 +329,9 @@ func Disconnect(from, to PortRef, kind string) EditOp {
 // PutGroup creates or updates an editor UI group, verifying all member nodes exist.
 func PutGroup(groupID string, group GroupSpec) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		if !IsValidID(groupID) {
 			return fmt.Errorf("%w: %q", ErrInvalidID, groupID)
 		}
@@ -338,6 +371,9 @@ func PutGroup(groupID string, group GroupSpec) EditOp {
 // RemoveGroup deletes an editor UI group without removing its member nodes.
 func RemoveGroup(groupID string) EditOp {
 	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
 		if _, exists := spec.Groups[groupID]; !exists {
 			return fmt.Errorf("%w: %q", ErrUnknownGroup, groupID)
 		}

@@ -177,8 +177,47 @@ func TestCapabilityCovers(t *testing.T) {
 	if !fsDir.Covers(MustParseCapability("fs:/var/data/ticks.parquet")) {
 		t.Fatal("expected fs prefix wildcard to cover child file")
 	}
-	if fsDir.Covers(MustParseCapability("fs:/var/data")) {
-		t.Fatal("fs:/var/data/* must not cover parent path itself")
+	if !fsDir.Covers(MustParseCapability("fs:/var/data/sub/../ticks.parquet")) {
+		t.Fatal("expected normalized subpath inside /var/data to be covered")
+	}
+	for _, escape := range []string{
+		"fs:/var/data",
+		"fs:/var/data/.",
+		"fs:/var/data/../secrets",
+		"fs:/var/data/../../etc/passwd",
+		"fs:/var/data/sub/../../secrets",
+		`fs:/var/data\..\secrets`,
+	} {
+		if fsDir.Covers(MustParseCapability(escape)) {
+			t.Errorf("fs:/var/data/* must not cover %q", escape)
+		}
+	}
+
+	relDir := MustParseCapability("fs:data/*")
+	if !relDir.Covers(MustParseCapability("fs:data/sub/file.csv")) {
+		t.Fatal("expected relative fs wildcard to cover child path")
+	}
+	for _, relEscape := range []string{
+		"fs:data",
+		"fs:data/.",
+		"fs:data/../secrets",
+		"fs:data/../../etc/passwd",
+		"fs:/var/data/file.csv",
+	} {
+		if relDir.Covers(MustParseCapability(relEscape)) {
+			t.Errorf("fs:data/* must not cover %q", relEscape)
+		}
+	}
+
+	rootWildcard := MustParseCapability("fs:/*")
+	if !rootWildcard.Covers(MustParseCapability("fs:/var/data/ticks.parquet")) {
+		t.Fatal("expected fs:/* to cover absolute file")
+	}
+	if rootWildcard.Covers(MustParseCapability("fs:/")) {
+		t.Fatal("fs:/* must not cover bare root /")
+	}
+	if MustParseCapability("fs:../escape/*").Covers(MustParseCapability("fs:../escape/a")) {
+		t.Fatal("grant containing .. must never cover anything")
 	}
 
 	for _, bad := range []string{"", "NET:example.com", "net:", "net:bad host", "net:bad\nline"} {
