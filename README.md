@@ -7,7 +7,7 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 ## Architecture Layers
 
 1. **`internal/nodegraph` (`ntnodegraph`)** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, and headless editing API. Contains zero scheduling, timing, or host I/O logic.
-2. **`nebula` (Milestone 2+)** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go and wazero/Extism WebAssembly nodes under a fail-closed capability model, with live hot-reload rewiring.
+2. **`nebula` & `nodes`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go (and in Milestone 4, wazero/Extism WebAssembly) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, and `nthtml` surface rendering.
 
 ## Quick Start
 
@@ -17,12 +17,15 @@ Requires Go 1.26.8+ and [Task](https://taskfile.dev).
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1 Hacker News spec validation, headless edit, and diff example
+# Run the Milestone 1 spec/diff example and Milestone 2 Hacker News runtime example
 task example-m1
+task example-m2
 
-# Format or inspect graph specs via the CLI
-./bin/nebula fmt examples/m1-hn-spec/hn-frontpage.yaml
-./bin/nebula fmt --json examples/m1-hn-spec/hn-frontpage.yaml
+# Inspect node catalog, validate, format, or run graph specs via the CLI
+./bin/nebula catalog
+./bin/nebula validate examples/m2-hn-runtime/hn-frontpage.yaml
+./bin/nebula run --once --cap net:hacker-news.firebaseio.com examples/m2-hn-runtime/hn-frontpage.yaml
+./bin/nebula fmt examples/m2-hn-runtime/hn-frontpage.yaml
 ./bin/nebula schema
 
 # Run the full CI gate (fmt, tidy, verify, golangci-lint, govulncheck, vet, race tests, js/wasm gate, notices, fuzz)
@@ -60,7 +63,7 @@ edges:
 ## Milestone Roadmap
 
 - [x] **Milestone 1 — Spec and model:** `internal/nodegraph` types, YAML/JSON codecs, validator, Draft 2020-12 JSON Schema, headless edit & diff API, round-trip & fuzz tests (`examples/m1-hn-spec`, [design note](docs/design/2026-11-10-m1-nodegraph-spec-and-model.md)).
-- [ ] **Milestone 2 — Nebula minimal runtime:** Native Go nodes, hot/cold inlets, frame clock, `signal` & `frame` edges, Hacker News graph into `surface/nthtml`.
+- [x] **Milestone 2 — Nebula minimal runtime:** Native Go nodes (`source/http@1`, `source/timer@1`, `transform/hn-typesetter@1`, `surface/nthtml@1`, `surface/log@1`), hot/cold inlets, 60 Hz frame clock, `signal`/`frame`/`event` edges, fail-closed host capability & SSRF policy, Hacker News graph into `surface/nthtml` (`examples/m2-hn-runtime`, [design note](docs/design/2026-11-10-m2-nebula-minimal-runtime.md)).
 - [ ] **Milestone 3 — The fourth-node test:** Add an unplanned transform or second surface by editing only the spec.
 - [ ] **Milestone 4 — WASM hosting:** WASI node execution under Extism/wazero behind `NodeHost`, capability enforcement, call-overhead benchmark.
 - [ ] **Milestone 5 — Hot reload:** Live graph rewiring without restarting unaffected nodes.

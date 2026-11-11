@@ -1,0 +1,33 @@
+// Copyright (c) 2026 Neomantra Corp. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
+
+// Package nodes provides Nebula's built-in native Go source, transform, and
+// surface node implementations.
+package nodes
+
+import "nimbleterminal.dev/nebula"
+
+// RegisterCore registers Nebula's core native node types into cat.
+func RegisterCore(cat *nebula.Catalog) error {
+	for _, desc := range []nebula.NodeDescriptor{
+		HTTPSourceDescriptor(),
+		TimerSourceDescriptor(),
+		HNTypesetterDescriptor(),
+		NTHTMLSurfaceDescriptor(),
+		LogSurfaceDescriptor(),
+	} {
+		if err := cat.Register(desc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DefaultCatalog constructs a new Catalog populated with RegisterCore.
+func DefaultCatalog() *nebula.Catalog {
+	cat := nebula.NewCatalog()
+	if err := RegisterCore(cat); err != nil {
+		panic(err)
+	}
+	return cat
+}

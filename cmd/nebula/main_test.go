@@ -5,6 +5,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,5 +159,76 @@ groups:
 	}
 	if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
 		t.Fatalf("fmt -w changed file permissions from 0600 to %04o", gotPerm)
+	}
+
+	// Verify catalog, validate, and run (fail-closed without --cap, success with --cap).
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"catalog"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("catalog exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "transform/hn-typesetter@1") || !strings.Contains(out.String(), "[frame-bound]") {
+		t.Fatalf("unexpected catalog output:\n%s", out.String())
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"id": 1, "title": "CLI Run Story", "url": "https://example.com", "by": "cli", "score": 50, "descendants": 4}]`))
+	}))
+	defer srv.Close()
+
+	runSpecPath := filepath.Join(dir, "hn-run.yaml")
+	runSpec := fmt.Sprintf(`version: 1
+name: cli-hn
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:127.0.0.1]
+    params:
+      url: %q
+      poll: 60s
+  typeset:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 5
+  view:
+    type: surface/nthtml@1
+edges:
+  - from: hn.body
+    to: typeset.json
+  - from: typeset.document
+    to: view.document
+`, srv.URL+"/v0/topstories.json")
+	if err := os.WriteFile(runSpecPath, []byte(runSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validate", runSpecPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("validate exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "valid: cli-hn") {
+		t.Fatalf("unexpected validate output: %s", out.String())
+	}
+
+	// Without --cap, nebula run MUST fail closed!
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"run", "--once", runSpecPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatal("nebula run without --cap unexpectedly succeeded")
+	}
+	if !strings.Contains(errBuf.String(), "capability denied") {
+		t.Fatalf("expected capability denied error, got: %s", errBuf.String())
+	}
+
+	// With --cap net:127.0.0.1 and --allow-private-net, nebula run --once renders and exits 0.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"run", "--once", "--allow-private-net", "--cap", "net:127.0.0.1", runSpecPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("nebula run exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "CLI Run Story") {
+		t.Fatalf("expected rendered CLI Run Story in stdout:\n%s", out.String())
 	}
 }

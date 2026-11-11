@@ -1,0 +1,303 @@
+// Copyright (c) 2026 Neomantra Corp. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
+
+package nebula
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+)
+
+// Default network safety bounds for capability-scoped host HTTP fetches.
+const (
+	DefaultMaxResponseBytes int64 = 4 << 20 // 4 MiB
+	DefaultRequestTimeout         = 15 * time.Second
+	defaultMaxRedirects           = 5
+)
+
+// Sentinel errors for host capability policy and scoped I/O.
+var (
+	ErrCapabilityDenied = errors.New("nebula: capability denied by host policy")
+	ErrNetworkBlocked   = errors.New("nebula: network target blocked by policy")
+	ErrResponseTooLarge = errors.New("nebula: HTTP response exceeds byte limit")
+)
+
+// Policy configures the host-granted capabilities and I/O safety bounds for a
+// Nebula Engine instance.
+//
+// Zero-value Policy fails closed and grants zero capabilities.
+type Policy struct {
+	// Grants lists the capabilities explicitly granted by the host. A capability
+	// declared by a node in Spec is permitted iff at least one valid entry in
+	// Grants covers it via Capability.Covers.
+	Grants []nodegraph.Capability
+
+	// AllowPrivateNet permits HTTP connections to loopback, link-local, and
+	// RFC 1918 / RFC 4193 private addresses (intended for local development and
+	// hermetic tests). False by default to prevent SSRF.
+	AllowPrivateNet bool
+
+	// MaxResponseBytes caps the response body size read by FetchHTTP. Zero
+	// defaults to DefaultMaxResponseBytes (4 MiB).
+	MaxResponseBytes int64
+
+	// RequestTimeout bounds the total duration of a single FetchHTTP call. Zero
+	// defaults to DefaultRequestTimeout (15s).
+	RequestTimeout time.Duration
+
+	// HTTPTransport optionally overrides the underlying http.RoundTripper used
+	// after all capability, redirect, and URL checks pass.
+	HTTPTransport http.RoundTripper
+}
+
+// Allows reports whether Policy grants req.
+func (p Policy) Allows(req nodegraph.Capability) bool {
+	if !req.Valid() {
+		return false
+	}
+	for _, g := range p.Grants {
+		if g.Valid() && g.Covers(req) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifySpecCapabilities checks that every capability declared on every node in
+// spec is granted by policy. Nodes are checked in deterministic ID order.
+func VerifySpecCapabilities(spec *nodegraph.Spec, policy Policy) error {
+	if spec == nil {
+		return fmt.Errorf("%w: nil spec", nodegraph.ErrInvalidSpec)
+	}
+	for _, id := range slices.Sorted(maps.Keys(spec.Nodes)) {
+		node := spec.Nodes[id]
+		for _, c := range node.Capabilities {
+			if !policy.Allows(c) {
+				return fmt.Errorf("node %q: %w: %q", id, ErrCapabilityDenied, c)
+			}
+		}
+	}
+	return nil
+}
+
+// HTTPResponse is plain, bounded response data returned by HostServices.FetchHTTP.
+type HTTPResponse struct {
+	StatusCode  int
+	ContentType string
+	FinalURL    string
+	Body        []byte
+}
+
+type scopedHTTPFetcher struct {
+	nodeID   string
+	nodeCaps []nodegraph.Capability
+	policy   Policy
+	client   *http.Client
+	maxBytes int64
+	timeout  time.Duration
+}
+
+func newScopedHTTPFetcher(nodeID string, nodeCaps []nodegraph.Capability, policy Policy) *scopedHTTPFetcher {
+	maxBytes := policy.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxResponseBytes
+	}
+	timeout := policy.RequestTimeout
+	if timeout <= 0 {
+		timeout = DefaultRequestTimeout
+	}
+
+	f := &scopedHTTPFetcher{
+		nodeID:   nodeID,
+		nodeCaps: append([]nodegraph.Capability(nil), nodeCaps...),
+		policy:   policy,
+		maxBytes: maxBytes,
+		timeout:  timeout,
+	}
+
+	transport := policy.HTTPTransport
+	if transport == nil {
+		transport = newSafeHTTPTransport(policy.AllowPrivateNet)
+	}
+
+	f.client = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= defaultMaxRedirects {
+				return fmt.Errorf("%w: exceeded %d redirects", ErrNetworkBlocked, defaultMaxRedirects)
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: refused HTTPS to HTTP redirect downgrade", ErrNetworkBlocked)
+			}
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			return f.authorizeURL(req.URL)
+		},
+	}
+	return f
+}
+
+func (f *scopedHTTPFetcher) authorizeURL(u *url.URL) error {
+	if u == nil {
+		return fmt.Errorf("%w: nil URL", ErrNetworkBlocked)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: unsupported URL scheme %q", ErrNetworkBlocked, u.Scheme)
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("%w: opaque URL forbidden", ErrNetworkBlocked)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: URL userinfo credentials forbidden", ErrNetworkBlocked)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fmt.Errorf("%w: URL missing hostname", ErrNetworkBlocked)
+	}
+	if !f.policy.AllowPrivateNet {
+		if isLocalHostname(host) {
+			return fmt.Errorf("%w: local/private hostname %q forbidden", ErrNetworkBlocked, host)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && isForbiddenIP(ip) {
+			return fmt.Errorf("%w: non-public IP %s forbidden", ErrNetworkBlocked, ip)
+		}
+	}
+
+	reqCap := nodegraph.Capability{Kind: "net", Scope: host}
+	if !reqCap.Valid() {
+		return fmt.Errorf("%w: invalid target host %q", ErrNetworkBlocked, host)
+	}
+	nodeAllowed := false
+	for _, nc := range f.nodeCaps {
+		if nc.Valid() && nc.Covers(reqCap) {
+			nodeAllowed = true
+			break
+		}
+	}
+	if !nodeAllowed {
+		return fmt.Errorf("node %q: %w: %q not declared on node", f.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	if !f.policy.Allows(reqCap) {
+		return fmt.Errorf("node %q: %w: %q", f.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	return nil
+}
+
+func (f *scopedHTTPFetcher) Fetch(ctx context.Context, method, rawURL string) (HTTPResponse, error) {
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return HTTPResponse{}, fmt.Errorf("%w: unsupported HTTP method %q", ErrNetworkBlocked, method)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return HTTPResponse{}, fmt.Errorf("%w: %v", ErrNetworkBlocked, err)
+	}
+	if err := f.authorizeURL(parsed); err != nil {
+		return HTTPResponse{}, err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, f.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, method, parsed.String(), nil)
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	req.Header.Set("User-Agent", "Nebula/0.1 (+https://nimbleterminal.dev)")
+	req.Header.Set("Accept", "application/json, text/html, */*;q=0.8")
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBytes+1))
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	if int64(len(body)) > f.maxBytes {
+		return HTTPResponse{}, fmt.Errorf("%w: limit %d bytes", ErrResponseTooLarge, f.maxBytes)
+	}
+
+	finalURL := parsed.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	return HTTPResponse{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		FinalURL:    finalURL,
+		Body:        body,
+	}, nil
+}
+
+func isLocalHostname(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	return false
+}
+
+var (
+	nat64WellKnown  = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local      = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour       = netip.MustParsePrefix("2002::/16")
+	teredo          = netip.MustParsePrefix("2001::/32")
+	v4Compatible    = netip.MustParsePrefix("::/96")
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetwork     = netip.MustParsePrefix("0.0.0.0/8")
+	ietfProtocol    = netip.MustParsePrefix("192.0.0.0/24")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func isForbiddenIP(addr netip.Addr) bool {
+	return forbiddenAddr(addr.Unmap(), 0)
+}
+
+func forbiddenAddr(a netip.Addr, depth int) bool {
+	if depth > 1 || !a.IsValid() {
+		return true
+	}
+	if a.IsLoopback() ||
+		a.IsPrivate() ||
+		a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() ||
+		a.IsInterfaceLocalMulticast() ||
+		a.IsMulticast() ||
+		a.IsUnspecified() {
+		return true
+	}
+	if a.Is4() {
+		return cgnatPrefix.Contains(a) ||
+			thisNetwork.Contains(a) ||
+			ietfProtocol.Contains(a) ||
+			benchmarkPrefix.Contains(a)
+	}
+	switch {
+	case nat64Local.Contains(a), teredo.Contains(a):
+		return true
+	case nat64WellKnown.Contains(a), v4Compatible.Contains(a):
+		b := a.As16()
+		return forbiddenAddr(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), depth+1)
+	case sixToFour.Contains(a):
+		b := a.As16()
+		return forbiddenAddr(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), depth+1)
+	}
+	return false
+}

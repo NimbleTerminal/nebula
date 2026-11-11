@@ -4,6 +4,13 @@ All notable changes to `nebula` and `internal/nodegraph` are documented in this 
 
 ## [Unreleased]
 
+### Added (2026-11-10 — Milestone 2: Nebula Minimal Runtime)
+- `nebula`: push-based, frame-synchronous `Engine`, `Catalog`, `NodeDescriptor`, `Clock` (`TickerClock` at default 60 Hz and deterministic `ManualClock`), immutable `Value` + edge boundary `CoerceValue`, Max/MSP hot/cold inlets (leftmost hot by default), `signal`/`frame`/`event` routing (`frame` coalescing + feedback cycle breaking), and node error/panic fault isolation.
+- `nebula`: fail-closed `Policy` and per-node capability-scoped HTTP fetcher (`VerifySpecCapabilities`, redirect hostname/downgrade vetting, response size ceilings, and `ntbrowser/netpolicy`-aligned private IP / IPv6 transition SSRF blocking).
+- `nodes`: native core node pack (`source/http@1`, `source/timer@1`, `transform/hn-typesetter@1`, `surface/nthtml@1` backed by `nimbleterminal.dev/nthtml` and `nttypeset`, and `surface/log@1`) plus `FuzzHNTypesetter`.
+- `cmd/nebula`: `run`, `validate`, and `catalog` subcommands.
+- `examples/m2-hn-runtime`: runnable Hacker News pipeline (`hn-frontpage.yaml`) from `source/http@1` through `transform/hn-typesetter@1` into `surface/nthtml@1`.
+
 ### Added (2026-11-10 — Milestone 1: Spec and Model)
 - `internal/nodegraph`: declarative `Spec` v1 model (`nodes`, `edges`, `groups`, reserved `inlets`/`outlets` and `graph/` namespace for flatten-at-load subgraphs).
 - `internal/nodegraph`: static port type system (`bytes`, `string`, `number`, `bool`, `json`, `table`, `document`, `frame`, `texture`, `event`, `any`, plus `<param>` specializations) and explicit conservative `CheckCompatibility` coercion table.

@@ -1,28 +1,39 @@
 // Copyright (c) 2026 Neomantra Corp. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
 
-// Command nebula is the CLI for inspecting, formatting, and diffing
-// ntnodegraph specifications.
+// Command nebula is the CLI for inspecting, formatting, validating, diffing,
+// and executing ntnodegraph specifications on the Nebula runtime.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 
 	"github.com/spf13/pflag"
+
+	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/nodegraph"
+	"nimbleterminal.dev/nebula/nodes"
 )
 
 var version = "dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runContext(context.Background(), args, stdin, stdout, stderr)
+}
+
+func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -38,6 +49,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "schema":
 		_, _ = stdout.Write(nodegraph.SchemaV1JSON())
 		return 0
+	case "catalog":
+		return runCatalog(args[1:], stdout, stderr)
+	case "validate":
+		return runValidate(args[1:], stdout, stderr)
+	case "run":
+		return runGraph(ctx, args[1:], stdout, stderr)
 	case "fmt":
 		return runFmt(args[1:], stdin, stdout, stderr)
 	case "diff":
@@ -53,11 +70,182 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: nebula <command> [flags] [args]
 
 Commands:
+  run [flags] <spec.yaml>    Validate, authorize capabilities, and execute a graph
+  validate [--json] <file>   Validate a graph spec against Nebula's node catalog
+  catalog [--json]           List registered Nebula node types, ports, and capabilities
   fmt [--json] [-w] [file]   Parse and emit canonical diff-stable YAML (or JSON)
-  diff [--json] <a.yaml> <b.yaml>
-                             Compute structural diff between two graph specs
+  diff [--json] <a> <b>      Compute structural diff between two graph specs
   schema                     Print canonical JSON Schema v1 (Draft 2020-12)
   version                    Print version`)
+}
+
+func runCatalog(args []string, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("catalog", pflag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "Emit catalog as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "nebula catalog: unexpected positional arguments")
+		return 2
+	}
+
+	cat := nodes.DefaultCatalog()
+	if *asJSON {
+		data, err := cat.Registry().CatalogJSON()
+		if err != nil {
+			fmt.Fprintf(stderr, "nebula catalog: %v\n", err)
+			return 1
+		}
+		_, _ = stdout.Write(data)
+		_, _ = fmt.Fprintln(stdout)
+		return 0
+	}
+
+	for _, desc := range cat.Descriptors() {
+		td := desc.TypeDef
+		frameTag := ""
+		if desc.FrameBound {
+			frameTag = " [frame-bound]"
+		}
+		fmt.Fprintf(stdout, "%s%s — %s\n", td.ID, frameTag, td.Description)
+		for _, in := range td.Inlets {
+			temp := "cold"
+			if desc.IsInletHot(in.Name) {
+				temp = "hot"
+			}
+			req := ""
+			if in.Required {
+				req = ", required"
+			}
+			fmt.Fprintf(stdout, "  inlet  %-12s %-14s (%s%s)\n", in.Name, in.Type, temp, req)
+		}
+		for _, out := range td.Outlets {
+			fmt.Fprintf(stdout, "  outlet %-12s %-14s\n", out.Name, out.Type)
+		}
+	}
+	return 0
+}
+
+func runValidate(args []string, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("validate", pflag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "Emit validation report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "nebula validate: expected <spec-file>")
+		return 2
+	}
+
+	raw, err := os.ReadFile(filepath.Clean(fs.Arg(0)))
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
+		return 1
+	}
+	spec, err := nodegraph.Parse(raw)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
+		return 1
+	}
+	cat := nodes.DefaultCatalog()
+	report, err := nodegraph.Validate(spec, cat.Registry(), nodegraph.ValidateOptions{
+		Backend: nebula.BackendProfile(),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+		return 0
+	}
+	fmt.Fprintf(stdout, "valid: %s (nodes=%d edges=%d order=%v)\n",
+		spec.Name, len(spec.Nodes), len(report.Edges), report.TopologicalOrder)
+	return 0
+}
+
+func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
+	fs.SetOutput(stderr)
+	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses")
+	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
+	duration := fs.Duration("duration", 0, "Optional maximum run duration (e.g. 2s)")
+	once := fs.Bool("once", false, "Stop cleanly once reachable frame-bound surfaces complete their first render")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "nebula run: expected <spec-file>")
+		return 2
+	}
+
+	var grants []nodegraph.Capability
+	for _, rawCap := range *capFlags {
+		c, err := nodegraph.ParseCapability(rawCap)
+		if err != nil {
+			fmt.Fprintf(stderr, "nebula run: invalid --cap %q: %v\n", rawCap, err)
+			return 2
+		}
+		grants = append(grants, c)
+	}
+
+	clk, err := nebula.NewTickerClock(*fps)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 2
+	}
+
+	raw, err := os.ReadFile(filepath.Clean(fs.Arg(0)))
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 1
+	}
+	spec, err := nodegraph.Parse(raw)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 1
+	}
+
+	eng, err := nebula.NewEngine(spec, nodes.DefaultCatalog(), nebula.EngineOptions{
+		Policy: nebula.Policy{
+			Grants:          grants,
+			AllowPrivateNet: *allowPrivateNet,
+		},
+		Clock:                clk,
+		Output:               stdout,
+		StopAfterFirstRender: *once,
+		OnDiagnostic: func(d nebula.Diagnostic) {
+			if d.Err != nil {
+				fmt.Fprintf(stderr, "nebula [%s] node=%s: %s: %v\n", d.Level, d.NodeID, d.Message, d.Err)
+			} else {
+				fmt.Fprintf(stderr, "nebula [%s] node=%s: %s\n", d.Level, d.NodeID, d.Message)
+			}
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 1
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if *duration > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, *duration)
+		defer cancel()
+	}
+
+	if err := eng.Run(runCtx); err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

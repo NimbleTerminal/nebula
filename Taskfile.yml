@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec
+  WASM_PKGS: . ./nodes ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -87,6 +87,7 @@ tasks:
         ./internal/nodegraph:FuzzParseJSON
         ./internal/nodegraph:FuzzParseDataType
         ./internal/nodegraph:FuzzParseTypeID
+        ./nodes:FuzzHNTypesetter
     env:
       NEBULA_FUZZ_DURATION: '{{.DURATION}}'
     cmds:
@@ -99,6 +100,7 @@ tasks:
       - go build -mod=readonly ./...
       - go build -mod=readonly -o bin/nebula{{.EXE}} ./cmd/nebula
       - go build -mod=readonly -o bin/m1-hn-spec{{.EXE}} ./examples/m1-hn-spec
+      - go build -mod=readonly -o bin/m2-hn-runtime{{.EXE}} ./examples/m2-hn-runtime
 
   test:
     desc: Run the test suite under the race detector
@@ -142,3 +144,8 @@ tasks:
     desc: Run the Milestone 1 Hacker News spec, validation, and diff example
     cmds:
       - go run ./examples/m1-hn-spec
+
+  example-m2:
+    desc: Run the Milestone 2 Hacker News runtime pipeline example
+    cmds:
+      - go run ./examples/m2-hn-runtime

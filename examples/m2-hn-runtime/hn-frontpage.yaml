@@ -1,0 +1,30 @@
+version: 1
+name: hn-frontpage
+nodes:
+  hn:
+    type: source/http@1
+    capabilities:
+      - net:hacker-news.firebaseio.com
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui:
+      x: 40
+      y: 120
+  typeset:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 30
+    ui:
+      x: 320
+      y: 120
+  view:
+    type: surface/nthtml@1
+    ui:
+      x: 600
+      y: 120
+edges:
+  - from: hn.body
+    to: typeset.json
+  - from: typeset.document
+    to: view.document
