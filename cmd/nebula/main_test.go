@@ -343,3 +343,72 @@ edges:
 		t.Fatalf("source/timer@1 appears to have restarted back to 1:\n%s", stdout.String())
 	}
 }
+
+func TestCLIEditSubcommand(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"help"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("help exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "edit [flags] <spec.yaml>") {
+		t.Fatalf("help output missing edit subcommand:\n%s", out.String())
+	}
+
+	dir := t.TempDir()
+	capSpecPath := filepath.Join(dir, "cap-edit.yaml")
+	capSpec := `version: 1
+name: cap-edit
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:hacker-news.firebaseio.com]
+    params:
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+edges: []
+`
+	if err := os.WriteFile(capSpecPath, []byte(capSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flag validation errors return exit code 2.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"edit", "--mode", "bogus", capSpecPath}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for invalid --mode, got %d (%s)", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"edit", "--layout", "bogus", capSpecPath}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for invalid --layout, got %d (%s)", code, errBuf.String())
+	}
+
+	// Fail-closed capability denial happens before Bubble Tea starts!
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"edit", capSpecPath}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 for missing --cap, got %d (%s)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "capability denied") {
+		t.Fatalf("expected capability denied error in stderr, got: %s", errBuf.String())
+	}
+
+	// Creating a new spec via --new and immediately pressing ctrl+s then q saves canonical YAML and exits 0.
+	newSpecPath := filepath.Join(dir, "brand-new.yaml")
+	out.Reset()
+	errBuf.Reset()
+	// \x13 is Ctrl+S, followed by q to quit.
+	if code := run(
+		[]string{"edit", "--new", "brand-new-graph", "--mode", "grid", "--layout", "split", newSpecPath},
+		strings.NewReader("\x13q"),
+		&out,
+		&errBuf,
+	); code != 0 {
+		t.Fatalf("nebula edit --new exit %d: %s", code, errBuf.String())
+	}
+	saved, err := os.ReadFile(newSpecPath)
+	if err != nil {
+		t.Fatalf("expected Ctrl+S to save %s: %v", newSpecPath, err)
+	}
+	if !strings.Contains(string(saved), "name: brand-new-graph") {
+		t.Fatalf("unexpected saved YAML:\n%s", string(saved))
+	}
+}

@@ -1,0 +1,211 @@
+// Copyright (c) 2026 Neomantra Corp. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
+
+package studio
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"nimbleterminal.dev/nebula"
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
+	"nimbleterminal.dev/nebula/nodes"
+)
+
+const studioFixtureJSON = `[
+  {"id": 101, "title": "NimbleTerminal Vector Node Graph Studio", "url": "https://nimbleterminal.dev/studio", "by": "evan", "score": 320, "descendants": 84},
+  {"id": 102, "title": "Sandboxed WASI Plugins with wazero", "url": "https://wazero.io/", "by": "wasm_dev", "score": 195, "descendants": 41},
+  {"id": 103, "title": "Declarative Dataflow Without Spec Control Flow", "url": "https://cycling74.com/max", "by": "msp", "score": 150, "descendants": 29}
+]`
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestStudioLiveEditorRewiresRunningNebulaEngine(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "studio-live.yaml")
+
+	initialYAML := []byte(`version: 1
+name: studio-live
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:hacker-news.firebaseio.com]
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui: {x: 40, y: 100}
+  typeset:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 10
+    ui: {x: 340, y: 100}
+  view:
+    type: surface/nthtml@1
+    ui: {x: 640, y: 100}
+edges:
+  - from: hn.body
+    to: typeset.json
+  - from: typeset.document
+    to: view.document
+`)
+	if err := os.WriteFile(specPath, initialYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := nodegraph.ParseYAML(initialYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/json")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader([]byte(studioFixtureJSON))),
+			Header:     hdr,
+			Request:    req,
+		}, nil
+	})
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec:         spec,
+		SpecPath:            specPath,
+		Catalog:             nodes.DefaultCatalog(),
+		Policy:              nebula.Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("net:hacker-news.firebaseio.com")}, HTTPTransport: transport},
+		Clock:               clk,
+		Mode:                editor.RenderGrid,
+		Layout:              LayoutSplit,
+		Width:               136,
+		Height:              36,
+		ShowInspector:       true,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() {
+		if err := st.Shutdown(); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	}()
+
+	origHN, _ := st.Engine().Node("hn")
+	origTypeset, _ := st.Engine().Node("typeset")
+	origView, _ := st.Engine().Node("view")
+
+	awaitSurface := func(wantSubstr string) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = st.Engine().Barrier(ctx)
+			_, _ = clk.Advance(ctx, 16*time.Millisecond)
+			_ = st.Engine().Barrier(ctx)
+			_ = st.DrainEngineEvents()
+			if strings.Contains(st.LastSurfaceTTY(), wantSubstr) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for live surface containing %q; lastTTY:\n%s", wantSubstr, st.LastSurfaceTTY())
+	}
+
+	// 1. Initial 3-story live surface render appears in Studio's right pane.
+	awaitSurface("Hacker News — Top Stories (3)")
+	splitView := st.View().Content
+	if !strings.Contains(splitView, "NEBULA STUDIO") || !strings.Contains(splitView, "LIVE SURFACE") {
+		t.Fatalf("expected split studio chrome in View(), got:\n%s", splitView)
+	}
+
+	// 2. Pure visual layout edit in editor (move "view" + group [hn, typeset]) -> 0 restarts!
+	st.Editor().SelectNode("hn")
+	_, _ = st.Editor().ApplyEdits(nodegraph.MoveNode("view", 700, 140))
+	repMove := st.LastReloadReport()
+	if repMove == nil || repMove.RuntimeChanged || len(repMove.RestartedNodes) != 0 {
+		t.Fatalf("moving a node in Studio must produce RuntimeChanged=false, got %+v", repMove)
+	}
+
+	// 3. Splice transform/filter@1 into hn.body -> typeset.json via the visual editor!
+	st.Editor().SelectEdge(nodegraph.EdgeSpec{
+		From: nodegraph.PortRef{Node: "hn", Port: "body"},
+		To:   nodegraph.PortRef{Node: "typeset", Port: "json"},
+	})
+	filterID, _, err := st.Editor().SpliceNodeOnSelectedEdge(nodes.FilterTransformID)
+	if err != nil {
+		t.Fatalf("SpliceNodeOnSelectedEdge: %v", err)
+	}
+	repSplice := st.LastReloadReport()
+	if repSplice == nil || !slices.Equal(repSplice.KeptNodes, []string{"hn", "typeset", "view"}) || !slices.Equal(repSplice.AddedNodes, []string{filterID}) {
+		t.Fatalf("unexpected splice ReloadReport: %+v", repSplice)
+	}
+
+	// 4. Edit filter.keyword = "wazero" through the editor -> AutoTriggerOnReload updates live surface to 1 story!
+	if _, err := st.Editor().ApplyEdits(nodegraph.SetParam(filterID, "keyword", "wazero")); err != nil {
+		t.Fatalf("SetParam(keyword=wazero): %v", err)
+	}
+	awaitSurface("Hacker News — Top Stories (1)")
+	if !strings.Contains(st.LastSurfaceTTY(), "wazero") {
+		t.Fatalf("expected filtered story to contain wazero, got:\n%s", st.LastSurfaceTTY())
+	}
+
+	// Verify unaffected nodes were NEVER restarted!
+	curHN, _ := st.Engine().Node("hn")
+	curTypeset, _ := st.Engine().Node("typeset")
+	curView, _ := st.Engine().Node("view")
+	if curHN != origHN || curTypeset != origTypeset || curView != origView {
+		t.Fatal("expected hn, typeset, and view instances to survive live editor patching")
+	}
+
+	// 5. Unauthorized capability addition in editor is rejected by live Engine Policy and rolled back!
+	_, capErr := st.Editor().ApplyEdits(nodegraph.AddNode("rogue", nodegraph.NodeSpec{
+		Type:         nodes.HTTPSourceID,
+		Capabilities: []nodegraph.Capability{nodegraph.MustParseCapability("net:evil.example.com")},
+		Params:       map[string]any{"url": "https://evil.example.com/x"},
+	}))
+	if !errors.Is(capErr, nebula.ErrCapabilityDenied) {
+		t.Fatalf("expected ErrCapabilityDenied on rogue node add, got %v", capErr)
+	}
+	if _, exists := st.Editor().Spec().Nodes["rogue"]; exists {
+		t.Fatal("rogue node was not rolled back after capability rejection")
+	}
+
+	// 6. Cycle layouts (\ key) and save canonical YAML (SaveSpec).
+	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutGraphFull
+	_ = st.View()
+	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutOutputFull
+	_ = st.View()
+	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutSplit
+	_ = st.View()
+
+	if err := st.SaveSpec(); err != nil {
+		t.Fatalf("SaveSpec: %v", err)
+	}
+	savedBytes, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedSpec, err := nodegraph.ParseYAML(savedBytes)
+	if err != nil {
+		t.Fatalf("ParseYAML(saved): %v", err)
+	}
+	if _, ok := reloadedSpec.Nodes[filterID]; !ok {
+		t.Fatalf("saved spec missing spliced %q node", filterID)
+	}
+}

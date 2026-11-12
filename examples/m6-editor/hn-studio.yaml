@@ -1,0 +1,37 @@
+version: 1
+name: hn-studio
+description: Interactive Nebula Studio patch combining HTTP source, WASI typesetter, and NTHTML surface.
+groups:
+  ingest:
+    label: Feed Ingest
+    nodes: [hn]
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: ['net:hacker-news.firebaseio.com']
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui:
+      x: 60
+      y: 120
+      label: HN Feed
+  typeset:
+    type: wasm/neomantra.hn-typesetter@1
+    params:
+      limit: 10
+    ui:
+      x: 380
+      y: 120
+      label: WASI Typesetter
+  view:
+    type: surface/nthtml@1
+    ui:
+      x: 700
+      y: 120
+      label: Reader Surface
+edges:
+  - from: hn.body
+    to: typeset.json
+  - from: typeset.document
+    to: view.document

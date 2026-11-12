@@ -1,0 +1,795 @@
+// Copyright (c) 2026 Neomantra Corp. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
+
+// Package studio implements the interactive Split-Pane Nebula Studio TUI,
+// connecting the MIT-licensed ntnodegraph visual editor (internal/nodegraph/editor)
+// to a live running Nebula Engine so declarative graph edits hot-reload in real
+// time alongside live surface output and runtime telemetry.
+package studio
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image/color"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"nimbleterminal.dev/ntpicture"
+
+	"nimbleterminal.dev/nebula"
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
+	"nimbleterminal.dev/nebula/nodes"
+)
+
+// LayoutMode controls how the Graph Editor and Live Surface Output panes share
+// the terminal window.
+type LayoutMode uint8
+
+const (
+	// LayoutSplit places the visual Node Editor on the left and the Live
+	// Surface Output + Telemetry dock on the right.
+	LayoutSplit LayoutMode = iota
+	// LayoutGraphFull dedicates the full terminal window to the Node Editor.
+	LayoutGraphFull
+	// LayoutOutputFull dedicates the full terminal window to Live Surface Output.
+	LayoutOutputFull
+)
+
+// String returns a display name for the layout mode.
+func (l LayoutMode) String() string {
+	switch l {
+	case LayoutGraphFull:
+		return "GRAPH FULL"
+	case LayoutOutputFull:
+		return "OUTPUT FULL"
+	default:
+		return "SPLIT"
+	}
+}
+
+// Config configures a live Nebula Studio session.
+type Config struct {
+	InitialSpec         *nodegraph.Spec
+	SpecPath            string
+	Catalog             *nebula.Catalog
+	Policy              nebula.Policy
+	Clock               nebula.Clock
+	NodeHost            nebula.NodeHost
+	Mode                editor.RenderMode
+	Layout              LayoutMode
+	Width               int
+	Height              int
+	ShowInspector       bool
+	AutoTriggerOnReload bool
+}
+
+// RenderUpdateMsg notifies the Bubble Tea loop that the running Nebula Engine
+// rendered a new surface frame or emitted log lines.
+type RenderUpdateMsg struct {
+	Event nebula.FrameRenderEvent
+}
+
+// DiagnosticUpdateMsg notifies the Bubble Tea loop of a runtime diagnostic.
+type DiagnosticUpdateMsg struct {
+	Diag nebula.Diagnostic
+}
+
+type engineEventPump struct {
+	mu      sync.Mutex
+	renders []nebula.FrameRenderEvent
+	diags   []nebula.Diagnostic
+	logBuf  bytes.Buffer
+	notify  chan struct{}
+}
+
+func newEngineEventPump() *engineEventPump {
+	return &engineEventPump{
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (p *engineEventPump) pushRender(ev nebula.FrameRenderEvent) {
+	p.mu.Lock()
+	if len(p.renders) >= 16 {
+		p.renders = p.renders[len(p.renders)-15:]
+	}
+	p.renders = append(p.renders, ev)
+	p.mu.Unlock()
+	p.ping()
+}
+
+func (p *engineEventPump) pushDiag(d nebula.Diagnostic) {
+	p.mu.Lock()
+	if len(p.diags) >= 32 {
+		p.diags = p.diags[len(p.diags)-31:]
+	}
+	p.diags = append(p.diags, d)
+	p.mu.Unlock()
+	p.ping()
+}
+
+func (p *engineEventPump) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	if p.logBuf.Len()+len(b) > 64*1024 {
+		// Keep tail of log buffer bounded.
+		cur := p.logBuf.Bytes()
+		keep := min(len(cur), 32*1024)
+		tail := append([]byte(nil), cur[len(cur)-keep:]...)
+		p.logBuf.Reset()
+		_, _ = p.logBuf.Write(tail)
+	}
+	n, err := p.logBuf.Write(b)
+	p.mu.Unlock()
+	p.ping()
+	return n, err
+}
+
+func (p *engineEventPump) ping() {
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (p *engineEventPump) drain() ([]nebula.FrameRenderEvent, []nebula.Diagnostic, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := append([]nebula.FrameRenderEvent(nil), p.renders...)
+	p.renders = p.renders[:0]
+	d := append([]nebula.Diagnostic(nil), p.diags...)
+	p.diags = p.diags[:0]
+	logs := p.logBuf.String()
+	return r, d, logs
+}
+
+type pumpTickMsg struct{}
+
+// Model is the Bubble Tea v2 root model for Nebula Studio.
+type Model struct {
+	cfg       Config
+	catalog   *nebula.Catalog
+	engine    *nebula.Engine
+	runCtx    context.Context
+	cancelRun context.CancelFunc
+	runDone   chan error
+	pump      *engineEventPump
+
+	session    *ntpicture.TerminalSession
+	editor     *editor.Model
+	surfacePic *ntpicture.Picture
+
+	cols, rows     int
+	layout         LayoutMode
+	focusRightPane bool
+	scrollY        int
+
+	lastTTY        string
+	lastSurfaceID  string
+	hasRasterFrame bool
+	logHistory     []string
+	diagHistory    []string
+	lastReport     *nebula.ReloadReport
+	statusBanner   string
+	dirtyDisk      bool
+	closed         bool
+}
+
+// New creates and starts a live Nebula Studio Model (starting Engine.Run in a
+// supervised background goroutine; call Shutdown when finished).
+func New(parentCtx context.Context, cfg Config) (*Model, error) {
+	if cfg.InitialSpec == nil {
+		var err error
+		cfg.InitialSpec, err = nodegraph.NewSpec("studio")
+		if err != nil {
+			return nil, err
+		}
+	}
+	cat := cfg.Catalog
+	if cat == nil {
+		cat = nodes.DefaultCatalog()
+	}
+	cols := cfg.Width
+	if cols <= 0 {
+		cols = 128
+	}
+	rows := cfg.Height
+	if rows <= 0 {
+		rows = 34
+	}
+
+	pump := newEngineEventPump()
+	eng, err := nebula.NewEngine(cfg.InitialSpec, cat, nebula.EngineOptions{
+		Policy:   cfg.Policy,
+		Clock:    cfg.Clock,
+		NodeHost: cfg.NodeHost,
+		Output:   pump,
+		OnRender: func(ev nebula.FrameRenderEvent) {
+			pump.pushRender(ev)
+		},
+		OnDiagnostic: func(d nebula.Diagnostic) {
+			pump.pushDiag(d)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	runCtx, cancelRun := context.WithCancel(parentCtx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- eng.Run(runCtx)
+	}()
+
+	picSession := ntpicture.NewTerminalSession(ntpicture.TerminalOptions{})
+	surfPic := ntpicture.New(ntpicture.Options{
+		Session:  picSession,
+		AutoMode: true,
+		StableID: true,
+		Render: ntpicture.Config{
+			Fit:        ntpicture.FitContain,
+			Background: color.NRGBA{R: 11, G: 15, B: 25, A: 255},
+		},
+	})
+
+	m := &Model{
+		cfg:        cfg,
+		catalog:    cat,
+		engine:     eng,
+		runCtx:     runCtx,
+		cancelRun:  cancelRun,
+		runDone:    runDone,
+		pump:       pump,
+		session:    picSession,
+		surfacePic: surfPic,
+		cols:       cols,
+		rows:       rows,
+		layout:     cfg.Layout,
+	}
+
+	ed := editor.New(eng.Spec(), cat.Registry(), editor.Options{
+		BackendProfile: *nebula.BackendProfile(),
+		Mode:           cfg.Mode,
+		PictureSession: picSession,
+		Width:          cols / 2,
+		Height:         rows - 1,
+		ShowInspector:  cfg.ShowInspector,
+		Commit: func(next *nodegraph.Spec, _ nodegraph.SpecDiff) error {
+			rep, reloadErr := eng.Reload(runCtx, next)
+			if reloadErr != nil {
+				return reloadErr
+			}
+			m.lastReport = &rep
+			m.dirtyDisk = true
+			m.statusBanner = formatReloadSummary(rep)
+			if cfg.AutoTriggerOnReload && rep.RuntimeChanged {
+				m.TriggerSources()
+			}
+			return nil
+		},
+	})
+	m.editor = ed
+	m.applyPaneGeometry()
+	return m, nil
+}
+
+// Engine returns the underlying live *nebula.Engine.
+func (m *Model) Engine() *nebula.Engine {
+	return m.engine
+}
+
+// Editor returns the embedded *editor.Model.
+func (m *Model) Editor() *editor.Model {
+	return m.editor
+}
+
+// LastReloadReport returns the most recent live hot-reload report, if any.
+func (m *Model) LastReloadReport() *nebula.ReloadReport {
+	if m.lastReport == nil {
+		return nil
+	}
+	cp := *m.lastReport
+	return &cp
+}
+
+// LastSurfaceTTY returns the latest rendered TTY surface snapshot.
+func (m *Model) LastSurfaceTTY() string {
+	return m.lastTTY
+}
+
+// DrainEngineEvents immediately pulls any queued surface renders, logs, and
+// diagnostics from the running Engine into the Studio model (useful for
+// deterministic tests as well as the Bubble Tea event pump).
+func (m *Model) DrainEngineEvents() tea.Cmd {
+	renders, diags, rawLogs := m.pump.drain()
+	var cmds []tea.Cmd
+
+	for _, ev := range renders {
+		m.lastSurfaceID = ev.NodeID
+		if ev.Frame != nil {
+			m.hasRasterFrame = true
+			rgba := ev.Frame.RGBA()
+			if m.surfacePic != nil {
+				cmds = append(cmds, m.surfacePic.SetImageImmutable(rgba))
+			}
+		}
+		if ev.TTY != "" {
+			// Prefer human-readable TTY documents over raw Kitty APC strings from surface/image.
+			if !strings.Contains(ev.TTY, "\x1b_G") {
+				m.lastTTY = ev.TTY
+			}
+		}
+	}
+
+	for _, d := range diags {
+		entry := fmt.Sprintf("[%s] %s: %s", d.Level, d.NodeID, d.Message)
+		if d.Err != nil {
+			entry += ": " + d.Err.Error()
+		}
+		m.diagHistory = appendBounded(m.diagHistory, entry, 24)
+	}
+
+	if rawLogs != "" {
+		// Split last few non-empty lines from surface/log or TTY output when no NTHTML TTY is set.
+		lines := strings.Split(strings.TrimRight(rawLogs, "\n"), "\n")
+		if len(lines) > 12 {
+			lines = lines[len(lines)-12:]
+		}
+		m.logHistory = lines
+	}
+
+	return tea.Batch(cmds...)
+}
+
+// TriggerSources injects an immediate bang event into any source node exposing
+// a "trigger" event inlet (such as source/http@1) or a "tick" event outlet
+// (such as source/timer@1) so live edits reflect on surfaces immediately.
+func (m *Model) TriggerSources() {
+	spec := m.engine.Spec()
+	if spec == nil {
+		return
+	}
+	reg := m.catalog.Registry()
+	for _, id := range spec.SortedNodeIDs() {
+		nspec := spec.Nodes[id]
+		def, ok := reg.Lookup(nspec.Type)
+		if !ok {
+			continue
+		}
+		if in, hasTrigger := def.Inlet("trigger"); hasTrigger && in.Type.Base == nodegraph.BaseEvent {
+			_ = m.engine.SendInput(m.runCtx, id, "trigger", nebula.BangValue())
+			continue
+		}
+		for _, out := range def.Outlets {
+			if out.Type.Base == nodegraph.BaseEvent && nspec.Type.Namespace == nodegraph.NamespaceSource {
+				_ = m.engine.Inject(m.runCtx, id, out.Name, nebula.BangValue())
+			}
+		}
+	}
+}
+
+// SaveSpec writes the canonical diff-stable YAML representation of the current
+// editor Spec to SpecPath via atomic temp-file rename.
+func (m *Model) SaveSpec() error {
+	if m.cfg.SpecPath == "" {
+		return fmt.Errorf("studio: no spec file path configured")
+	}
+	data, err := nodegraph.MarshalYAML(m.editor.Spec())
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(m.cfg.SpecPath)
+	tmp := filepath.Join(dir, "."+filepath.Base(m.cfg.SpecPath)+".nebula.tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, m.cfg.SpecPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	m.dirtyDisk = false
+	m.statusBanner = "Saved canonical YAML -> " + m.cfg.SpecPath
+	return nil
+}
+
+// Shutdown stops the running Nebula Engine and closes terminal image sessions.
+func (m *Model) Shutdown() error {
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	m.cancelRun()
+	err := <-m.runDone
+	if m.editor != nil {
+		if cmd := m.editor.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}
+	if m.surfacePic != nil {
+		if cmd := m.surfacePic.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}
+	if m.session != nil {
+		m.session.Close()
+	}
+	return err
+}
+
+func (m *Model) waitNextEngineEvent() tea.Cmd {
+	runCtx := m.runCtx
+	notify := m.pump.notify
+	return func() tea.Msg {
+		select {
+		case <-runCtx.Done():
+			return nil
+		case <-notify:
+			return pumpTickMsg{}
+		case <-time.After(120 * time.Millisecond):
+			return pumpTickMsg{}
+		}
+	}
+}
+
+// Init implements tea.Model.
+func (m *Model) Init() tea.Cmd {
+	var cmds []tea.Cmd
+	if m.session != nil {
+		cmds = append(cmds, m.session.Init())
+	}
+	if m.editor != nil {
+		cmds = append(cmds, m.editor.Init())
+	}
+	if m.surfacePic != nil {
+		cmds = append(cmds, m.surfacePic.Init())
+	}
+	cmds = append(cmds, m.waitNextEngineEvent())
+	return tea.Batch(cmds...)
+}
+
+// Update implements tea.Model.
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	// Forward terminal capability & image preparation events to shared session + surfacePic.
+	if m.surfacePic != nil {
+		if cmd := m.surfacePic.Update(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
+	switch ev := msg.(type) {
+	case pumpTickMsg:
+		cmds = append(cmds, m.DrainEngineEvents(), m.waitNextEngineEvent())
+		return m, tea.Batch(cmds...)
+
+	case tea.WindowSizeMsg:
+		m.cols = max(40, ev.Width)
+		m.rows = max(12, ev.Height)
+		cmds = append(cmds, m.applyPaneGeometry())
+		return m, tea.Batch(cmds...)
+
+	case tea.KeyPressMsg:
+		key := ev.String()
+		if key == "ctrl+c" || (key == "q" && !m.editor.WantCaptureKeyboard()) {
+			edClose := m.editor.Close()
+			surfClose := m.surfacePic.Close()
+			m.cancelRun()
+			return m, tea.Sequence(tea.Batch(edClose, surfClose), tea.Quit)
+		}
+		if key == "ctrl+s" && !m.editor.WantCaptureKeyboard() {
+			if err := m.SaveSpec(); err != nil {
+				m.statusBanner = "Save failed: " + err.Error()
+			}
+			return m, nil
+		}
+		if !m.editor.WantCaptureKeyboard() {
+			switch key {
+			case "\\", "F":
+				m.layout = (m.layout + 1) % 3
+				cmds = append(cmds, m.applyPaneGeometry())
+				return m, tea.Batch(cmds...)
+			case "tab":
+				if m.layout == LayoutSplit {
+					m.focusRightPane = !m.focusRightPane
+					return m, nil
+				}
+			case "b":
+				m.TriggerSources()
+				m.statusBanner = "Triggered live event sources"
+				return m, nil
+			}
+			if m.focusRightPane || m.layout == LayoutOutputFull {
+				switch key {
+				case "j", "down":
+					m.scrollY++
+					return m, nil
+				case "k", "up":
+					m.scrollY = max(0, m.scrollY-1)
+					return m, nil
+				case "0", "home":
+					m.scrollY = 0
+					return m, nil
+				}
+			}
+		}
+
+	case tea.MouseClickMsg:
+		leftW, _ := m.paneWidths()
+		mx := ev.Mouse().X
+		if m.layout == LayoutSplit {
+			if mx >= leftW {
+				m.focusRightPane = true
+				return m, nil
+			}
+			m.focusRightPane = false
+		}
+	}
+
+	// Forward input & resize events to the Graph Editor when visible.
+	if m.layout != LayoutOutputFull && m.editor != nil {
+		if _, isWinSize := msg.(tea.WindowSizeMsg); !isWinSize {
+			_, cmd := m.editor.Update(msg)
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+	}
+
+	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) paneWidths() (leftCols, rightCols int) {
+	switch m.layout {
+	case LayoutGraphFull:
+		return m.cols, 0
+	case LayoutOutputFull:
+		return 0, m.cols
+	default:
+		if m.cols < 76 {
+			return m.cols, 0
+		}
+		rightW := max(32, min(58, (m.cols*2)/5))
+		return m.cols - rightW - 1, rightW
+	}
+}
+
+func (m *Model) applyPaneGeometry() tea.Cmd {
+	leftW, rightW := m.paneWidths()
+	bodyH := max(6, m.rows-1) // 1 top studio bar
+	var cmds []tea.Cmd
+
+	if m.editor != nil {
+		m.editor.SetScreenOffset(0, 1)
+		if leftW > 0 {
+			cmds = append(cmds, m.editor.SetSize(leftW, bodyH))
+		} else if m.editor.Picture() != nil {
+			cmds = append(cmds, m.editor.Picture().SetVisible(false))
+		}
+	}
+
+	if m.surfacePic != nil {
+		if rightW > 0 && m.hasRasterFrame {
+			previewRows := max(4, bodyH/2-2)
+			cmds = append(cmds, m.surfacePic.SetVisible(true), m.surfacePic.SetSize(max(8, rightW-2), previewRows))
+		} else {
+			cmds = append(cmds, m.surfacePic.SetVisible(false))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// View implements tea.Model.
+func (m *Model) View() tea.View {
+	topBar := m.renderStudioBar(m.cols)
+	bodyH := max(6, m.rows-1)
+	leftW, rightW := m.paneWidths()
+
+	var body string
+	switch {
+	case leftW > 0 && rightW > 0:
+		leftView := m.editor.View()
+		divider := renderVerticalDivider(bodyH, m.focusRightPane)
+		rightView := m.renderOutputPane(rightW, bodyH)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, leftView, divider, rightView)
+	case leftW > 0:
+		body = m.editor.View()
+	default:
+		body = m.renderOutputPane(rightW, bodyH)
+	}
+
+	v := tea.NewView(topBar + "\n" + body)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}
+
+func (m *Model) renderStudioBar(width int) string {
+	stats := m.engine.Stats()
+	dirtyMark := ""
+	if m.dirtyDisk {
+		dirtyMark = "*"
+	}
+	left := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#020617")).
+		Background(lipgloss.Color("#38BDF8")).
+		Padding(0, 1).
+		Render("NEBULA STUDIO")
+
+	layoutTag := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#E2E8F0")).
+		Background(lipgloss.Color("#1E293B")).
+		Padding(0, 1).
+		Render(m.layout.String())
+
+	fileLabel := m.cfg.SpecPath
+	if fileLabel == "" {
+		fileLabel = m.editor.Spec().Name + ".yaml"
+	}
+	telemetry := fmt.Sprintf(" %s%s │ frames:%d reloads:%d renders:%d faults:%d │ [\\]layout [b]ang [Ctrl+S]save [q]uit",
+		filepath.Base(fileLabel), dirtyMark, stats.Frames, stats.Reloads, stats.SurfaceRenders, stats.FaultedNodes)
+
+	right := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#CBD5E1")).
+		Render(telemetry)
+
+	row := lipgloss.JoinHorizontal(lipgloss.Center, left, layoutTag, right)
+	return lipgloss.NewStyle().
+		Width(width).
+		MaxWidth(width).
+		Background(lipgloss.Color("#020617")).
+		Render(row)
+}
+
+func renderVerticalDivider(height int, rightFocused bool) string {
+	col := "#1E293B"
+	if rightFocused {
+		col = "#38BDF8"
+	}
+	s := lipgloss.NewStyle().Foreground(lipgloss.Color(col)).Background(lipgloss.Color("#0B0F19"))
+	rows := make([]string, height)
+	for i := range rows {
+		rows[i] = s.Render("│")
+	}
+	return strings.Join(rows, "\n")
+}
+
+func (m *Model) renderOutputPane(cols, rows int) string {
+	if cols <= 0 || rows <= 0 {
+		return ""
+	}
+	hdrBG := "#1E293B"
+	if m.focusRightPane {
+		hdrBG = "#0369A1"
+	}
+	surfTitle := "LIVE NEBULA SURFACE"
+	if m.lastSurfaceID != "" {
+		surfTitle = fmt.Sprintf("LIVE SURFACE · %s", m.lastSurfaceID)
+	}
+	hdr := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Bold(true).
+		Foreground(lipgloss.Color("#F8FAFC")).
+		Background(lipgloss.Color(hdrBG)).
+		Padding(0, 1).
+		Render(surfTitle)
+
+	telemRows := min(7, max(4, rows/4))
+	contentRows := max(2, rows-1-telemRows)
+
+	var surfaceLines []string
+	if m.hasRasterFrame && m.surfacePic != nil && m.surfacePic.View() != "" {
+		picLines := strings.Split(m.surfacePic.View(), "\n")
+		surfaceLines = append(surfaceLines, picLines...)
+	}
+	if m.lastTTY != "" {
+		ttyLines := strings.Split(strings.TrimRight(m.lastTTY, "\n"), "\n")
+		surfaceLines = append(surfaceLines, ttyLines...)
+	} else if len(m.logHistory) > 0 {
+		surfaceLines = append(surfaceLines, m.logHistory...)
+	}
+	if len(surfaceLines) == 0 {
+		surfaceLines = []string{
+			"Waiting for first surface render...",
+			"Press [b] to trigger event sources.",
+		}
+	}
+
+	start := min(max(0, len(surfaceLines)-1), max(0, m.scrollY))
+	if len(surfaceLines) <= contentRows {
+		start = 0
+	}
+	visible := surfaceLines[start:min(len(surfaceLines), start+contentRows)]
+
+	lineStyle := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Foreground(lipgloss.Color("#E2E8F0")).
+		Background(lipgloss.Color("#0B0F19")).
+		Padding(0, 1)
+
+	renderedContent := make([]string, 0, contentRows)
+	for i := 0; i < contentRows; i++ {
+		raw := ""
+		if i < len(visible) {
+			raw = ansi.Truncate(visible[i], max(1, cols-2), "…")
+		}
+		renderedContent = append(renderedContent, lineStyle.Render(raw))
+	}
+
+	telem := m.renderTelemetryBlock(cols, telemRows)
+	return hdr + "\n" + strings.Join(renderedContent, "\n") + "\n" + telem
+}
+
+func (m *Model) renderTelemetryBlock(cols, rows int) string {
+	hdr := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Bold(true).
+		Foreground(lipgloss.Color("#94A3B8")).
+		Background(lipgloss.Color("#111827")).
+		Padding(0, 1).
+		Render("HOT-RELOAD & DIAGNOSTICS")
+
+	var lines []string
+	if m.statusBanner != "" {
+		lines = append(lines, "⟳ "+m.statusBanner)
+	}
+	if m.lastReport != nil {
+		r := m.lastReport
+		lines = append(lines, fmt.Sprintf("kept=%v +added=%v ↻restart=%v -rem=%v",
+			r.KeptNodes, r.AddedNodes, r.RestartedNodes, r.RemovedNodes))
+	}
+	for i := max(0, len(m.logHistory)-2); i < len(m.logHistory); i++ {
+		lines = append(lines, "log: "+ansi.Strip(m.logHistory[i]))
+	}
+	for i := max(0, len(m.diagHistory)-2); i < len(m.diagHistory); i++ {
+		lines = append(lines, "diag: "+m.diagHistory[i])
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "Engine running · 0 reloads · 0 diagnostics")
+	}
+
+	rowStyle := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Foreground(lipgloss.Color("#94A3B8")).
+		Background(lipgloss.Color("#0F172A")).
+		Padding(0, 1)
+
+	out := make([]string, 0, rows)
+	out = append(out, hdr)
+	for i := 0; i < rows-1; i++ {
+		txt := ""
+		if i < len(lines) {
+			txt = ansi.Truncate(lines[i], max(1, cols-2), "…")
+		}
+		out = append(out, rowStyle.Render(txt))
+	}
+	return strings.Join(out, "\n")
+}
+
+func formatReloadSummary(rep nebula.ReloadReport) string {
+	if !rep.RuntimeChanged {
+		return fmt.Sprintf("UI/group layout synced (kept %d nodes, 0 restarts)", len(rep.KeptNodes))
+	}
+	return fmt.Sprintf("Hot-reloaded: kept=%d added=%d restarted=%d removed=%d",
+		len(rep.KeptNodes), len(rep.AddedNodes), len(rep.RestartedNodes), len(rep.RemovedNodes))
+}
+
+func appendBounded(slice []string, item string, capLimit int) []string {
+	slice = append(slice, item)
+	if len(slice) > capLimit {
+		slice = slice[len(slice)-capLimit:]
+	}
+	return slice
+}

@@ -13,13 +13,17 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/pflag"
 
 	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/nodegraph"
+	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
 	"nimbleterminal.dev/nebula/nodes"
+	"nimbleterminal.dev/nebula/studio"
 )
 
 var version = "dev"
@@ -56,6 +60,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runValidate(args[1:], stdout, stderr)
 	case "run":
 		return runGraph(ctx, args[1:], stdout, stderr)
+	case "edit":
+		return runEdit(ctx, args[1:], stdin, stdout, stderr)
 	case "fmt":
 		return runFmt(args[1:], stdin, stdout, stderr)
 	case "diff":
@@ -72,6 +78,7 @@ func printUsage(w io.Writer) {
 
 Commands:
   run [flags] <spec.yaml>    Validate, authorize capabilities, and execute a graph
+  edit [flags] <spec.yaml>   Launch interactive Nebula Studio visual node editor
   validate [--json] <file>   Validate a graph spec against Nebula's node catalog
   catalog [--json]           List registered Nebula node types, ports, and capabilities
   fmt [--json] [-w] [file]   Parse and emit canonical diff-stable YAML (or JSON)
@@ -287,6 +294,125 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	watchWG.Wait()
 	if runErr != nil {
 		logStderr("nebula run: %v\n", runErr)
+		return 1
+	}
+	return 0
+}
+
+func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("edit", pflag.ContinueOnError)
+	fs.SetOutput(stderr)
+	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses")
+	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
+	modeStr := fs.String("mode", "vector", "Canvas render mode: vector (Kitty/half-block) or grid (GraphemeGrid)")
+	layoutStr := fs.String("layout", "split", "Initial studio layout: split, graph, or output")
+	newName := fs.String("new", "", "Create a new spec with this graph name if <spec-file> does not exist")
+	showInspector := fs.Bool("inspector", true, "Open the right-hand node inspector panel")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "nebula edit: expected <spec-file>")
+		return 2
+	}
+
+	var mode editor.RenderMode
+	switch strings.ToLower(strings.TrimSpace(*modeStr)) {
+	case "vector":
+		mode = editor.RenderVector
+	case "grid":
+		mode = editor.RenderGrid
+	default:
+		fmt.Fprintf(stderr, "nebula edit: invalid --mode %q (expected vector or grid)\n", *modeStr)
+		return 2
+	}
+
+	var layout studio.LayoutMode
+	switch strings.ToLower(strings.TrimSpace(*layoutStr)) {
+	case "split":
+		layout = studio.LayoutSplit
+	case "graph":
+		layout = studio.LayoutGraphFull
+	case "output":
+		layout = studio.LayoutOutputFull
+	default:
+		fmt.Fprintf(stderr, "nebula edit: invalid --layout %q (expected split, graph, or output)\n", *layoutStr)
+		return 2
+	}
+
+	var grants []nodegraph.Capability
+	for _, rawCap := range *capFlags {
+		c, err := nodegraph.ParseCapability(rawCap)
+		if err != nil {
+			fmt.Fprintf(stderr, "nebula edit: invalid --cap %q: %v\n", rawCap, err)
+			return 2
+		}
+		grants = append(grants, c)
+	}
+
+	clk, err := nebula.NewTickerClock(*fps)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", err)
+		return 2
+	}
+
+	specPath := filepath.Clean(fs.Arg(0))
+	var spec *nodegraph.Spec
+	raw, readErr := os.ReadFile(specPath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) && strings.TrimSpace(*newName) != "" {
+			spec, err = nodegraph.NewSpec(strings.TrimSpace(*newName))
+			if err != nil {
+				fmt.Fprintf(stderr, "nebula edit: invalid --new graph name: %v\n", err)
+				return 2
+			}
+		} else {
+			fmt.Fprintf(stderr, "nebula edit: %v\n", readErr)
+			return 1
+		}
+	} else {
+		spec, err = nodegraph.Parse(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "nebula edit: %v\n", err)
+			return 1
+		}
+	}
+
+	st, err := studio.New(ctx, studio.Config{
+		InitialSpec: spec,
+		SpecPath:    specPath,
+		Catalog:     nodes.DefaultCatalog(),
+		Policy: nebula.Policy{
+			Grants:          grants,
+			AllowPrivateNet: *allowPrivateNet,
+		},
+		Clock:               clk,
+		Mode:                mode,
+		Layout:              layout,
+		ShowInspector:       *showInspector,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", err)
+		return 1
+	}
+
+	prog := tea.NewProgram(
+		st,
+		tea.WithContext(ctx),
+		tea.WithInput(stdin),
+		tea.WithOutput(stdout),
+		tea.WithoutSignalHandler(),
+	)
+	_, progErr := prog.Run()
+	shutErr := st.Shutdown()
+	if progErr != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", progErr)
+		return 1
+	}
+	if shutErr != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", shutErr)
 		return 1
 	}
 	return 0

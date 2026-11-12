@@ -1,0 +1,1020 @@
+// Copyright (c) 2026 Neomantra Corp.
+// SPDX-License-Identifier: MIT
+
+package editor
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+)
+
+// World-space layout constants (1.0 zoom = 1 world unit per pixel in vector
+// mode, and 10x20 world units per terminal cell in grid mode).
+const (
+	DefaultNodeWidth    = 216.0
+	HeaderHeight        = 30.0
+	PortRowHeight       = 22.0
+	SummaryRowHeight    = 20.0
+	CardBottomPad       = 10.0
+	CollapsedNodeHeight = 36.0
+	PortSocketRadius    = 6.0
+	PortHitRadius       = 13.0
+	WireHitThreshold    = 9.0
+	GroupPadX           = 24.0
+	GroupPadTop         = 36.0
+	GroupPadBottom      = 20.0
+	GroupHeaderHeight   = 26.0
+
+	MinZoom = 0.25
+	MaxZoom = 3.00
+
+	GridCellWorldW = 10.0
+	GridCellWorldH = 20.0
+)
+
+// Point is a 2D point in world or screen space.
+type Point struct {
+	X, Y float64
+}
+
+// Rect is an axis-aligned rectangle in world space.
+type Rect struct {
+	X, Y, W, H float64
+}
+
+// Contains reports whether (px, py) lies inside r.
+func (r Rect) Contains(px, py float64) bool {
+	return px >= r.X && px <= r.X+r.W && py >= r.Y && py <= r.Y+r.H
+}
+
+// Expand returns r padded outward by (dx, dy) on each side.
+func (r Rect) Expand(dx, dy float64) Rect {
+	return Rect{
+		X: r.X - dx,
+		Y: r.Y - dy,
+		W: max(0, r.W+2*dx),
+		H: max(0, r.H+2*dy),
+	}
+}
+
+// Union returns the smallest bounding rectangle enclosing both r and other.
+func (r Rect) Union(other Rect) Rect {
+	if r.W <= 0 || r.H <= 0 {
+		return other
+	}
+	if other.W <= 0 || other.H <= 0 {
+		return r
+	}
+	x0 := min(r.X, other.X)
+	y0 := min(r.Y, other.Y)
+	x1 := max(r.X+r.W, other.X+other.W)
+	y1 := max(r.Y+r.H, other.Y+other.H)
+	return Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+// Camera maps between unbounded world coordinates and viewport pixel/cell
+// coordinates.
+type Camera struct {
+	PanX float64
+	PanY float64
+	Zoom float64
+}
+
+// DefaultCamera returns a 1.0x camera anchored near top-left with a small margin.
+func DefaultCamera() Camera {
+	return Camera{PanX: -24, PanY: -24, Zoom: 1.0}
+}
+
+func (c Camera) normalized() Camera {
+	out := c
+	if math.IsNaN(out.PanX) || math.IsInf(out.PanX, 0) {
+		out.PanX = 0
+	}
+	if math.IsNaN(out.PanY) || math.IsInf(out.PanY, 0) {
+		out.PanY = 0
+	}
+	if math.IsNaN(out.Zoom) || math.IsInf(out.Zoom, 0) || out.Zoom <= 0 {
+		out.Zoom = 1.0
+	}
+	out.Zoom = clampFloat(out.Zoom, MinZoom, MaxZoom)
+	return out
+}
+
+// WorldToScreen converts a world coordinate to viewport pixel coordinates.
+func (c Camera) WorldToScreen(wx, wy float64) Point {
+	nc := c.normalized()
+	return Point{
+		X: (wx - nc.PanX) * nc.Zoom,
+		Y: (wy - nc.PanY) * nc.Zoom,
+	}
+}
+
+// ScreenToWorld converts viewport pixel coordinates to world coordinates.
+func (c Camera) ScreenToWorld(sx, sy float64) Point {
+	nc := c.normalized()
+	return Point{
+		X: nc.PanX + sx/nc.Zoom,
+		Y: nc.PanY + sy/nc.Zoom,
+	}
+}
+
+// CellToWorld converts terminal cell coordinates (with fractional sub-cell center)
+// into world coordinates.
+func (c Camera) CellToWorld(col, row float64, cellPxW, cellPxH int) Point {
+	pw := float64(max(1, cellPxW))
+	ph := float64(max(1, cellPxH))
+	return c.ScreenToWorld(col*pw, row*ph)
+}
+
+// WorldToGrid converts a world coordinate into grid cell space.
+func (c Camera) WorldToGrid(wx, wy float64) (col, row int) {
+	nc := c.normalized()
+	gx := ((wx - nc.PanX) * nc.Zoom) / GridCellWorldW
+	gy := ((wy - nc.PanY) * nc.Zoom) / GridCellWorldH
+	return int(math.Round(gx)), int(math.Round(gy))
+}
+
+// GridToWorld converts grid cell coordinates back to world coordinates.
+func (c Camera) GridToWorld(col, row float64) Point {
+	nc := c.normalized()
+	return Point{
+		X: nc.PanX + (col*GridCellWorldW)/nc.Zoom,
+		Y: nc.PanY + (row*GridCellWorldH)/nc.Zoom,
+	}
+}
+
+// ZoomAt adjusts Zoom by factor while keeping the world point under (screenX, screenY)
+// stationary.
+func (c *Camera) ZoomAt(factor, screenX, screenY float64) {
+	nc := c.normalized()
+	before := nc.ScreenToWorld(screenX, screenY)
+	nc.Zoom = clampFloat(nc.Zoom*factor, MinZoom, MaxZoom)
+	nc.PanX = before.X - screenX/nc.Zoom
+	nc.PanY = before.Y - screenY/nc.Zoom
+	*c = nc
+}
+
+// FitBounds frames worldBounds inside a pixel viewport of (viewPxW, viewPxH) with
+// comfortable margin.
+func (c *Camera) FitBounds(worldBounds Rect, viewPxW, viewPxH int) {
+	if worldBounds.W <= 0 || worldBounds.H <= 0 || viewPxW <= 0 || viewPxH <= 0 {
+		*c = DefaultCamera()
+		return
+	}
+	padded := worldBounds.Expand(48, 48)
+	zx := float64(viewPxW) / padded.W
+	zy := float64(viewPxH) / padded.H
+	zoom := clampFloat(min(zx, zy), MinZoom, 1.25)
+	panX := padded.X - (float64(viewPxW)/zoom-padded.W)*0.5
+	panY := padded.Y - (float64(viewPxH)/zoom-padded.H)*0.5
+	*c = Camera{PanX: panX, PanY: panY, Zoom: zoom}
+}
+
+// Selection describes the currently selected graph element(s).
+type Selection struct {
+	Nodes []string
+	Edge  *nodegraph.EdgeSpec
+	Group string
+}
+
+// PrimaryNode returns the first selected node ID, if any.
+func (s Selection) PrimaryNode() string {
+	if len(s.Nodes) == 0 {
+		return ""
+	}
+	return s.Nodes[0]
+}
+
+// HasNode reports whether id is currently selected.
+func (s Selection) HasNode(id string) bool {
+	return slices.Contains(s.Nodes, id)
+}
+
+// PortAnchor describes a rendered inlet or outlet socket in world coordinates.
+type PortAnchor struct {
+	NodeID      string
+	Name        string
+	Type        nodegraph.DataType
+	Required    bool
+	IsOutlet    bool
+	Connected   bool
+	CompatState PortCompatState
+	Center      Point
+}
+
+// PortCompatState indicates how a port relates to an active wire-drag gesture.
+type PortCompatState uint8
+
+const (
+	PortCompatNeutral PortCompatState = iota
+	PortCompatValid
+	PortCompatInvalid
+)
+
+// NodeBox is the computed visual geometry of a single node or collapsed group proxy.
+type NodeBox struct {
+	ID           string
+	Title        string
+	Subtitle     string
+	Namespace    string
+	Bounds       Rect
+	Collapsed    bool
+	Selected     bool
+	GroupHidden  bool
+	CapBadges    []string
+	ParamSummary []string
+	Inlets       []PortAnchor
+	Outlets      []PortAnchor
+}
+
+// GroupBox is the computed visual geometry of an editor UI group.
+type GroupBox struct {
+	ID        string
+	Label     string
+	Bounds    Rect
+	Collapsed bool
+	Selected  bool
+	Members   []string
+}
+
+// WirePath is the computed Bezier and orthogonal geometry of an edge.
+type WirePath struct {
+	Edge      nodegraph.EdgeSpec
+	FromPos   Point
+	Ctrl1     Point
+	Ctrl2     Point
+	ToPos     Point
+	Waypoints []Point
+	DataType  nodegraph.DataType
+	Compat    nodegraph.Compatibility
+	Coercion  nodegraph.CoercionKind
+	Selected  bool
+}
+
+// WireDragPreview describes an in-progress interactive port connection gesture.
+type WireDragPreview struct {
+	Active     bool
+	FromOutlet bool
+	Anchor     nodegraph.PortRef
+	AnchorType nodegraph.DataType
+	AnchorPos  Point
+	CursorPos  Point
+	SnapTarget *PortAnchor
+	Kind       string
+}
+
+// Scene is a deterministic, immutable layout snapshot of a Spec ready for both
+// vector and cell-grid rendering as well as mouse hit-testing.
+type Scene struct {
+	Groups      []GroupBox
+	Nodes       []NodeBox
+	NodeByID    map[string]int
+	Wires       []WirePath
+	DragPreview *WireDragPreview
+	WorldBounds Rect
+}
+
+// BuildScene computes a deterministic Scene for spec against reg.
+func BuildScene(
+	spec *nodegraph.Spec,
+	reg *nodegraph.Registry,
+	sel Selection,
+	drag *WireDragPreview,
+) *Scene {
+	sc := &Scene{
+		NodeByID: make(map[string]int),
+	}
+	if spec == nil {
+		return sc
+	}
+
+	// Track which nodes belong to collapsed groups.
+	collapsedGroupByNode := make(map[string]string)
+	groupIDs := spec.SortedGroupIDs()
+	for _, gid := range groupIDs {
+		g := spec.Groups[gid]
+		if g.Collapsed {
+			for _, member := range g.Nodes {
+				if _, ok := collapsedGroupByNode[member]; !ok {
+					collapsedGroupByNode[member] = gid
+				}
+			}
+		}
+	}
+
+	// Count connected ports so sockets render filled vs hollow.
+	inletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges))
+	outletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges))
+	for _, e := range spec.Edges {
+		outletConnected[e.From] = true
+		inletConnected[e.To] = true
+	}
+
+	// Deterministic fallback coordinates when UI is nil.
+	fallbackPos := computeFallbackPositions(spec)
+
+	nodeIDs := spec.SortedNodeIDs()
+	// Render selected nodes last so they sit cleanly on top of overlapping cards.
+	orderedIDs := make([]string, 0, len(nodeIDs))
+	var selectedOrdered []string
+	for _, id := range nodeIDs {
+		if sel.HasNode(id) {
+			selectedOrdered = append(selectedOrdered, id)
+		} else {
+			orderedIDs = append(orderedIDs, id)
+		}
+	}
+	orderedIDs = append(orderedIDs, selectedOrdered...)
+
+	for _, id := range orderedIDs {
+		nspec := spec.Nodes[id]
+		def, hasDef := lookupTypeDef(reg, nspec.Type, spec, id)
+
+		pos := fallbackPos[id]
+		var label string
+		collapsed := false
+		if nspec.UI != nil {
+			pos = Point{X: sanitizeCoord(nspec.UI.X), Y: sanitizeCoord(nspec.UI.Y)}
+			label = nspec.UI.Label
+			collapsed = nspec.UI.Collapsed
+		}
+
+		title := id
+		if label != "" {
+			title = fmt.Sprintf("%s (%s)", label, id)
+		}
+		subtitle := nspec.Type.String()
+		if !hasDef {
+			subtitle += " [unregistered]"
+		}
+
+		var capBadges []string
+		for _, c := range nspec.Capabilities {
+			capBadges = append(capBadges, c.String())
+		}
+		slices.Sort(capBadges)
+
+		paramSummary := formatParamSummaries(nspec, def)
+
+		portRows := max(len(def.Inlets), len(def.Outlets))
+		extraRows := 0
+		if !collapsed {
+			if len(capBadges) > 0 {
+				extraRows++
+			}
+			extraRows += min(2, len(paramSummary))
+		}
+
+		cardW := DefaultNodeWidth
+		cardH := CollapsedNodeHeight
+		if !collapsed {
+			cardH = HeaderHeight + float64(max(1, portRows))*PortRowHeight + float64(extraRows)*SummaryRowHeight + CardBottomPad
+		}
+
+		nb := NodeBox{
+			ID:           id,
+			Title:        title,
+			Subtitle:     subtitle,
+			Namespace:    nspec.Type.Namespace,
+			Bounds:       Rect{X: pos.X, Y: pos.Y, W: cardW, H: cardH},
+			Collapsed:    collapsed,
+			Selected:     sel.HasNode(id),
+			GroupHidden:  collapsedGroupByNode[id] != "",
+			CapBadges:    capBadges,
+			ParamSummary: paramSummary,
+		}
+
+		for i, in := range def.Inlets {
+			py := pos.Y + HeaderHeight*0.5
+			if !collapsed {
+				py = pos.Y + HeaderHeight + (float64(i)+0.5)*PortRowHeight
+			}
+			ref := nodegraph.PortRef{Node: id, Port: in.Name}
+			nb.Inlets = append(nb.Inlets, PortAnchor{
+				NodeID:      id,
+				Name:        in.Name,
+				Type:        in.Type,
+				Required:    in.Required,
+				IsOutlet:    false,
+				Connected:   inletConnected[ref],
+				CompatState: evalDragCompat(drag, id, in.Type, false),
+				Center:      Point{X: pos.X, Y: py},
+			})
+		}
+
+		for i, out := range def.Outlets {
+			py := pos.Y + HeaderHeight*0.5
+			if !collapsed {
+				py = pos.Y + HeaderHeight + (float64(i)+0.5)*PortRowHeight
+			}
+			ref := nodegraph.PortRef{Node: id, Port: out.Name}
+			nb.Outlets = append(nb.Outlets, PortAnchor{
+				NodeID:      id,
+				Name:        out.Name,
+				Type:        out.Type,
+				Required:    out.Required,
+				IsOutlet:    true,
+				Connected:   outletConnected[ref],
+				CompatState: evalDragCompat(drag, id, out.Type, true),
+				Center:      Point{X: pos.X + cardW, Y: py},
+			})
+		}
+
+		sc.NodeByID[id] = len(sc.Nodes)
+		sc.Nodes = append(sc.Nodes, nb)
+		if !nb.GroupHidden {
+			sc.WorldBounds = sc.WorldBounds.Union(nb.Bounds)
+		}
+	}
+
+	// Build GroupBoxes in deterministic group ID order.
+	collapsedGroupBounds := make(map[string]Rect)
+	for _, gid := range groupIDs {
+		g := spec.Groups[gid]
+		label := g.Label
+		if label == "" {
+			label = gid
+		}
+		var memberBounds Rect
+		validMembers := make([]string, 0, len(g.Nodes))
+		for _, mid := range g.Nodes {
+			if idx, ok := sc.NodeByID[mid]; ok {
+				validMembers = append(validMembers, mid)
+				memberBounds = memberBounds.Union(sc.Nodes[idx].Bounds)
+			}
+		}
+		slices.Sort(validMembers)
+
+		var bounds Rect
+		switch {
+		case len(validMembers) > 0:
+			bounds = Rect{
+				X: memberBounds.X - GroupPadX,
+				Y: memberBounds.Y - GroupPadTop,
+				W: memberBounds.W + 2*GroupPadX,
+				H: memberBounds.H + GroupPadTop + GroupPadBottom,
+			}
+			if g.UI != nil && g.UI.Width > 0 && g.UI.Height > 0 {
+				explicit := Rect{
+					X: sanitizeCoord(g.UI.X),
+					Y: sanitizeCoord(g.UI.Y),
+					W: sanitizeCoord(g.UI.Width),
+					H: sanitizeCoord(g.UI.Height),
+				}
+				bounds = bounds.Union(explicit)
+			}
+		case g.UI != nil:
+			w := max(180.0, sanitizeCoord(g.UI.Width))
+			h := max(90.0, sanitizeCoord(g.UI.Height))
+			bounds = Rect{X: sanitizeCoord(g.UI.X), Y: sanitizeCoord(g.UI.Y), W: w, H: h}
+		default:
+			bounds = Rect{X: 40, Y: 40, W: 220, H: 100}
+		}
+
+		if g.Collapsed {
+			bounds.W = max(190.0, min(bounds.W, 250.0))
+			bounds.H = GroupHeaderHeight + 18.0
+			collapsedGroupBounds[gid] = bounds
+		}
+
+		gb := GroupBox{
+			ID:        gid,
+			Label:     label,
+			Bounds:    bounds,
+			Collapsed: g.Collapsed,
+			Selected:  sel.Group == gid,
+			Members:   validMembers,
+		}
+		sc.Groups = append(sc.Groups, gb)
+		sc.WorldBounds = sc.WorldBounds.Union(bounds)
+	}
+
+	// Re-pin ports of nodes hidden inside a collapsed group onto the group's left/right edges
+	// so external wires continue routing cleanly!
+	for i := range sc.Nodes {
+		nb := &sc.Nodes[i]
+		gid := collapsedGroupByNode[nb.ID]
+		if gid == "" {
+			continue
+		}
+		gb, ok := collapsedGroupBounds[gid]
+		if !ok {
+			continue
+		}
+		midY := gb.Y + gb.H*0.5
+		for j := range nb.Inlets {
+			nb.Inlets[j].Center = Point{X: gb.X, Y: midY}
+		}
+		for j := range nb.Outlets {
+			nb.Outlets[j].Center = Point{X: gb.X + gb.W, Y: midY}
+		}
+	}
+
+	// Build deterministic sorted WirePaths.
+	sortedEdges := append([]nodegraph.EdgeSpec(nil), spec.Edges...)
+	slices.SortFunc(sortedEdges, nodegraph.CompareEdgeSpec)
+	for _, edge := range sortedEdges {
+		// Skip completely internal edges inside the same collapsed group.
+		gFrom := collapsedGroupByNode[edge.From.Node]
+		gTo := collapsedGroupByNode[edge.To.Node]
+		if gFrom != "" && gFrom == gTo {
+			continue
+		}
+
+		fromAnchor, okFrom := sc.findPort(edge.From.Node, edge.From.Port, true)
+		toAnchor, okTo := sc.findPort(edge.To.Node, edge.To.Port, false)
+		if !okFrom || !okTo {
+			continue
+		}
+
+		compat, coerce, _ := nodegraph.CheckCompatibility(fromAnchor.Type, toAnchor.Type)
+		c1, c2 := bezierControls(fromAnchor.Center, toAnchor.Center)
+		isSelected := sel.Edge != nil && *sel.Edge == edge
+
+		sc.Wires = append(sc.Wires, WirePath{
+			Edge:      edge,
+			FromPos:   fromAnchor.Center,
+			Ctrl1:     c1,
+			Ctrl2:     c2,
+			ToPos:     toAnchor.Center,
+			Waypoints: orthogonalWaypoints(fromAnchor.Center, toAnchor.Center),
+			DataType:  fromAnchor.Type,
+			Compat:    compat,
+			Coercion:  coerce,
+			Selected:  isSelected,
+		})
+	}
+
+	if drag != nil && drag.Active {
+		cp := *drag
+		if anchor, ok := sc.findPort(cp.Anchor.Node, cp.Anchor.Port, cp.FromOutlet); ok {
+			cp.AnchorPos = anchor.Center
+			cp.AnchorType = anchor.Type
+		}
+		// Snap to nearby compatible port if within PortHitRadius*1.4.
+		if target := sc.findSnapPort(&cp); target != nil {
+			cp.SnapTarget = target
+			cp.CursorPos = target.Center
+		}
+		sc.DragPreview = &cp
+	}
+
+	return sc
+}
+
+func (sc *Scene) findPort(nodeID, portName string, isOutlet bool) (PortAnchor, bool) {
+	idx, ok := sc.NodeByID[nodeID]
+	if !ok {
+		return PortAnchor{}, false
+	}
+	nb := sc.Nodes[idx]
+	ports := nb.Inlets
+	if isOutlet {
+		ports = nb.Outlets
+	}
+	for _, p := range ports {
+		if p.Name == portName {
+			return p, true
+		}
+	}
+	return PortAnchor{}, false
+}
+
+func (sc *Scene) findSnapPort(drag *WireDragPreview) *PortAnchor {
+	wantOutlet := !drag.FromOutlet
+	bestDist := PortHitRadius * 1.6
+	var best *PortAnchor
+	for i := len(sc.Nodes) - 1; i >= 0; i-- {
+		nb := &sc.Nodes[i]
+		if nb.GroupHidden || nb.ID == drag.Anchor.Node {
+			continue
+		}
+		ports := nb.Inlets
+		if wantOutlet {
+			ports = nb.Outlets
+		}
+		for j := range ports {
+			p := &ports[j]
+			if p.CompatState != PortCompatValid {
+				continue
+			}
+			d := math.Hypot(p.Center.X-drag.CursorPos.X, p.Center.Y-drag.CursorPos.Y)
+			if d <= bestDist {
+				bestDist = d
+				cp := *p
+				best = &cp
+			}
+		}
+	}
+	return best
+}
+
+// HitKind classifies what lies under a world-space cursor coordinate.
+type HitKind uint8
+
+const (
+	HitNone HitKind = iota
+	HitPort
+	HitNode
+	HitWire
+	HitGroup
+)
+
+// HitResult describes the topmost interactive element at a world-space point.
+type HitResult struct {
+	Kind           HitKind
+	NodeID         string
+	Port           PortAnchor
+	Edge           nodegraph.EdgeSpec
+	GroupID        string
+	InHeader       bool
+	ToggleCollapse bool
+}
+
+// HitTest finds the topmost interactive element at (wx, wy) in world space.
+func (sc *Scene) HitTest(wx, wy float64) HitResult {
+	return sc.HitTestScaled(wx, wy, PortHitRadius, WireHitThreshold)
+}
+
+// HitTestScaled finds the topmost interactive element at (wx, wy) using custom
+// world-space radii (for example, expanded to match terminal cell size in Grid
+// mode or zoomed-out viewports).
+func (sc *Scene) HitTestScaled(wx, wy, portRadius, wireRadius float64) HitResult {
+	if sc == nil {
+		return HitResult{}
+	}
+	if portRadius <= 0 {
+		portRadius = PortHitRadius
+	}
+	if wireRadius <= 0 {
+		wireRadius = WireHitThreshold
+	}
+
+	// 1. Port sockets take highest priority for crisp wire dragging.
+	bestPortDist := portRadius
+	var hitPort *PortAnchor
+	for i := len(sc.Nodes) - 1; i >= 0; i-- {
+		nb := &sc.Nodes[i]
+		if nb.GroupHidden {
+			continue
+		}
+		for j := range nb.Outlets {
+			p := &nb.Outlets[j]
+			if d := math.Hypot(wx-p.Center.X, wy-p.Center.Y); d <= bestPortDist {
+				bestPortDist = d
+				cp := *p
+				hitPort = &cp
+			}
+		}
+		for j := range nb.Inlets {
+			p := &nb.Inlets[j]
+			if d := math.Hypot(wx-p.Center.X, wy-p.Center.Y); d <= bestPortDist {
+				bestPortDist = d
+				cp := *p
+				hitPort = &cp
+			}
+		}
+	}
+	if hitPort != nil {
+		return HitResult{
+			Kind:   HitPort,
+			NodeID: hitPort.NodeID,
+			Port:   *hitPort,
+		}
+	}
+
+	// 2. Node cards (reverse draw order = top-to-bottom).
+	for i := len(sc.Nodes) - 1; i >= 0; i-- {
+		nb := sc.Nodes[i]
+		if nb.GroupHidden {
+			continue
+		}
+		if nb.Bounds.Contains(wx, wy) {
+			inHeader := wy <= nb.Bounds.Y+HeaderHeight
+			toggleCollapse := inHeader && wx >= nb.Bounds.X+nb.Bounds.W-26
+			return HitResult{
+				Kind:           HitNode,
+				NodeID:         nb.ID,
+				InHeader:       inHeader,
+				ToggleCollapse: toggleCollapse,
+			}
+		}
+	}
+
+	// 3. Wires (analytic distance to sampled cubic Bezier).
+	bestWireDist := wireRadius
+	var hitWire *nodegraph.EdgeSpec
+	for i := len(sc.Wires) - 1; i >= 0; i-- {
+		w := sc.Wires[i]
+		if d := distanceToBezier(Point{X: wx, Y: wy}, w.FromPos, w.Ctrl1, w.Ctrl2, w.ToPos); d <= bestWireDist {
+			bestWireDist = d
+			cp := w.Edge
+			hitWire = &cp
+		}
+	}
+	if hitWire != nil {
+		return HitResult{
+			Kind: HitWire,
+			Edge: *hitWire,
+		}
+	}
+
+	// 4. Group headers (or collapsed group pills).
+	for i := len(sc.Groups) - 1; i >= 0; i-- {
+		gb := sc.Groups[i]
+		headerRect := Rect{X: gb.Bounds.X, Y: gb.Bounds.Y, W: gb.Bounds.W, H: GroupHeaderHeight}
+		if gb.Collapsed {
+			headerRect = gb.Bounds
+		}
+		if headerRect.Contains(wx, wy) {
+			toggle := wx >= gb.Bounds.X+gb.Bounds.W-28
+			return HitResult{
+				Kind:           HitGroup,
+				GroupID:        gb.ID,
+				InHeader:       true,
+				ToggleCollapse: toggle,
+			}
+		}
+	}
+
+	return HitResult{Kind: HitNone}
+}
+
+// AutoLayoutOps computes deterministic left-to-right topological column
+// MoveNode edits for all nodes in spec.
+func AutoLayoutOps(spec *nodegraph.Spec) []nodegraph.EditOp {
+	if spec == nil || len(spec.Nodes) == 0 {
+		return nil
+	}
+	positions := computeLayeredPositions(spec)
+	ids := spec.SortedNodeIDs()
+	ops := make([]nodegraph.EditOp, 0, len(ids))
+	for _, id := range ids {
+		pt := positions[id]
+		ops = append(ops, nodegraph.MoveNode(id, pt.X, pt.Y))
+	}
+	return ops
+}
+
+func computeFallbackPositions(spec *nodegraph.Spec) map[string]Point {
+	return computeLayeredPositions(spec)
+}
+
+func computeLayeredPositions(spec *nodegraph.Spec) map[string]Point {
+	ids := spec.SortedNodeIDs()
+	out := make(map[string]Point, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+
+	inDeg := make(map[string]int, len(ids))
+	adj := make(map[string][]string, len(ids))
+	for _, id := range ids {
+		inDeg[id] = 0
+	}
+	for _, e := range spec.Edges {
+		if e.From.Node == e.To.Node {
+			continue
+		}
+		if _, ok1 := inDeg[e.From.Node]; !ok1 {
+			continue
+		}
+		if _, ok2 := inDeg[e.To.Node]; !ok2 {
+			continue
+		}
+		adj[e.From.Node] = append(adj[e.From.Node], e.To.Node)
+		inDeg[e.To.Node]++
+	}
+	for id := range adj {
+		slices.Sort(adj[id])
+	}
+
+	layer := make(map[string]int, len(ids))
+	var queue []string
+	for _, id := range ids {
+		if inDeg[id] == 0 {
+			queue = append(queue, id)
+		}
+	}
+
+	visited := make(map[string]bool, len(ids))
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		visited[u] = true
+		for _, v := range adj[u] {
+			if layer[u]+1 > layer[v] {
+				layer[v] = layer[u] + 1
+			}
+			inDeg[v]--
+			if inDeg[v] == 0 {
+				queue = append(queue, v)
+				slices.Sort(queue)
+			}
+		}
+	}
+	for _, id := range ids {
+		if !visited[id] {
+			layer[id] = 0
+		}
+	}
+
+	columns := make(map[int][]string)
+	maxLayer := 0
+	for _, id := range ids {
+		l := layer[id]
+		columns[l] = append(columns[l], id)
+		if l > maxLayer {
+			maxLayer = l
+		}
+	}
+
+	const (
+		startX = 48.0
+		startY = 64.0
+		stepX  = 290.0
+		stepY  = 160.0
+	)
+	for col := 0; col <= maxLayer; col++ {
+		members := columns[col]
+		slices.Sort(members)
+		for row, id := range members {
+			out[id] = Point{
+				X: startX + float64(col)*stepX,
+				Y: startY + float64(row)*stepY,
+			}
+		}
+	}
+	return out
+}
+
+func lookupTypeDef(reg *nodegraph.Registry, tid nodegraph.TypeID, spec *nodegraph.Spec, nodeID string) (nodegraph.TypeDef, bool) {
+	if reg != nil {
+		if def, ok := reg.Lookup(tid); ok {
+			return def, true
+		}
+	}
+	// Synthesize ports from incident edges if a node type is unregistered so the
+	// editor can still display and repair broken specs gracefully.
+	synth := nodegraph.TypeDef{ID: tid}
+	seenIn := make(map[string]bool)
+	seenOut := make(map[string]bool)
+	for _, e := range spec.Edges {
+		if e.To.Node == nodeID && !seenIn[e.To.Port] {
+			seenIn[e.To.Port] = true
+			synth.Inlets = append(synth.Inlets, nodegraph.PortDef{Name: e.To.Port, Type: nodegraph.TypeAny})
+		}
+		if e.From.Node == nodeID && !seenOut[e.From.Port] {
+			seenOut[e.From.Port] = true
+			synth.Outlets = append(synth.Outlets, nodegraph.PortDef{Name: e.From.Port, Type: nodegraph.TypeAny})
+		}
+	}
+	slices.SortFunc(synth.Inlets, func(a, b nodegraph.PortDef) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(synth.Outlets, func(a, b nodegraph.PortDef) int { return cmp.Compare(a.Name, b.Name) })
+	return synth, false
+}
+
+func formatParamSummaries(nspec nodegraph.NodeSpec, def nodegraph.TypeDef) []string {
+	if len(nspec.Params) == 0 && len(def.Params) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(nspec.Params))
+	for k := range nspec.Params {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var out []string
+	for _, k := range keys {
+		val := fmt.Sprintf("%v", nspec.Params[k])
+		if len(val) > 20 {
+			val = val[:17] + "..."
+		}
+		out = append(out, fmt.Sprintf("%s=%s", k, val))
+	}
+	if len(out) == 0 {
+		for _, p := range def.Params {
+			if p.Default != nil {
+				val := fmt.Sprintf("%v", p.Default)
+				if len(val) > 18 {
+					val = val[:15] + "..."
+				}
+				out = append(out, fmt.Sprintf("%s=%s", p.Name, val))
+				if len(out) >= 2 {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func evalDragCompat(drag *WireDragPreview, nodeID string, portType nodegraph.DataType, isOutlet bool) PortCompatState {
+	if drag == nil || !drag.Active {
+		return PortCompatNeutral
+	}
+	if nodeID == drag.Anchor.Node || isOutlet == drag.FromOutlet {
+		return PortCompatInvalid
+	}
+	var outType, inType nodegraph.DataType
+	if drag.FromOutlet {
+		outType, inType = drag.AnchorType, portType
+	} else {
+		outType, inType = portType, drag.AnchorType
+	}
+	compat, _, err := nodegraph.CheckCompatibility(outType, inType)
+	if err != nil || compat == nodegraph.CompatIncompatible {
+		return PortCompatInvalid
+	}
+	return PortCompatValid
+}
+
+func bezierControls(from, to Point) (Point, Point) {
+	dx := to.X - from.X
+	dy := to.Y - from.Y
+	tangent := max(52.0, math.Abs(dx)*0.48+math.Abs(dy)*0.12)
+	return Point{X: from.X + tangent, Y: from.Y}, Point{X: to.X - tangent, Y: to.Y}
+}
+
+func orthogonalWaypoints(from, to Point) []Point {
+	if to.X >= from.X+20 {
+		midX := (from.X + to.X) * 0.5
+		return []Point{
+			from,
+			{X: midX, Y: from.Y},
+			{X: midX, Y: to.Y},
+			to,
+		}
+	}
+	detourY := max(from.Y, to.Y) + 48
+	return []Point{
+		from,
+		{X: from.X + 24, Y: from.Y},
+		{X: from.X + 24, Y: detourY},
+		{X: to.X - 24, Y: detourY},
+		{X: to.X - 24, Y: to.Y},
+		to,
+	}
+}
+
+func evalCubicBezier(p0, c1, c2, p3 Point, t float64) Point {
+	u := 1 - t
+	tt := t * t
+	uu := u * u
+	uuu := uu * u
+	ttt := tt * t
+	return Point{
+		X: uuu*p0.X + 3*uu*t*c1.X + 3*u*tt*c2.X + ttt*p3.X,
+		Y: uuu*p0.Y + 3*uu*t*c1.Y + 3*u*tt*c2.Y + ttt*p3.Y,
+	}
+}
+
+func distanceToBezier(pt, p0, c1, c2, p3 Point) float64 {
+	const steps = 28
+	best := math.MaxFloat64
+	prev := p0
+	for i := 1; i <= steps; i++ {
+		cur := evalCubicBezier(p0, c1, c2, p3, float64(i)/steps)
+		if d := distanceToSegment(pt, prev, cur); d < best {
+			best = d
+		}
+		prev = cur
+	}
+	return best
+}
+
+func distanceToSegment(p, a, b Point) float64 {
+	vx := b.X - a.X
+	vy := b.Y - a.Y
+	wx := p.X - a.X
+	wy := p.Y - a.Y
+	lenSq := vx*vx + vy*vy
+	if lenSq <= 1e-9 {
+		return math.Hypot(wx, wy)
+	}
+	t := clampFloat((wx*vx+wy*vy)/lenSq, 0, 1)
+	projX := a.X + t*vx
+	projY := a.Y + t*vy
+	return math.Hypot(p.X-projX, p.Y-projY)
+}
+
+func sanitizeCoord(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return clampFloat(v, -1e6, 1e6)
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

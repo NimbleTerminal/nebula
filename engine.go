@@ -168,8 +168,10 @@ type asyncEmission struct {
 }
 
 type injectReq struct {
-	em   asyncEmission
-	resp chan error
+	em      asyncEmission
+	toInlet bool
+	inlet   string
+	resp    chan error
 }
 
 type signalDelivery struct {
@@ -477,6 +479,34 @@ func (e *Engine) Inject(ctx context.Context, nodeID, outlet string, val Value) e
 	}
 }
 
+// SendInput delivers val directly to a named inlet on nodeID on the coordinator
+// goroutine (for example, pulsing a source node's "trigger" event inlet during
+// interactive studio sessions).
+func (e *Engine) SendInput(ctx context.Context, nodeID, inlet string, val Value) error {
+	resp := make(chan error, 1)
+	req := injectReq{
+		em:      asyncEmission{nodeID: nodeID, val: val},
+		toInlet: true,
+		inlet:   inlet,
+		resp:    resp,
+	}
+	select {
+	case e.injectCh <- req:
+	case <-e.stopCh:
+		return ErrEngineStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-resp:
+		return err
+	case <-e.stopCh:
+		return ErrEngineStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Barrier waits until all asynchronous emissions currently queued on the Engine
 // have been processed by the coordinator loop.
 func (e *Engine) Barrier(ctx context.Context) error {
@@ -544,7 +574,7 @@ loop:
 			e.flushAsyncDiags()
 
 		case req := <-e.injectCh:
-			err := e.handleInject(runCtx, req.em)
+			err := e.handleInject(runCtx, req)
 			e.flushAsyncDiags()
 			req.resp <- err
 
@@ -603,10 +633,32 @@ func (e *Engine) startSourceNode(runCtx context.Context, nr *nodeRuntime, source
 	}(nr, nodeCtx, em)
 }
 
-func (e *Engine) handleInject(ctx context.Context, em asyncEmission) error {
+func (e *Engine) handleInject(ctx context.Context, req injectReq) error {
+	em := req.em
 	nr, ok := e.nodes[em.nodeID]
 	if !ok {
 		return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, em.nodeID)
+	}
+	if req.toInlet {
+		if !em.val.Valid() {
+			return fmt.Errorf("node %q inlet %q: %w", em.nodeID, req.inlet, ErrInvalidValue)
+		}
+		inDef, hasIn := nr.desc.TypeDef.Inlet(req.inlet)
+		if !hasIn {
+			return fmt.Errorf("node %q: %w: inlet %q", em.nodeID, nodegraph.ErrUnknownPort, req.inlet)
+		}
+		valType := em.val.Type()
+		compat, coerce, err := nodegraph.CheckCompatibility(valType, inDef.Type)
+		if err != nil || compat == nodegraph.CompatIncompatible {
+			return fmt.Errorf("node %q inlet %q: %w", em.nodeID, req.inlet, nodegraph.ErrTypeMismatch)
+		}
+		coerced, err := CoerceValue(em.val, valType, inDef.Type, compat, coerce, e.opts.TextureBridge)
+		if err != nil {
+			return err
+		}
+		var signalQueue []signalDelivery
+		e.deliverToTarget(nr, req.inlet, nr.desc.IsInletHot(req.inlet), coerced, &signalQueue)
+		return e.drainSignalWave(ctx, &signalQueue)
 	}
 	if err := validateOutletEmission(nr, em.outlet, em.val); err != nil {
 		return err

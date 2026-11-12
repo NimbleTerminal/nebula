@@ -4,6 +4,13 @@ All notable changes to `nebula` and `internal/nodegraph` are documented in this 
 
 ## [Unreleased]
 
+### Added (2026-11-12 — Milestone 6: `ntnodegraph` Visual Editor & Nebula Studio)
+- `internal/nodegraph`: `SetNodeCollapsed` edit operation (`edit.go`).
+- `internal/nodegraph/editor`: MIT-licensed, extraction-clean Bubble Tea v2 visual node-graph editor (`TestEditorExtractionBoundaries`, `FuzzEditorInteractions`) featuring dual-mode rendering (`RenderVector` anti-aliased `rasterx` Bezier canvas + `ntfonts` `JetBrains Mono` typography on `ntpicture.Picture`, and `RenderGrid` Unicode box-drawing canvas on `ntcanvas.GraphemeGrid`), mouse pan/zoom/drag/wire-connect, searchable Registry Palette with one-step atomic edge splicing, Quick-Connect modal, typed Inspector, visual `Spec.Groups` (create, drag members, collapse/expand with boundary port re-pinning), Kahn auto-layout, undo/redo, and transactional host `CommitFunc` sync.
+- `nebula`: `Engine.SendInput` (`engine.go`) for coordinator-serialized inlet event/value injection on running nodes.
+- `studio` & `cmd/nebula`: Split-Pane Nebula Studio TUI (`studio.Model`, `nebula edit`) pairing the live `ntnodegraph` visual editor with live Nebula surface previews (`surface/nthtml`, `surface/image`), runtime hot-reload telemetry, source bang triggers, and canonical YAML `Ctrl+S` saving.
+- `examples/m6-editor`: runnable Nebula Studio example (`hn-studio.yaml`, interactive Split-Pane TUI when attached to a terminal and deterministic `--demo` live-rewiring walkthrough in headless runs).
+
 ### Added (2026-11-12 — Milestone 5: Hot Reload)
 - `nebula`: live transactional graph hot reload via `Engine.Spec`, `Engine.Reload`, `Engine.ApplyEdits`, `ReloadReport`, and `Stats.Reloads` (`reload.go`, `engine.go`), rewiring running pipelines without restarting unaffected native Go or WASI WebAssembly nodes, preserving `SourceNode` goroutines, cold `InletState` latches, WASI linear memory, and untouched `kind: frame` mailbox slots while rolling back atomically on validation, capability, or constructor errors (`FuzzHotReload`).
 - `nebula`: `WatchSpecFile` and `WatchOptions` (`watch.go`) providing bounded SHA-256 file polling across atomic editor rename-saves with single-shot error reporting that keeps the running graph alive across broken saves.

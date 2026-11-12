@@ -6,8 +6,8 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 
 ## Architecture Layers
 
-1. **`internal/nodegraph` (`ntnodegraph`)** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, and headless editing API. Contains zero scheduling, timing, or host I/O logic.
-2. **`nebula` & `nodes`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go and sandboxed WASI WebAssembly (`Extism` / `wazero` behind `NodeHost`) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), and `nthtml` / `ntpicture` surface rendering.
+1. **`internal/nodegraph` (`ntnodegraph`) & `internal/nodegraph/editor`** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, headless editing API, and interactive Bubble Tea v2 visual node editor (`RenderVector` Kitty/half-block canvas + `RenderGrid` `ntcanvas.GraphemeGrid` mode). Contains zero scheduling, timing, or host I/O logic.
+2. **`nebula`, `nodes`, & `studio`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go and sandboxed WASI WebAssembly (`Extism` / `wazero` behind `NodeHost`) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`), and `nthtml` / `ntpicture` surface rendering.
 
 ## Quick Start
 
@@ -17,15 +17,18 @@ Requires Go 1.26.8+ (`go.mod` pins `toolchain go1.27.4` for builds and `govulnch
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1–5 examples
+# Run the Milestone 1–6 examples (or launch interactive Nebula Studio via task studio)
 task example-m1
 task example-m2
 task example-m3
 task example-m4
 task example-m5
+task example-m6
+task studio
 
-# Inspect node catalog, validate, format, or run graph specs via the CLI
+# Inspect node catalog, validate, format, edit, or run graph specs via the CLI
 ./bin/nebula catalog
+./bin/nebula edit --cap net:hacker-news.firebaseio.com examples/m6-editor/hn-studio.yaml
 ./bin/nebula validate examples/m4-wasm-hn/hn-frontpage-wasm.yaml
 ./bin/nebula diff examples/m2-hn-runtime/hn-frontpage.yaml examples/m4-wasm-hn/hn-frontpage-wasm.yaml
 ./bin/nebula run --once --cap net:hacker-news.firebaseio.com examples/m4-wasm-hn/hn-frontpage-wasm.yaml
@@ -76,7 +79,7 @@ edges:
 - [x] **Milestone 3 — The fourth-node test:** Spliced `transform/filter@1` and fanned out to a second visual surface (`surface/image@1` backed by `ntpicture` Kitty graphics + half-block glyphs) purely via spec edits with zero scheduler/model changes (`examples/m3-fourth-node`, [design note](docs/design/2026-11-11-m3-fourth-node-test.md)).
 - [x] **Milestone 4 — WASM hosting:** WASI preview 1 node execution under Extism/wazero behind `NodeHost`, `"nebula:host/v1"` host ABI, `wasm/neomantra.hn-typesetter@1` parity, fail-closed capability & sandbox enforcement, and call-overhead benchmarks (`examples/m4-wasm-hn`, [design note](docs/design/2026-11-12-m4-wasm-hosting.md)).
 - [x] **Milestone 5 — Hot reload:** Live graph rewiring without restarting unaffected native or WASI nodes, transactional rollback, and `--watch` file reloading (`examples/m5-hot-reload`, [design note](docs/design/2026-11-12-m5-hot-reload.md)).
-- [ ] **Milestone 6 — `ntnodegraph` editor:** Visual vector-surface node editor emitting spec edits to a live Nebula runtime.
+- [x] **Milestone 6 — `ntnodegraph` editor:** Dual-mode MIT visual editor (`internal/nodegraph/editor`, `RenderVector` Kitty/half-block + `RenderGrid` `GraphemeGrid`) wired live to a running Nebula instance via Split-Pane Nebula Studio (`studio`, `nebula edit`, `examples/m6-editor`, [design note](docs/design/2026-11-12-m6-nodegraph-editor.md)).
 - [ ] **Milestone 7 — MCP server:** Agent authoring tools (`list`, `read`, `validate`, `edit`, `run`).
 - [ ] **Milestone 8 — GPU and 3D:** GPU-resident `texture` edges, compute/render nodes, `surface/nt3d`.
 - [ ] **Milestone 9 — Browser build:** Nebula and editor compiled to `js/wasm` running inside NT Browser.

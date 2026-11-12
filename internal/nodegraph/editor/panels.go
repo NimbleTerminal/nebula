@@ -1,0 +1,1058 @@
+// Copyright (c) 2026 Neomantra Corp.
+// SPDX-License-Identifier: MIT
+
+package editor
+
+import (
+	"encoding/json"
+	"fmt"
+	"image/color"
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+)
+
+type inspectorFieldKind uint8
+
+const (
+	inspLabel inspectorFieldKind = iota
+	inspCollapsed
+	inspCapabilities
+	inspParam
+	inspEdgeKind
+	inspEdgeDelete
+	inspGroupLabel
+	inspGroupCollapsed
+	inspGroupUngroup
+)
+
+type inspectorItem struct {
+	kind     inspectorFieldKind
+	key      string
+	label    string
+	value    string
+	paramDef nodegraph.ParamDef
+}
+
+func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
+	if ev.Code == tea.KeySpace {
+		m.spaceHeld = true
+	}
+
+	// 1. Active inline text input inside the Inspector.
+	if m.editingField {
+		return m.handleFieldEditKey(ev)
+	}
+
+	// 2. Modal overlays: Palette, Quick-Connect, Help.
+	switch m.focus {
+	case focusPalette:
+		return m.handlePaletteKey(ev)
+	case focusQuickConnect:
+		return m.handleQuickConnectKey(ev)
+	case focusHelp:
+		if ev.Code == tea.KeyEscape || ev.String() == "?" || ev.Code == tea.KeyEnter {
+			m.focus = focusCanvas
+		}
+		return nil
+	case focusInspector:
+		if cmd, handled := m.handleInspectorKey(ev); handled {
+			return cmd
+		}
+	}
+
+	// 3. Canvas & global editor shortcuts.
+	canvasCols, _ := m.splitColumns()
+	bodyRows := max(4, m.rows-2)
+	cw, ch := 10, 20
+	if m.pic != nil {
+		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
+			cw, ch = pw, ph
+		}
+	}
+	centerSX := float64(max(1, canvasCols)*cw) * 0.5
+	centerSY := float64(max(1, bodyRows)*ch) * 0.5
+
+	key := ev.String()
+	switch key {
+	case "?":
+		m.focus = focusHelp
+		return nil
+
+	case "a", "/":
+		m.focus = focusPalette
+		m.paletteQuery = ""
+		m.paletteCursor = 0
+		return m.syncPictureSize()
+
+	case "i":
+		if !m.showInspector {
+			m.showInspector = true
+			m.focus = focusInspector
+			m.inspectorRow = 0
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		}
+		if m.focus == focusInspector {
+			m.focus = focusCanvas
+		} else {
+			m.focus = focusInspector
+			m.inspectorRow = 0
+		}
+		return nil
+
+	case "I":
+		m.showInspector = !m.showInspector
+		if !m.showInspector && m.focus == focusInspector {
+			m.focus = focusCanvas
+		}
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "c":
+		return m.openQuickConnect()
+
+	case "v":
+		return m.ToggleMode()
+
+	case "g":
+		return m.ToggleKittyMode()
+
+	case "G", "ctrl+g":
+		_, cmd, _ := m.GroupSelectedNodes("")
+		return cmd
+
+	case "z":
+		return m.toggleSelectedCollapse()
+
+	case "L":
+		cmd, _ := m.AutoLayout()
+		return cmd
+
+	case "0":
+		m.FitToView()
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+
+	case "+", "=":
+		m.cam.ZoomAt(1.18, centerSX, centerSY)
+		m.vectorDirty = true
+		return nil
+
+	case "-", "_":
+		m.cam.ZoomAt(1.0/1.18, centerSX, centerSY)
+		m.vectorDirty = true
+		return nil
+
+	case "h", "left":
+		m.cam.PanX -= 36.0 / m.cam.normalized().Zoom
+		m.vectorDirty = true
+		return nil
+	case "l", "right":
+		m.cam.PanX += 36.0 / m.cam.normalized().Zoom
+		m.vectorDirty = true
+		return nil
+	case "k", "up":
+		m.cam.PanY -= 36.0 / m.cam.normalized().Zoom
+		m.vectorDirty = true
+		return nil
+	case "j", "down":
+		m.cam.PanY += 36.0 / m.cam.normalized().Zoom
+		m.vectorDirty = true
+		return nil
+
+	case "H", "shift+left":
+		return m.nudgeSelected(-20, 0)
+	case "L_nudge", "shift+right":
+		return m.nudgeSelected(20, 0)
+	case "K", "shift+up":
+		return m.nudgeSelected(0, -20)
+	case "J", "shift+down":
+		return m.nudgeSelected(0, 20)
+
+	case "n", "]":
+		m.cycleNodeSelection(1)
+		return nil
+	case "p", "[":
+		m.cycleNodeSelection(-1)
+		return nil
+	case "e":
+		m.cycleEdgeSelection()
+		return nil
+
+	case "x", "delete", "backspace":
+		cmd, _ := m.DeleteSelected()
+		return cmd
+
+	case "u", "ctrl+z":
+		cmd, _ := m.Undo()
+		return cmd
+
+	case "U", "ctrl+r", "ctrl+y":
+		cmd, _ := m.Redo()
+		return cmd
+
+	case "enter":
+		if m.showInspector || len(m.sel.Nodes) > 0 || m.sel.Edge != nil || m.sel.Group != "" {
+			if !m.showInspector {
+				m.showInspector = true
+			}
+			m.focus = focusInspector
+			m.inspectorRow = 0
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		}
+	}
+
+	return nil
+}
+
+func (m *Model) nudgeSelected(dx, dy float64) tea.Cmd {
+	if len(m.sel.Nodes) == 0 && m.sel.Group == "" {
+		return nil
+	}
+	var ops []nodegraph.EditOp
+	if m.sel.Group != "" {
+		if g, ok := m.spec.Groups[m.sel.Group]; ok {
+			for _, id := range g.Nodes {
+				if idx, ok := m.scene.NodeByID[id]; ok {
+					b := m.scene.Nodes[idx].Bounds
+					ops = append(ops, nodegraph.MoveNode(id, b.X+dx, b.Y+dy))
+				}
+			}
+			if g.UI != nil {
+				gCopy := g
+				uiCopy := *g.UI
+				uiCopy.X += dx
+				uiCopy.Y += dy
+				gCopy.UI = &uiCopy
+				ops = append(ops, nodegraph.PutGroup(m.sel.Group, gCopy))
+			}
+		}
+	} else {
+		for _, id := range m.sel.Nodes {
+			if idx, ok := m.scene.NodeByID[id]; ok {
+				b := m.scene.Nodes[idx].Bounds
+				ops = append(ops, nodegraph.MoveNode(id, b.X+dx, b.Y+dy))
+			}
+		}
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	cmd, _ := m.ApplyEdits(ops...)
+	return cmd
+}
+
+func (m *Model) toggleSelectedCollapse() tea.Cmd {
+	if m.sel.Group != "" {
+		if g, ok := m.spec.Groups[m.sel.Group]; ok {
+			g.Collapsed = !g.Collapsed
+			cmd, _ := m.ApplyEdits(nodegraph.PutGroup(m.sel.Group, g))
+			return cmd
+		}
+	}
+	if id := m.sel.PrimaryNode(); id != "" {
+		cur := false
+		if n := m.spec.Nodes[id]; n.UI != nil {
+			cur = n.UI.Collapsed
+		}
+		cmd, _ := m.ApplyEdits(nodegraph.SetNodeCollapsed(id, !cur))
+		return cmd
+	}
+	return nil
+}
+
+func (m *Model) cycleNodeSelection(delta int) {
+	ids := m.spec.SortedNodeIDs()
+	if len(ids) == 0 {
+		return
+	}
+	cur := m.sel.PrimaryNode()
+	idx := slices.Index(ids, cur)
+	if idx < 0 {
+		m.SelectNode(ids[0])
+		return
+	}
+	next := modPos(idx+delta, len(ids))
+	m.SelectNode(ids[next])
+}
+
+func (m *Model) cycleEdgeSelection() {
+	if len(m.spec.Edges) == 0 {
+		return
+	}
+	edges := append([]nodegraph.EdgeSpec(nil), m.spec.Edges...)
+	slices.SortFunc(edges, nodegraph.CompareEdgeSpec)
+	if m.sel.Edge == nil {
+		m.SelectEdge(edges[0])
+		return
+	}
+	idx := slices.Index(edges, *m.sel.Edge)
+	next := modPos(idx+1, len(edges))
+	m.SelectEdge(edges[next])
+}
+
+// Palette modal
+
+func (m *Model) filteredPaletteTypes() []nodegraph.TypeDef {
+	types := m.registry.ForBackend(m.profile.Name)
+	q := strings.ToLower(strings.TrimSpace(m.paletteQuery))
+	if q == "" {
+		return types
+	}
+	var out []nodegraph.TypeDef
+	for _, t := range types {
+		if strings.Contains(strings.ToLower(t.ID.String()), q) ||
+			strings.Contains(strings.ToLower(t.Description), q) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (m *Model) handlePaletteKey(ev tea.KeyPressMsg) tea.Cmd {
+	items := m.filteredPaletteTypes()
+	switch ev.Code {
+	case tea.KeyEscape:
+		m.focus = focusCanvas
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case tea.KeyUp:
+		if len(items) > 0 {
+			m.paletteCursor = modPos(m.paletteCursor-1, len(items))
+		}
+		return nil
+
+	case tea.KeyDown:
+		if len(items) > 0 {
+			m.paletteCursor = modPos(m.paletteCursor+1, len(items))
+		}
+		return nil
+
+	case tea.KeyBackspace:
+		if len(m.paletteQuery) > 0 {
+			r := []rune(m.paletteQuery)
+			m.paletteQuery = string(r[:len(r)-1])
+			m.paletteCursor = 0
+		}
+		return nil
+
+	case tea.KeyEnter:
+		if len(items) == 0 {
+			return nil
+		}
+		idx := min(len(items)-1, max(0, m.paletteCursor))
+		chosen := items[idx]
+		m.focus = focusCanvas
+		var cmd tea.Cmd
+		if ev.Mod&tea.ModShift != 0 && m.sel.Edge != nil {
+			_, cmd, _ = m.SpliceNodeOnSelectedEdge(chosen.ID)
+		} else {
+			_, cmd, _ = m.AddNodeFromType(chosen.ID)
+		}
+		return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+	}
+
+	// Ctrl+S inside palette splices onto selected edge if one is active.
+	if ev.String() == "ctrl+s" && len(items) > 0 && m.sel.Edge != nil {
+		idx := min(len(items)-1, max(0, m.paletteCursor))
+		chosen := items[idx]
+		m.focus = focusCanvas
+		_, cmd, _ := m.SpliceNodeOnSelectedEdge(chosen.ID)
+		return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+	}
+
+	if ev.Text != "" {
+		m.paletteQuery += ev.Text
+		m.paletteCursor = 0
+	} else if ev.Code == tea.KeySpace {
+		m.paletteQuery += " "
+		m.paletteCursor = 0
+	}
+	return nil
+}
+
+// Quick-connect modal
+
+func (m *Model) availableEdgeKinds() []string {
+	out := []string{""}
+	for _, k := range m.profile.EdgeKinds {
+		if !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (m *Model) openQuickConnect() tea.Cmd {
+	srcNode := m.sel.PrimaryNode()
+	if srcNode == "" {
+		if ids := m.spec.SortedNodeIDs(); len(ids) > 0 {
+			srcNode = ids[0]
+			m.SelectNode(srcNode)
+		} else {
+			return nil
+		}
+	}
+	nspec := m.spec.Nodes[srcNode]
+	srcDef, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, srcNode)
+	if len(srcDef.Outlets) == 0 {
+		m.statusMsg = fmt.Sprintf("Node %q has no outlets to connect", srcNode)
+		return nil
+	}
+
+	var items []quickConnectItem
+	for _, out := range srcDef.Outlets {
+		for _, dstID := range m.spec.SortedNodeIDs() {
+			if dstID == srcNode {
+				continue
+			}
+			dstSpec := m.spec.Nodes[dstID]
+			dstDef, _ := lookupTypeDef(m.registry, dstSpec.Type, m.spec, dstID)
+			for _, in := range dstDef.Inlets {
+				compat, coerce, err := nodegraph.CheckCompatibility(out.Type, in.Type)
+				if err != nil || compat == nodegraph.CompatIncompatible {
+					continue
+				}
+				from := nodegraph.PortRef{Node: srcNode, Port: out.Name}
+				to := nodegraph.PortRef{Node: dstID, Port: in.Name}
+				already := false
+				for _, e := range m.spec.Edges {
+					if e.From == from && e.To == to {
+						already = true
+						break
+					}
+				}
+				if !already {
+					items = append(items, quickConnectItem{
+						From:   from,
+						To:     to,
+						OutT:   out.Type,
+						InT:    in.Type,
+						Coerce: coerce,
+					})
+				}
+			}
+		}
+	}
+	if len(items) == 0 {
+		m.statusMsg = fmt.Sprintf("No unconnected compatible inlets for %q", srcNode)
+		return nil
+	}
+	m.qcCandidates = items
+	m.qcCursor = 0
+	m.qcKindIndex = 0
+	m.focus = focusQuickConnect
+	return m.syncPictureSize()
+}
+
+func (m *Model) handleQuickConnectKey(ev tea.KeyPressMsg) tea.Cmd {
+	switch ev.Code {
+	case tea.KeyEscape:
+		m.focus = focusCanvas
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+	case tea.KeyUp:
+		if len(m.qcCandidates) > 0 {
+			m.qcCursor = modPos(m.qcCursor-1, len(m.qcCandidates))
+		}
+		return nil
+	case tea.KeyDown:
+		if len(m.qcCandidates) > 0 {
+			m.qcCursor = modPos(m.qcCursor+1, len(m.qcCandidates))
+		}
+		return nil
+	case tea.KeyTab, tea.KeyRight, tea.KeyLeft:
+		kinds := m.availableEdgeKinds()
+		m.qcKindIndex = modPos(m.qcKindIndex+1, len(kinds))
+		return nil
+	case tea.KeyEnter:
+		if len(m.qcCandidates) == 0 {
+			return nil
+		}
+		cand := m.qcCandidates[min(len(m.qcCandidates)-1, max(0, m.qcCursor))]
+		kinds := m.availableEdgeKinds()
+		kind := kinds[min(len(kinds)-1, max(0, m.qcKindIndex))]
+		m.focus = focusCanvas
+		cmd, err := m.ApplyEdits(nodegraph.Connect(cand.From, cand.To, kind))
+		if err == nil {
+			m.SelectEdge(nodegraph.EdgeSpec{From: cand.From, To: cand.To, Kind: kind})
+		}
+		return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+	}
+	return nil
+}
+
+// Inspector handling
+
+func (m *Model) buildInspectorItems() []inspectorItem {
+	if m.sel.Edge != nil {
+		e := *m.sel.Edge
+		kindVal := e.Kind
+		if kindVal == "" {
+			kindVal = "(default)"
+		}
+		return []inspectorItem{
+			{kind: inspEdgeKind, label: "Kind", value: kindVal},
+			{kind: inspEdgeDelete, label: "Action", value: "[Disconnect Edge]"},
+		}
+	}
+	if m.sel.Group != "" {
+		g, ok := m.spec.Groups[m.sel.Group]
+		if !ok {
+			return nil
+		}
+		return []inspectorItem{
+			{kind: inspGroupLabel, label: "Label", value: g.Label},
+			{kind: inspGroupCollapsed, label: "Collapsed", value: fmt.Sprintf("%v", g.Collapsed)},
+			{kind: inspGroupUngroup, label: "Action", value: "[Ungroup Nodes]"},
+		}
+	}
+	id := m.sel.PrimaryNode()
+	if id == "" {
+		return nil
+	}
+	nspec, ok := m.spec.Nodes[id]
+	if !ok {
+		return nil
+	}
+	def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+
+	var label string
+	collapsed := false
+	if nspec.UI != nil {
+		label = nspec.UI.Label
+		collapsed = nspec.UI.Collapsed
+	}
+	var capStrs []string
+	for _, c := range nspec.Capabilities {
+		capStrs = append(capStrs, c.String())
+	}
+
+	items := []inspectorItem{
+		{kind: inspLabel, label: "Label", value: label},
+		{kind: inspCollapsed, label: "Collapsed", value: fmt.Sprintf("%v", collapsed)},
+		{kind: inspCapabilities, label: "Capabilities", value: strings.Join(capStrs, ", ")},
+	}
+
+	for _, p := range def.Params {
+		raw, isSet := nspec.Params[p.Name]
+		valStr := ""
+		if isSet {
+			valStr = formatParamValueForEdit(p.Type, raw)
+		} else if p.Default != nil {
+			valStr = formatParamValueForEdit(p.Type, p.Default) + " (default)"
+		}
+		items = append(items, inspectorItem{
+			kind:     inspParam,
+			key:      p.Name,
+			label:    p.Name,
+			value:    valStr,
+			paramDef: p,
+		})
+	}
+	return items
+}
+
+func formatParamValueForEdit(pt nodegraph.ParamType, v any) string {
+	switch pt {
+	case nodegraph.ParamStrings:
+		switch xs := v.(type) {
+		case []any:
+			parts := make([]string, 0, len(xs))
+			for _, elem := range xs {
+				parts = append(parts, fmt.Sprintf("%v", elem))
+			}
+			return strings.Join(parts, ", ")
+		case []string:
+			return strings.Join(xs, ", ")
+		}
+	case nodegraph.ParamJSON:
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func (m *Model) handleInspectorKey(ev tea.KeyPressMsg) (tea.Cmd, bool) {
+	items := m.buildInspectorItems()
+	switch ev.Code {
+	case tea.KeyEscape:
+		m.focus = focusCanvas
+		return nil, true
+	case tea.KeyUp:
+		if len(items) > 0 {
+			m.inspectorRow = modPos(m.inspectorRow-1, len(items))
+		}
+		return nil, true
+	case tea.KeyDown:
+		if len(items) > 0 {
+			m.inspectorRow = modPos(m.inspectorRow+1, len(items))
+		}
+		return nil, true
+	case tea.KeyEnter, tea.KeySpace:
+		if len(items) == 0 {
+			return nil, true
+		}
+		item := items[min(len(items)-1, max(0, m.inspectorRow))]
+		return m.activateInspectorItem(item), true
+	}
+	return nil, false
+}
+
+func (m *Model) activateInspectorItem(item inspectorItem) tea.Cmd {
+	switch item.kind {
+	case inspCollapsed:
+		id := m.sel.PrimaryNode()
+		cur := false
+		if n := m.spec.Nodes[id]; n.UI != nil {
+			cur = n.UI.Collapsed
+		}
+		cmd, _ := m.ApplyEdits(nodegraph.SetNodeCollapsed(id, !cur))
+		return cmd
+
+	case inspLabel:
+		id := m.sel.PrimaryNode()
+		cur := ""
+		if n := m.spec.Nodes[id]; n.UI != nil {
+			cur = n.UI.Label
+		}
+		m.editingField = true
+		m.fieldTargetKey = "__label__"
+		m.fieldBuffer = cur
+		return nil
+
+	case inspCapabilities:
+		id := m.sel.PrimaryNode()
+		nspec := m.spec.Nodes[id]
+		var parts []string
+		for _, c := range nspec.Capabilities {
+			parts = append(parts, c.String())
+		}
+		m.editingField = true
+		m.fieldTargetKey = "__caps__"
+		m.fieldBuffer = strings.Join(parts, ", ")
+		return nil
+
+	case inspParam:
+		id := m.sel.PrimaryNode()
+		nspec := m.spec.Nodes[id]
+		// Direct toggle for booleans and cycle for enums!
+		if item.paramDef.Type == nodegraph.ParamBool {
+			cur := false
+			if v, ok := nspec.Params[item.key].(bool); ok {
+				cur = v
+			} else if d, ok := item.paramDef.Default.(bool); ok {
+				cur = d
+			}
+			cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, !cur))
+			return cmd
+		}
+		if len(item.paramDef.Enum) > 0 {
+			cur := ""
+			if v, ok := nspec.Params[item.key].(string); ok {
+				cur = v
+			} else if d, ok := item.paramDef.Default.(string); ok {
+				cur = d
+			}
+			idx := slices.Index(item.paramDef.Enum, cur)
+			next := item.paramDef.Enum[modPos(idx+1, len(item.paramDef.Enum))]
+			cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, next))
+			return cmd
+		}
+		rawVal := ""
+		if v, ok := nspec.Params[item.key]; ok {
+			rawVal = formatParamValueForEdit(item.paramDef.Type, v)
+		} else if item.paramDef.Default != nil {
+			rawVal = formatParamValueForEdit(item.paramDef.Type, item.paramDef.Default)
+		}
+		m.editingField = true
+		m.fieldTargetKey = item.key
+		m.fieldBuffer = rawVal
+		return nil
+
+	case inspEdgeKind:
+		if m.sel.Edge == nil {
+			return nil
+		}
+		oldEdge := *m.sel.Edge
+		kinds := m.availableEdgeKinds()
+		idx := slices.Index(kinds, oldEdge.Kind)
+		nextKind := kinds[modPos(idx+1, len(kinds))]
+		cmd, err := m.ApplyEdits(
+			nodegraph.Disconnect(oldEdge.From, oldEdge.To, oldEdge.Kind),
+			nodegraph.Connect(oldEdge.From, oldEdge.To, nextKind),
+		)
+		if err == nil {
+			m.SelectEdge(nodegraph.EdgeSpec{From: oldEdge.From, To: oldEdge.To, Kind: nextKind})
+		}
+		return cmd
+
+	case inspEdgeDelete:
+		cmd, _ := m.DeleteSelected()
+		return cmd
+
+	case inspGroupLabel:
+		g := m.spec.Groups[m.sel.Group]
+		m.editingField = true
+		m.fieldTargetKey = "__group_label__"
+		m.fieldBuffer = g.Label
+		return nil
+
+	case inspGroupCollapsed:
+		g := m.spec.Groups[m.sel.Group]
+		g.Collapsed = !g.Collapsed
+		cmd, _ := m.ApplyEdits(nodegraph.PutGroup(m.sel.Group, g))
+		return cmd
+
+	case inspGroupUngroup:
+		cmd, _ := m.DeleteSelected()
+		return cmd
+	}
+	return nil
+}
+
+func (m *Model) handleFieldEditKey(ev tea.KeyPressMsg) tea.Cmd {
+	switch ev.Code {
+	case tea.KeyEscape:
+		m.editingField = false
+		return nil
+
+	case tea.KeyBackspace:
+		if len(m.fieldBuffer) > 0 {
+			r := []rune(m.fieldBuffer)
+			m.fieldBuffer = string(r[:len(r)-1])
+		}
+		return nil
+
+	case tea.KeyEnter:
+		target := m.fieldTargetKey
+		raw := m.fieldBuffer
+		m.editingField = false
+
+		switch target {
+		case "__label__":
+			if id := m.sel.PrimaryNode(); id != "" {
+				cmd, _ := m.ApplyEdits(nodegraph.SetNodeLabel(id, strings.TrimSpace(raw)))
+				return cmd
+			}
+		case "__caps__":
+			if id := m.sel.PrimaryNode(); id != "" {
+				var caps []nodegraph.Capability
+				for _, part := range strings.Split(raw, ",") {
+					s := strings.TrimSpace(part)
+					if s == "" {
+						continue
+					}
+					c, err := nodegraph.ParseCapability(s)
+					if err != nil {
+						m.lastErr = err
+						m.statusMsg = err.Error()
+						return nil
+					}
+					caps = append(caps, c)
+				}
+				cmd, _ := m.ApplyEdits(nodegraph.SetCapabilities(id, caps...))
+				return cmd
+			}
+		case "__group_label__":
+			if m.sel.Group != "" {
+				g := m.spec.Groups[m.sel.Group]
+				g.Label = strings.TrimSpace(raw)
+				cmd, _ := m.ApplyEdits(nodegraph.PutGroup(m.sel.Group, g))
+				return cmd
+			}
+		default:
+			id := m.sel.PrimaryNode()
+			if id == "" {
+				return nil
+			}
+			nspec := m.spec.Nodes[id]
+			def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+			pdef, ok := def.Param(target)
+			if !ok {
+				return nil
+			}
+			val, deleteKey, err := parseParamInput(pdef, raw)
+			if err != nil {
+				m.lastErr = err
+				m.statusMsg = err.Error()
+				return nil
+			}
+			if deleteKey {
+				cmd, _ := m.ApplyEdits(nodegraph.DeleteParam(id, target))
+				return cmd
+			}
+			cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, target, val))
+			return cmd
+		}
+		return nil
+	}
+
+	if ev.Text != "" {
+		m.fieldBuffer += ev.Text
+	} else if ev.Code == tea.KeySpace {
+		m.fieldBuffer += " "
+	}
+	return nil
+}
+
+// Chrome & Side Panel Views
+
+func (m *Model) renderHeaderBar(width int) string {
+	syncBadge := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#052E16")).
+		Background(lipgloss.Color("#34D399")).
+		Padding(0, 1).
+		Render("LIVE SYNC")
+	if !m.LiveSynced() {
+		syncBadge = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("#451A03")).
+			Background(lipgloss.Color("#FBBF24")).
+			Padding(0, 1).
+			Render("DRAFT")
+	}
+
+	modeBadge := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#E2E8F0")).
+		Background(lipgloss.Color("#1E293B")).
+		Padding(0, 1).
+		Render(strings.ToUpper(m.mode.String()))
+
+	title := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#F8FAFC")).
+		Render(fmt.Sprintf(" ntnodegraph · %s ", m.spec.Name))
+
+	hints := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#94A3B8")).
+		Render(" [a]dd [c]onnect [i]nspect [v]ector/grid [G]roup [u]ndo [?]help")
+
+	row := lipgloss.JoinHorizontal(lipgloss.Center, syncBadge, modeBadge, title, hints)
+	return lipgloss.NewStyle().
+		Width(width).
+		MaxWidth(width).
+		Background(lipgloss.Color("#0F172A")).
+		Render(row)
+}
+
+func (m *Model) renderFooterBar(width int) string {
+	msg := m.statusMsg
+	fg := "#94A3B8"
+	if m.lastErr != nil {
+		msg = "⚠ " + firstLine(m.lastErr.Error())
+		fg = "#FCA5A5"
+	} else if m.validationErr != nil {
+		msg = "● " + firstLine(m.validationErr.Error())
+		fg = "#FCD34D"
+	} else if msg == "" {
+		msg = fmt.Sprintf("Ready · %d nodes · %d edges · %d groups", len(m.spec.Nodes), len(m.spec.Edges), len(m.spec.Groups))
+	}
+
+	return lipgloss.NewStyle().
+		Width(width).
+		MaxWidth(width).
+		Foreground(lipgloss.Color(fg)).
+		Background(lipgloss.Color("#0F172A")).
+		Padding(0, 1).
+		Render(truncateASCII(msg, max(8, width-2)))
+}
+
+func (m *Model) renderSidePanel(cols, rows int) string {
+	var lines []string
+	var headerTitle string
+	headerColor := color.NRGBA{R: 30, G: 41, B: 59, A: 255}
+
+	switch m.focus {
+	case focusPalette:
+		headerTitle = "NODE PALETTE"
+		headerColor = rgb(67, 56, 202)
+		lines = m.renderPaletteLines(cols - 2)
+	case focusQuickConnect:
+		headerTitle = "QUICK CONNECT"
+		headerColor = rgb(14, 116, 144)
+		lines = m.renderQuickConnectLines(cols - 2)
+	case focusHelp:
+		headerTitle = "EDITOR SHORTCUTS"
+		headerColor = rgb(51, 65, 85)
+		lines = m.renderHelpLines(cols - 2)
+	default:
+		headerTitle = "INSPECTOR"
+		if m.focus == focusInspector {
+			headerColor = rgb(2, 132, 199)
+		}
+		lines = m.renderInspectorLines(cols - 2)
+	}
+
+	hdrStyle := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Bold(true).
+		Foreground(lipgloss.Color("#F8FAFC")).
+		Background(lipgloss.Color(hexColor(headerColor))).
+		Padding(0, 1)
+
+	bodyStyle := lipgloss.NewStyle().
+		Width(cols).
+		MaxWidth(cols).
+		Foreground(lipgloss.Color("#CBD5E1")).
+		Background(lipgloss.Color("#111827")).
+		Padding(0, 1)
+
+	out := make([]string, 0, rows)
+	out = append(out, hdrStyle.Render(truncateASCII(headerTitle, max(4, cols-2))))
+	for i := 0; i < rows-1; i++ {
+		line := ""
+		if i < len(lines) {
+			line = lines[i]
+		}
+		out = append(out, bodyStyle.Render(padOrTruncate(line, max(1, cols-2))))
+	}
+	return strings.Join(out, "\n")
+}
+
+func (m *Model) renderPaletteLines(w int) []string {
+	items := m.filteredPaletteTypes()
+	lines := []string{
+		fmt.Sprintf("Search: %s▌", m.paletteQuery),
+		"Enter=Add  Shift+Enter=Splice  Esc=Close",
+		strings.Repeat("─", max(4, w)),
+	}
+	if len(items) == 0 {
+		lines = append(lines, "(no matching node types)")
+		return lines
+	}
+	cur := min(len(items)-1, max(0, m.paletteCursor))
+	for i, def := range items {
+		prefix := "  "
+		if i == cur {
+			prefix = "▸ "
+		}
+		lines = append(lines, truncateASCII(prefix+def.ID.String(), w))
+		if i == cur && def.Description != "" {
+			lines = append(lines, "    "+truncateASCII(def.Description, max(4, w-4)))
+		}
+	}
+	return lines
+}
+
+func (m *Model) renderQuickConnectLines(w int) []string {
+	kinds := m.availableEdgeKinds()
+	kLabel := kinds[min(len(kinds)-1, max(0, m.qcKindIndex))]
+	if kLabel == "" {
+		kLabel = "default"
+	}
+	lines := []string{
+		fmt.Sprintf("Edge Kind [Tab]: %s", kLabel),
+		"Enter=Connect  Esc=Cancel",
+		strings.Repeat("─", max(4, w)),
+	}
+	cur := min(len(m.qcCandidates)-1, max(0, m.qcCursor))
+	for i, c := range m.qcCandidates {
+		prefix := "  "
+		if i == cur {
+			prefix = "▸ "
+		}
+		row := fmt.Sprintf("%s%s -> %s (%s->%s)", prefix, c.From.Port, c.To, c.OutT, c.InT)
+		lines = append(lines, truncateASCII(row, w))
+	}
+	return lines
+}
+
+func (m *Model) renderHelpLines(w int) []string {
+	raw := []string{
+		"Mouse:",
+		"  Drag Node/Group : Move layout",
+		"  Drag Socket     : Wire ports",
+		"  Wheel / Space+Dr: Zoom / Pan",
+		"  Click Wire      : Select edge",
+		"",
+		"Keyboard:",
+		"  a or /   Open Node Palette",
+		"  c        Quick-Connect ports",
+		"  i / I    Focus / Toggle Inspector",
+		"  n / p    Next / Prev node",
+		"  e        Cycle edges",
+		"  x / Del  Delete selected",
+		"  G        Group selected nodes",
+		"  z        Collapse node/group",
+		"  v        Toggle Vector / Grid",
+		"  g        Toggle Kitty / Glyph",
+		"  + - 0    Zoom in / out / Fit",
+		"  h j k l  Pan camera",
+		"  HJKL     Nudge selected node",
+		"  L        Auto-layout graph",
+		"  u / U    Undo / Redo",
+	}
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, truncateASCII(r, w))
+	}
+	return out
+}
+
+func (m *Model) renderInspectorLines(w int) []string {
+	var lines []string
+	switch {
+	case m.sel.Edge != nil:
+		e := *m.sel.Edge
+		lines = append(lines,
+			fmt.Sprintf("Edge: %s -> %s", e.From, e.To),
+			strings.Repeat("─", max(4, w)),
+		)
+	case m.sel.Group != "":
+		g := m.spec.Groups[m.sel.Group]
+		lines = append(lines,
+			fmt.Sprintf("Group: %s (%d nodes)", m.sel.Group, len(g.Nodes)),
+			strings.Repeat("─", max(4, w)),
+		)
+	case len(m.sel.Nodes) > 0:
+		id := m.sel.PrimaryNode()
+		nspec := m.spec.Nodes[id]
+		lines = append(lines,
+			fmt.Sprintf("Node: %s", id),
+			fmt.Sprintf("Type: %s", nspec.Type),
+			strings.Repeat("─", max(4, w)),
+		)
+	default:
+		return []string{
+			"Nothing selected.",
+			"",
+			"Click a node, wire, or group,",
+			"or press [n] to select a node",
+			"or [a] to add from Palette.",
+		}
+	}
+
+	items := m.buildInspectorItems()
+	cur := min(len(items)-1, max(0, m.inspectorRow))
+	for i, it := range items {
+		prefix := "  "
+		if m.focus == focusInspector && i == cur {
+			prefix = "▸ "
+		}
+		val := it.value
+		if m.editingField && i == cur {
+			val = m.fieldBuffer + "▌"
+		}
+		lines = append(lines, truncateASCII(fmt.Sprintf("%s%s: %s", prefix, it.label, val), w))
+	}
+
+	lines = append(lines, "", "Enter=Edit/Toggle  Esc=Canvas")
+	return lines
+}
+
+func hexColor(c color.NRGBA) string {
+	return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+}

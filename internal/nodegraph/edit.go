@@ -263,6 +263,31 @@ func SetNodeLabel(nodeID, label string) EditOp {
 	})
 }
 
+// SetNodeCollapsed updates the editor UI collapsed state on node id.
+func SetNodeCollapsed(nodeID string, collapsed bool) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		node, exists := spec.Nodes[nodeID]
+		if !exists {
+			return fmt.Errorf("%w: %q", ErrUnknownNode, nodeID)
+		}
+		if node.UI == nil {
+			if !collapsed {
+				return nil
+			}
+			node.UI = &NodeUI{Collapsed: true}
+		} else {
+			uiCopy := *node.UI
+			uiCopy.Collapsed = collapsed
+			node.UI = &uiCopy
+		}
+		spec.Nodes[nodeID] = node
+		return nil
+	})
+}
+
 // Connect adds an edge from outlet to inlet with optional delivery kind.
 func Connect(from, to PortRef, kind string) EditOp {
 	return EditFunc(func(spec *Spec) error {

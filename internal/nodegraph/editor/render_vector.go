@@ -1,0 +1,542 @@
+// Copyright (c) 2026 Neomantra Corp.
+// SPDX-License-Identifier: MIT
+
+package editor
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+	"strings"
+	"sync"
+
+	"github.com/srwiley/rasterx"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
+	"nimbleterminal.dev/ntfonts"
+
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+)
+
+const (
+	MaxVectorEdgePx = 4096
+)
+
+var (
+	fontInitOnce sync.Once
+	parsedMono   *opentype.Font
+	parsedBold   *opentype.Font
+
+	fontMu    sync.Mutex
+	monoFaces = make(map[int]font.Face)
+	boldFaces = make(map[int]font.Face)
+)
+
+func initEmbeddedFonts() {
+	fontInitOnce.Do(func() {
+		if raw, err := ntfonts.Embedded.Face("JetBrains Mono", "Regular"); err == nil {
+			parsedMono, _ = opentype.Parse(raw)
+		}
+		if raw, err := ntfonts.Embedded.Face("JetBrains Mono", "Bold"); err == nil {
+			parsedBold, _ = opentype.Parse(raw)
+		}
+	})
+}
+
+// withFontFace acquires a cached font.Face at the quantized pixel size (8..32)
+// under fontMu so concurrent vector renders remain 100% race-free.
+func withFontFace(px int, bold bool, fn func(face font.Face)) {
+	initEmbeddedFonts()
+	sz := min(32, max(8, px))
+
+	fontMu.Lock()
+	defer fontMu.Unlock()
+
+	cache := monoFaces
+	src := parsedMono
+	if bold {
+		cache = boldFaces
+		if parsedBold != nil {
+			src = parsedBold
+		}
+	}
+	face, ok := cache[sz]
+	if !ok {
+		if src != nil {
+			if f, err := opentype.NewFace(src, &opentype.FaceOptions{
+				Size:    float64(sz),
+				DPI:     72,
+				Hinting: font.HintingFull,
+			}); err == nil {
+				face = f
+			}
+		}
+		if face == nil {
+			face = basicfont.Face7x13
+		}
+		cache[sz] = face
+	}
+	fn(face)
+}
+
+// RenderSceneVector renders sc through cam into a fresh *image.RGBA of size
+// (widthPx, heightPx) using pure-Go anti-aliased vector geometry and embedded
+// NimbleTerminal fonts.
+func RenderSceneVector(sc *Scene, cam Camera, widthPx, heightPx int, theme Theme, hudLabel string) *image.RGBA {
+	w := min(MaxVectorEdgePx, max(16, widthPx))
+	h := min(MaxVectorEdgePx, max(16, heightPx))
+	cam = cam.normalized()
+
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: theme.CanvasBG}, image.Point{}, draw.Src)
+
+	drawVectorGrid(dst, cam, w, h, theme)
+	if sc == nil {
+		return dst
+	}
+
+	scanner := rasterx.NewScannerGV(w, h, dst, dst.Bounds())
+	filler := rasterx.NewFiller(w, h, scanner)
+	dasher := rasterx.NewDasher(w, h, scanner)
+
+	// 1. Groups (drawn behind wires and nodes).
+	for _, gb := range sc.Groups {
+		drawVectorGroup(dst, filler, dasher, gb, cam, theme)
+	}
+
+	// 2. Existing wires (cubic Bezier curves with casing, type color, and kind styling).
+	for _, wp := range sc.Wires {
+		drawVectorWire(filler, dasher, wp, cam, theme)
+	}
+
+	// 3. Interactive wire-drag preview (drawn behind sockets, above settled wires).
+	if sc.DragPreview != nil && sc.DragPreview.Active {
+		drawVectorDragPreview(dasher, *sc.DragPreview, cam, theme)
+	}
+
+	// 4. Nodes and typed port sockets.
+	for _, nb := range sc.Nodes {
+		if nb.GroupHidden {
+			continue
+		}
+		drawVectorNode(dst, filler, dasher, nb, cam, theme)
+	}
+
+	// 5. Crisp HUD badge in bottom-left corner.
+	if hudLabel != "" && w >= 180 && h >= 48 {
+		drawVectorHUD(dst, filler, hudLabel, w, h, theme)
+	}
+
+	return dst
+}
+
+func drawVectorGrid(dst *image.RGBA, cam Camera, w, h int, theme Theme) {
+	worldStep := 24.0
+	for worldStep*cam.Zoom < 14.0 {
+		worldStep *= 2
+	}
+	majorEvery := 4
+
+	startWorld := cam.ScreenToWorld(0, 0)
+	endWorld := cam.ScreenToWorld(float64(w), float64(h))
+
+	firstCol := int(math.Floor(startWorld.X / worldStep))
+	lastCol := int(math.Ceil(endWorld.X / worldStep))
+	firstRow := int(math.Floor(startWorld.Y / worldStep))
+	lastRow := int(math.Ceil(endWorld.Y / worldStep))
+
+	if (lastCol-firstCol)*(lastRow-firstRow) > 25000 {
+		return
+	}
+
+	for gx := firstCol; gx <= lastCol; gx++ {
+		sx := int(math.Round((float64(gx)*worldStep - cam.PanX) * cam.Zoom))
+		if sx < 0 || sx >= w {
+			continue
+		}
+		isMajorX := gx%majorEvery == 0
+		for gy := firstRow; gy <= lastRow; gy++ {
+			sy := int(math.Round((float64(gy)*worldStep - cam.PanY) * cam.Zoom))
+			if sy < 0 || sy >= h {
+				continue
+			}
+			isMajor := isMajorX && (gy%majorEvery == 0)
+			if isMajor {
+				setDot(dst, sx, sy, theme.GridMajor, 1)
+			} else {
+				dst.SetRGBA(sx, sy, color.RGBA{R: theme.GridMinor.R, G: theme.GridMinor.G, B: theme.GridMinor.B, A: 255})
+			}
+		}
+	}
+}
+
+func setDot(dst *image.RGBA, cx, cy int, c color.NRGBA, radius int) {
+	b := dst.Bounds()
+	rc := color.RGBA{R: c.R, G: c.G, B: c.B, A: 255}
+	for dy := -radius; dy <= radius; dy++ {
+		for dx := -radius; dx <= radius; dx++ {
+			if dx != 0 && dy != 0 {
+				continue
+			}
+			px, py := cx+dx, cy+dy
+			if px >= b.Min.X && px < b.Max.X && py >= b.Min.Y && py < b.Max.Y {
+				dst.SetRGBA(px, py, rc)
+			}
+		}
+	}
+}
+
+func drawVectorGroup(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Dasher, gb GroupBox, cam Camera, theme Theme) {
+	tl := cam.WorldToScreen(gb.Bounds.X, gb.Bounds.Y)
+	br := cam.WorldToScreen(gb.Bounds.X+gb.Bounds.W, gb.Bounds.Y+gb.Bounds.H)
+	if br.X < 0 || br.Y < 0 || tl.X > float64(dst.Bounds().Dx()) || tl.Y > float64(dst.Bounds().Dy()) {
+		return
+	}
+	radius := max(4.0, 10.0*cam.Zoom)
+	hdrH := min(br.Y-tl.Y, GroupHeaderHeight*cam.Zoom)
+
+	filler.SetColor(theme.GroupFill)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, br.Y, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	filler.SetColor(theme.GroupHeader)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, tl.Y+hdrH, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	borderCol := theme.GroupBorder
+	strokeW := max(1.2, 1.5*cam.Zoom)
+	var dashes []float64
+	if gb.Selected {
+		borderCol = theme.SelectGlow
+		strokeW = max(2.0, 2.5*cam.Zoom)
+	} else {
+		dashes = []float64{6 * cam.Zoom, 4 * cam.Zoom}
+	}
+	dasher.SetColor(borderCol)
+	dasher.SetStroke(fixedFloat(strokeW), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, dashes, 0)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, br.Y, radius, radius, 0, rasterx.RoundGap, dasher)
+	dasher.Draw()
+	dasher.Clear()
+
+	glyph := "▾"
+	if gb.Collapsed {
+		glyph = "▸"
+	}
+	title := fmt.Sprintf("%s %s (%d)", glyph, gb.Label, len(gb.Members))
+	fontPx := int(math.Round(12.0 * cam.Zoom))
+	clip := rectClip(dst.Bounds(), tl.X+6, tl.Y+2, br.X-6, tl.Y+hdrH)
+	drawClippedText(dst, clip, int(tl.X+8*cam.Zoom), int(tl.Y+hdrH*0.72), title, fontPx, true, theme.TextPrimary)
+}
+
+func drawVectorWire(filler *rasterx.Filler, dasher *rasterx.Dasher, wp WirePath, cam Camera, theme Theme) {
+	p0 := cam.WorldToScreen(wp.FromPos.X, wp.FromPos.Y)
+	c1 := cam.WorldToScreen(wp.Ctrl1.X, wp.Ctrl1.Y)
+	c2 := cam.WorldToScreen(wp.Ctrl2.X, wp.Ctrl2.Y)
+	p3 := cam.WorldToScreen(wp.ToPos.X, wp.ToPos.Y)
+
+	wireColor := theme.TypeColor(wp.DataType)
+	if wp.Compat == nodegraph.CompatIncompatible {
+		wireColor = theme.CompatBad
+	}
+	if wp.Selected {
+		wireColor = theme.SelectGlow
+	}
+
+	coreWidth := max(1.8, 2.6*cam.Zoom)
+	if wp.Selected {
+		coreWidth = max(3.0, 4.0*cam.Zoom)
+	}
+
+	// Dark outer casing so overlapping wires read cleanly at crossings.
+	dasher.SetColor(theme.WireCasing)
+	dasher.SetStroke(fixedFloat(coreWidth+2.2*cam.Zoom), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+	dasher.Start(rasterx.ToFixedP(p0.X, p0.Y))
+	dasher.CubeBezier(rasterx.ToFixedP(c1.X, c1.Y), rasterx.ToFixedP(c2.X, c2.Y), rasterx.ToFixedP(p3.X, p3.Y))
+	dasher.Stop(false)
+	dasher.Draw()
+	dasher.Clear()
+
+	var dashes []float64
+	switch wp.Edge.Kind {
+	case "frame":
+		dashes = []float64{max(4, 9*cam.Zoom), max(3, 5*cam.Zoom)}
+	case "event":
+		dashes = []float64{max(2, 3*cam.Zoom), max(3, 5*cam.Zoom)}
+	}
+
+	dasher.SetColor(wireColor)
+	dasher.SetStroke(fixedFloat(coreWidth), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, dashes, 0)
+	dasher.Start(rasterx.ToFixedP(p0.X, p0.Y))
+	dasher.CubeBezier(rasterx.ToFixedP(c1.X, c1.Y), rasterx.ToFixedP(c2.X, c2.Y), rasterx.ToFixedP(p3.X, p3.Y))
+	dasher.Stop(false)
+	dasher.Draw()
+	dasher.Clear()
+
+	// Midpoint directional arrow chevron.
+	mid := evalCubicBezier(p0, c1, c2, p3, 0.50)
+	ahead := evalCubicBezier(p0, c1, c2, p3, 0.54)
+	dirX := ahead.X - mid.X
+	dirY := ahead.Y - mid.Y
+	norm := math.Hypot(dirX, dirY)
+	if norm > 0.5 {
+		ux, uy := dirX/norm, dirY/norm
+		px, py := -uy, ux
+		sz := max(3.5, 5.2*cam.Zoom)
+		tip := Point{X: mid.X + ux*sz, Y: mid.Y + uy*sz}
+		w1 := Point{X: mid.X - ux*sz + px*sz*0.72, Y: mid.Y - uy*sz + py*sz*0.72}
+		w2 := Point{X: mid.X - ux*sz - px*sz*0.72, Y: mid.Y - uy*sz - py*sz*0.72}
+		filler.SetColor(wireColor)
+		filler.Start(rasterx.ToFixedP(tip.X, tip.Y))
+		filler.Line(rasterx.ToFixedP(w1.X, w1.Y))
+		filler.Line(rasterx.ToFixedP(w2.X, w2.Y))
+		filler.Stop(true)
+		filler.Draw()
+		filler.Clear()
+	}
+}
+
+func drawVectorDragPreview(dasher *rasterx.Dasher, drag WireDragPreview, cam Camera, theme Theme) {
+	var from, to Point
+	if drag.FromOutlet {
+		from = drag.AnchorPos
+		to = drag.CursorPos
+	} else {
+		from = drag.CursorPos
+		to = drag.AnchorPos
+	}
+	c1, c2 := bezierControls(from, to)
+	p0 := cam.WorldToScreen(from.X, from.Y)
+	sc1 := cam.WorldToScreen(c1.X, c1.Y)
+	sc2 := cam.WorldToScreen(c2.X, c2.Y)
+	p3 := cam.WorldToScreen(to.X, to.Y)
+
+	col := theme.TypeColor(drag.AnchorType)
+	dashes := []float64{max(4, 7*cam.Zoom), max(3, 5*cam.Zoom)}
+	if drag.SnapTarget != nil {
+		col = theme.CompatOK
+		dashes = nil
+	}
+
+	dasher.SetColor(col)
+	dasher.SetStroke(fixedFloat(max(2.2, 3.0*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, dashes, 0)
+	dasher.Start(rasterx.ToFixedP(p0.X, p0.Y))
+	dasher.CubeBezier(rasterx.ToFixedP(sc1.X, sc1.Y), rasterx.ToFixedP(sc2.X, sc2.Y), rasterx.ToFixedP(p3.X, p3.Y))
+	dasher.Stop(false)
+	dasher.Draw()
+	dasher.Clear()
+}
+
+func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Dasher, nb NodeBox, cam Camera, theme Theme) {
+	tl := cam.WorldToScreen(nb.Bounds.X, nb.Bounds.Y)
+	br := cam.WorldToScreen(nb.Bounds.X+nb.Bounds.W, nb.Bounds.Y+nb.Bounds.H)
+	imgB := dst.Bounds()
+	if br.X < -16 || br.Y < -16 || tl.X > float64(imgB.Dx())+16 || tl.Y > float64(imgB.Dy())+16 {
+		return
+	}
+
+	radius := max(3.5, 8.0*cam.Zoom)
+	shadowOff := max(2.0, 4.0*cam.Zoom)
+
+	// Drop shadow.
+	filler.SetColor(theme.CardShadow)
+	rasterx.AddRoundRect(tl.X+shadowOff, tl.Y+shadowOff, br.X+shadowOff, br.Y+shadowOff, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	// Card body.
+	bodyCol := theme.CardBG
+	if nb.Selected {
+		bodyCol = theme.CardBGSelect
+	}
+	filler.SetColor(bodyCol)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, br.Y, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	// Namespace header bar.
+	hdrH := min(br.Y-tl.Y, HeaderHeight*cam.Zoom)
+	hdrCol := theme.NamespaceColor(nb.Namespace)
+	filler.SetColor(hdrCol)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, tl.Y+hdrH, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	// Card outline / selection glow.
+	borderCol := theme.CardBorder
+	borderW := max(1.1, 1.4*cam.Zoom)
+	if nb.Selected {
+		borderCol = theme.SelectGlow
+		borderW = max(2.2, 2.6*cam.Zoom)
+	}
+	dasher.SetColor(borderCol)
+	dasher.SetStroke(fixedFloat(borderW), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+	rasterx.AddRoundRect(tl.X, tl.Y, br.X, br.Y, radius, radius, 0, rasterx.RoundGap, dasher)
+	dasher.Draw()
+	dasher.Clear()
+
+	// Typography inside card when zoom is legible.
+	if cam.Zoom >= 0.40 {
+		titlePx := int(math.Round(12.0 * cam.Zoom))
+		subPx := int(math.Round(10.0 * cam.Zoom))
+		hdrClip := rectClip(imgB, tl.X+6*cam.Zoom, tl.Y+1, br.X-18*cam.Zoom, tl.Y+hdrH)
+		drawClippedText(dst, hdrClip, int(tl.X+9*cam.Zoom), int(tl.Y+hdrH*0.56), nb.Title, titlePx, true, theme.TextPrimary)
+		if cam.Zoom >= 0.65 && !nb.Collapsed {
+			drawClippedText(dst, hdrClip, int(tl.X+9*cam.Zoom), int(tl.Y+hdrH*0.90), nb.Subtitle, max(8, subPx-1), false, rgba(226, 232, 240, 210))
+		}
+		collapseGlyph := "▾"
+		if nb.Collapsed {
+			collapseGlyph = "▸"
+		}
+		toggleClip := rectClip(imgB, br.X-20*cam.Zoom, tl.Y+1, br.X-3*cam.Zoom, tl.Y+hdrH)
+		drawClippedText(dst, toggleClip, int(br.X-16*cam.Zoom), int(tl.Y+hdrH*0.66), collapseGlyph, titlePx, true, theme.TextPrimary)
+
+		if !nb.Collapsed {
+			portRows := max(len(nb.Inlets), len(nb.Outlets))
+			for i, in := range nb.Inlets {
+				sp := cam.WorldToScreen(in.Center.X, in.Center.Y)
+				label := in.Name
+				if in.Required {
+					label += "*"
+				}
+				rowClip := rectClip(imgB, tl.X+10*cam.Zoom, sp.Y-10*cam.Zoom, (tl.X+br.X)*0.52, sp.Y+10*cam.Zoom)
+				drawClippedText(dst, rowClip, int(tl.X+11*cam.Zoom), int(sp.Y+4*cam.Zoom), label, subPx, false, theme.TextSecondary)
+				_ = i
+			}
+			for _, out := range nb.Outlets {
+				sp := cam.WorldToScreen(out.Center.X, out.Center.Y)
+				rowClip := rectClip(imgB, (tl.X+br.X)*0.48, sp.Y-10*cam.Zoom, br.X-10*cam.Zoom, sp.Y+10*cam.Zoom)
+				textW := measureTextWidth(out.Name, subPx, false)
+				tx := max(int((tl.X+br.X)*0.50), int(br.X-11*cam.Zoom)-textW)
+				drawClippedText(dst, rowClip, tx, int(sp.Y+4*cam.Zoom), out.Name, subPx, false, theme.TextSecondary)
+			}
+
+			// Summary pills (capabilities + top params).
+			extraY := tl.Y + hdrH + float64(max(1, portRows))*PortRowHeight*cam.Zoom + 3*cam.Zoom
+			if len(nb.CapBadges) > 0 {
+				badgeText := "cap: " + strings.Join(nb.CapBadges, ", ")
+				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, SummaryRowHeight*0.84*cam.Zoom, badgeText, max(8, subPx-1), theme)
+				extraY += SummaryRowHeight * cam.Zoom
+			}
+			for i := 0; i < min(2, len(nb.ParamSummary)); i++ {
+				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, SummaryRowHeight*0.84*cam.Zoom, nb.ParamSummary[i], max(8, subPx-1), theme)
+				extraY += SummaryRowHeight * cam.Zoom
+			}
+		}
+	}
+
+	// Draw port sockets on top of card edges.
+	for _, p := range nb.Inlets {
+		drawPortSocket(filler, dasher, p, cam, theme)
+	}
+	for _, p := range nb.Outlets {
+		drawPortSocket(filler, dasher, p, cam, theme)
+	}
+}
+
+func drawSummaryPill(dst *image.RGBA, filler *rasterx.Filler, x0, y0, x1, h float64, text string, fontPx int, theme Theme) {
+	if x1-x0 < 24 || h < 8 {
+		return
+	}
+	r := min(4.0, h*0.35)
+	filler.SetColor(theme.BadgeBG)
+	rasterx.AddRoundRect(x0, y0, x1, y0+h, r, r, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	clip := rectClip(dst.Bounds(), x0+4, y0, x1-4, y0+h)
+	drawClippedText(dst, clip, int(x0+6), int(y0+h*0.74), text, fontPx, false, theme.TextMuted)
+}
+
+func drawPortSocket(filler *rasterx.Filler, dasher *rasterx.Dasher, p PortAnchor, cam Camera, theme Theme) {
+	sp := cam.WorldToScreen(p.Center.X, p.Center.Y)
+	r := max(3.2, PortSocketRadius*cam.Zoom)
+	col := theme.TypeColor(p.Type)
+
+	switch p.CompatState {
+	case PortCompatValid:
+		col = theme.CompatOK
+		r *= 1.32
+	case PortCompatInvalid:
+		col = rgba(col.R/2, col.G/2, col.B/2, 130)
+	}
+
+	// Dark socket backing ring.
+	filler.SetColor(theme.CardBG)
+	rasterx.AddCircle(sp.X, sp.Y, r+1.6*cam.Zoom, filler)
+	filler.Draw()
+	filler.Clear()
+
+	if p.Connected || p.CompatState == PortCompatValid {
+		filler.SetColor(col)
+		rasterx.AddCircle(sp.X, sp.Y, r, filler)
+		filler.Draw()
+		filler.Clear()
+	} else {
+		dasher.SetColor(col)
+		dasher.SetStroke(fixedFloat(max(1.5, 2.0*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+		rasterx.AddCircle(sp.X, sp.Y, r*0.85, dasher)
+		dasher.Draw()
+		dasher.Clear()
+	}
+}
+
+func drawVectorHUD(dst *image.RGBA, filler *rasterx.Filler, label string, w, h int, theme Theme) {
+	const fontPx = 11
+	tw := measureTextWidth(label, fontPx, false)
+	boxW := float64(min(w-16, tw+20))
+	boxH := 22.0
+	x0 := 8.0
+	y0 := float64(h) - boxH - 8.0
+
+	filler.SetColor(rgba(15, 23, 42, 215))
+	rasterx.AddRoundRect(x0, y0, x0+boxW, y0+boxH, 5, 5, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	clip := rectClip(dst.Bounds(), x0+4, y0, x0+boxW-4, y0+boxH)
+	drawClippedText(dst, clip, int(x0+9), int(y0+15), label, fontPx, false, theme.TextSecondary)
+}
+
+func measureTextWidth(s string, fontPx int, bold bool) int {
+	var adv fixed.Int26_6
+	withFontFace(fontPx, bold, func(face font.Face) {
+		adv = font.MeasureString(face, s)
+	})
+	return adv.Ceil()
+}
+
+func drawClippedText(dst *image.RGBA, clip image.Rectangle, x, y int, s string, fontPx int, bold bool, col color.NRGBA) {
+	if s == "" || clip.Empty() {
+		return
+	}
+	sub := dst.SubImage(clip).(*image.RGBA)
+	withFontFace(fontPx, bold, func(face font.Face) {
+		d := font.Drawer{
+			Dst:  sub,
+			Src:  &image.Uniform{C: col},
+			Face: face,
+			Dot:  fixed.P(x, y),
+		}
+		d.DrawString(s)
+	})
+}
+
+func rectClip(bounds image.Rectangle, x0, y0, x1, y1 float64) image.Rectangle {
+	r := image.Rect(
+		int(math.Floor(x0)),
+		int(math.Floor(y0)),
+		int(math.Ceil(x1)),
+		int(math.Ceil(y1)),
+	)
+	return r.Intersect(bounds)
+}
+
+func fixedFloat(v float64) fixed.Int26_6 {
+	return fixed.Int26_6(math.Round(v * 64.0))
+}
