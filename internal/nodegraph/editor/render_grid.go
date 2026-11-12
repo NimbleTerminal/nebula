@@ -54,12 +54,14 @@ func RenderSceneGrid(sc *Scene, cam Camera, cols, rows int, theme Theme, hudLabe
 		col := theme.TypeColor(wp.DataType)
 		if wp.Selected {
 			col = theme.SelectGlow
+		} else if wp.Hovered {
+			col = rgba(186, 230, 253, 255)
 		}
 		style := ntcanvas.CellStyle{
 			Foreground: toCanvasColor(col),
 			Background: toCanvasColor(theme.CanvasBG),
 		}
-		if wp.Selected {
+		if wp.Selected || wp.Hovered {
 			style.Attributes = ntcanvas.Bold
 		}
 		drawGridOrthogonalWire(grid, wp.Waypoints, cam, style, wp.Edge.Kind == "frame")
@@ -95,7 +97,21 @@ func RenderSceneGrid(sc *Scene, cam Camera, cols, rows int, theme Theme, hudLabe
 		drawGridNode(grid, nb, cam, theme)
 	}
 
-	// 5. HUD status pill in bottom-left row.
+	// 5. Marquee selection box.
+	if sc.Marquee != nil && (sc.Marquee.W > 1 || sc.Marquee.H > 1) {
+		mc0, mr0 := cam.WorldToGrid(sc.Marquee.X, sc.Marquee.Y)
+		mc1, mr1 := cam.WorldToGrid(sc.Marquee.X+sc.Marquee.W, sc.Marquee.Y+sc.Marquee.H)
+		if mc1 > mc0 && mr1 > mr0 {
+			mStyle := ntcanvas.CellStyle{
+				Foreground: toCanvasColor(theme.SelectGlow),
+				Background: toCanvasColor(theme.CanvasBG),
+				Attributes: ntcanvas.Bold,
+			}
+			drawGridBox(grid, mc0, mr0, mc1, mr1, false, mStyle, mStyle, false)
+		}
+	}
+
+	// 6. HUD status pill in bottom-left row.
 	if hudLabel != "" && h >= 4 && w >= 20 {
 		text := " " + truncateASCII(hudLabel, max(8, w-4)) + " "
 		hudStyle := ntcanvas.CellStyle{
@@ -103,6 +119,11 @@ func RenderSceneGrid(sc *Scene, cam Camera, cols, rows int, theme Theme, hudLabe
 			Background: toCanvasColor(theme.BadgeBG),
 		}
 		grid.SetTextWithStyle(image.Pt(1, h-1), text, hudStyle)
+	}
+
+	// 7. Floating right-click context menu overlay.
+	if sc.ContextMenu != nil && len(sc.ContextMenu.Items) > 0 {
+		drawGridContextMenu(grid, *sc.ContextMenu, w, h, theme)
 	}
 
 	return grid
@@ -169,6 +190,8 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 	if nb.Selected {
 		bodyBG = theme.CardBGSelect
 		borderCol = theme.SelectGlow
+	} else if nb.Hovered {
+		borderCol = rgba(125, 211, 252, 225)
 	}
 	borderStyle := ntcanvas.CellStyle{
 		Foreground: toCanvasColor(borderCol),
@@ -211,6 +234,9 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 			if in.CompatState == PortCompatValid {
 				sockCol = theme.CompatOK
 				sock = "◉"
+			} else if in.Hovered {
+				sockCol = theme.SelectGlow
+				sock = "◉"
 			}
 			setCellIfInBounds(grid, c0, pr, sock, ntcanvas.CellStyle{
 				Foreground: toCanvasColor(sockCol),
@@ -233,6 +259,9 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 			sockCol := theme.TypeColor(out.Type)
 			if out.CompatState == PortCompatValid {
 				sockCol = theme.CompatOK
+				sock = "◉"
+			} else if out.Hovered {
+				sockCol = theme.SelectGlow
 				sock = "◉"
 			}
 			setCellIfInBounds(grid, c1, pr, sock, ntcanvas.CellStyle{
@@ -430,3 +459,43 @@ func roundCell(v float64) int {
 }
 
 var _ = roundCell
+
+func drawGridContextMenu(grid *ntcanvas.GraphemeGrid, cm ContextMenuOverlay, cols, rows int, theme Theme) {
+	c0, r0, c1, r1 := cm.CellBounds(cols, rows)
+	borderStyle := ntcanvas.CellStyle{
+		Foreground: toCanvasColor(theme.SelectGlow),
+		Background: toCanvasColor(theme.CardBGSelect),
+		Attributes: ntcanvas.Bold,
+	}
+	fillStyle := ntcanvas.CellStyle{
+		Foreground: toCanvasColor(theme.TextSecondary),
+		Background: toCanvasColor(theme.CardBGSelect),
+	}
+	drawGridBox(grid, c0, r0, c1, r1, false, borderStyle, fillStyle, true)
+
+	innerW := max(1, c1-c0-1)
+	hdrStyle := ntcanvas.CellStyle{
+		Foreground: toCanvasColor(theme.TextPrimary),
+		Background: toCanvasColor(theme.GroupHeader),
+		Attributes: ntcanvas.Bold,
+	}
+	setClippedRowText(grid, c0+1, c1-1, r0+1, padOrTruncate(" "+cm.Title, innerW), hdrStyle)
+
+	for i, item := range cm.Items {
+		row := r0 + 2 + i
+		if row >= r1 {
+			break
+		}
+		prefix := "  "
+		st := fillStyle
+		if i == cm.HoverIdx {
+			prefix = "▸ "
+			st = ntcanvas.CellStyle{
+				Foreground: toCanvasColor(theme.TextPrimary),
+				Background: toCanvasColor(rgba(2, 132, 199, 255)),
+				Attributes: ntcanvas.Bold,
+			}
+		}
+		setClippedRowText(grid, c0+1, c1-1, row, padOrTruncate(prefix+item, innerW), st)
+	}
+}

@@ -126,9 +126,19 @@ func RenderSceneVector(sc *Scene, cam Camera, widthPx, heightPx int, theme Theme
 		drawVectorNode(dst, filler, dasher, nb, cam, theme)
 	}
 
-	// 5. Crisp HUD badge in bottom-left corner.
+	// 5. Marquee box selection overlay.
+	if sc.Marquee != nil && (sc.Marquee.W > 1 || sc.Marquee.H > 1) {
+		drawVectorMarquee(filler, dasher, *sc.Marquee, cam, theme)
+	}
+
+	// 6. Crisp HUD badge in bottom-left corner.
 	if hudLabel != "" && w >= 180 && h >= 48 {
 		drawVectorHUD(dst, filler, hudLabel, w, h, theme)
+	}
+
+	// 7. Floating right-click context menu overlay.
+	if sc.ContextMenu != nil && len(sc.ContextMenu.Items) > 0 {
+		drawVectorContextMenu(dst, filler, dasher, *sc.ContextMenu, w, h, theme)
 	}
 
 	return dst
@@ -215,6 +225,10 @@ func drawVectorGroup(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Da
 	if gb.Selected {
 		borderCol = theme.SelectGlow
 		strokeW = max(2.0, 2.5*cam.Zoom)
+	} else if gb.Hovered {
+		borderCol = rgba(125, 211, 252, 225)
+		strokeW = max(1.6, 2.0*cam.Zoom)
+		dashes = []float64{6 * cam.Zoom, 4 * cam.Zoom}
 	} else {
 		dashes = []float64{6 * cam.Zoom, 4 * cam.Zoom}
 	}
@@ -246,11 +260,15 @@ func drawVectorWire(filler *rasterx.Filler, dasher *rasterx.Dasher, wp WirePath,
 	}
 	if wp.Selected {
 		wireColor = theme.SelectGlow
+	} else if wp.Hovered {
+		wireColor = rgba(186, 230, 253, 255)
 	}
 
 	coreWidth := max(1.8, 2.6*cam.Zoom)
 	if wp.Selected {
 		coreWidth = max(3.0, 4.0*cam.Zoom)
+	} else if wp.Hovered {
+		coreWidth = max(2.5, 3.4*cam.Zoom)
 	}
 
 	// Dark outer casing so overlapping wires read cleanly at crossings.
@@ -367,12 +385,15 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	filler.Draw()
 	filler.Clear()
 
-	// Card outline / selection glow.
+	// Card outline / selection or hover glow.
 	borderCol := theme.CardBorder
 	borderW := max(1.1, 1.4*cam.Zoom)
 	if nb.Selected {
 		borderCol = theme.SelectGlow
 		borderW = max(2.2, 2.6*cam.Zoom)
+	} else if nb.Hovered {
+		borderCol = rgba(125, 211, 252, 215)
+		borderW = max(1.7, 2.0*cam.Zoom)
 	}
 	dasher.SetColor(borderCol)
 	dasher.SetStroke(fixedFloat(borderW), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
@@ -465,6 +486,13 @@ func drawPortSocket(filler *rasterx.Filler, dasher *rasterx.Dasher, p PortAnchor
 	case PortCompatInvalid:
 		col = rgba(col.R/2, col.G/2, col.B/2, 130)
 	}
+	if p.Hovered {
+		r *= 1.28
+		filler.SetColor(rgba(col.R, col.G, col.B, 90))
+		rasterx.AddCircle(sp.X, sp.Y, r*1.65, filler)
+		filler.Draw()
+		filler.Clear()
+	}
 
 	// Dark socket backing ring.
 	filler.SetColor(theme.CardBG)
@@ -501,6 +529,80 @@ func drawVectorHUD(dst *image.RGBA, filler *rasterx.Filler, label string, w, h i
 
 	clip := rectClip(dst.Bounds(), x0+4, y0, x0+boxW-4, y0+boxH)
 	drawClippedText(dst, clip, int(x0+9), int(y0+15), label, fontPx, false, theme.TextSecondary)
+}
+
+func drawVectorMarquee(filler *rasterx.Filler, dasher *rasterx.Dasher, r Rect, cam Camera, theme Theme) {
+	tl := cam.WorldToScreen(r.X, r.Y)
+	br := cam.WorldToScreen(r.X+r.W, r.Y+r.H)
+	filler.SetColor(rgba(56, 189, 248, 36))
+	rasterx.AddRect(tl.X, tl.Y, br.X, br.Y, 0, filler)
+	filler.Draw()
+	filler.Clear()
+
+	dasher.SetColor(theme.SelectGlow)
+	dasher.SetStroke(fixedFloat(1.6), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, []float64{5, 3}, 0)
+	rasterx.AddRect(tl.X, tl.Y, br.X, br.Y, 0, dasher)
+	dasher.Draw()
+	dasher.Clear()
+}
+
+func drawVectorContextMenu(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Dasher, cm ContextMenuOverlay, w, h int, theme Theme) {
+	cols := max(20, cm.CanvasCols)
+	rows := max(8, cm.CanvasRows)
+	c0, r0, c1, r1 := cm.CellBounds(cols, rows)
+	cellW := float64(w) / float64(cols)
+	cellH := float64(h) / float64(rows)
+
+	x0 := float64(c0) * cellW
+	y0 := float64(r0) * cellH
+	x1 := float64(c1+1) * cellW
+	y1 := float64(r1+1) * cellH
+	radius := 6.0
+
+	// Drop shadow.
+	filler.SetColor(rgba(2, 6, 23, 180))
+	rasterx.AddRoundRect(x0+4, y0+4, x1+4, y1+4, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	// Menu card body + header bar.
+	filler.SetColor(rgba(15, 23, 42, 248))
+	rasterx.AddRoundRect(x0, y0, x1, y1, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	hdrY1 := y0 + 2.0*cellH
+	filler.SetColor(rgba(30, 41, 59, 255))
+	rasterx.AddRoundRect(x0, y0, x1, hdrY1, radius, radius, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	fontPx := max(9, min(14, int(math.Round(cellH*0.64))))
+	hdrClip := rectClip(dst.Bounds(), x0+4, y0, x1-4, hdrY1)
+	drawClippedText(dst, hdrClip, int(x0+8), int(y0+cellH*1.32), cm.Title, fontPx, true, theme.TextPrimary)
+
+	for i, item := range cm.Items {
+		iy0 := y0 + float64(i+2)*cellH
+		iy1 := iy0 + cellH
+		fg := theme.TextSecondary
+		prefix := "  "
+		if i == cm.HoverIdx {
+			filler.SetColor(rgba(2, 132, 199, 230))
+			rasterx.AddRoundRect(x0+3, iy0+1, x1-3, iy1-1, 4, 4, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+			fg = theme.TextPrimary
+			prefix = "▸ "
+		}
+		rowClip := rectClip(dst.Bounds(), x0+4, iy0, x1-4, iy1)
+		drawClippedText(dst, rowClip, int(x0+7), int(iy0+cellH*0.74), prefix+item, fontPx, i == cm.HoverIdx, fg)
+	}
+
+	dasher.SetColor(theme.SelectGlow)
+	dasher.SetStroke(fixedFloat(1.5), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+	rasterx.AddRoundRect(x0, y0, x1, y1, radius, radius, 0, rasterx.RoundGap, dasher)
+	dasher.Draw()
+	dasher.Clear()
 }
 
 func measureTextWidth(s string, fontPx int, bold bool) int {

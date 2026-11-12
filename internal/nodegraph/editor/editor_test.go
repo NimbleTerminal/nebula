@@ -416,6 +416,275 @@ func TestEditorSpliceInspectorUndoRedoAndHostRollback(t *testing.T) {
 	}
 }
 
+func TestEditorRichMouseInteractions(t *testing.T) {
+	reg, profile := newTestRegistry()
+	spec := newSampleSpec(t)
+
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Mode:           RenderGrid,
+		Width:          124,
+		Height:         34,
+		ShowInspector:  true,
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	worldToCell := func(wx, wy float64) (int, int) {
+		c, r := ed.Camera().WorldToGrid(wx, wy)
+		return c, r + 1 // +1 for editor header row
+	}
+	clickAt := func(x, y int, btn tea.MouseButton, mod tea.KeyMod) {
+		ed.Update(tea.MouseClickMsg{X: x, Y: y, Button: btn, Mod: mod})
+		ed.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: btn, Mod: mod})
+	}
+	findHeaderBtn := func(id string) int {
+		_ = ed.View()
+		for _, b := range ed.headerButtons {
+			if b.id == id {
+				return b.startCol + 1
+			}
+		}
+		t.Fatalf("header button %q not found in %+v", id, ed.headerButtons)
+		return 0
+	}
+
+	// 1. Header toolbar click: "+Add" opens Palette; clicking a Palette row adds the node; "[×]" closes Inspector.
+	clickAt(findHeaderBtn("add"), 0, tea.MouseLeft, 0)
+	if !strings.Contains(ed.View(), "NODE PALETTE") {
+		t.Fatalf("expected NODE PALETTE after clicking +Add toolbar button")
+	}
+	canvasCols, inspCols := ed.splitColumns()
+	// Find the Palette row corresponding to "transform/filter@1".
+	filterPaletteIdx := slices.IndexFunc(ed.filteredPaletteTypes(), func(d nodegraph.TypeDef) bool {
+		return d.ID.Name == "filter"
+	})
+	var filterRowY int
+	for lineIdx, itemIdx := range ed.paletteLineItem {
+		if itemIdx == filterPaletteIdx {
+			filterRowY = lineIdx + 2 // +1 editor header, +1 panel header
+			break
+		}
+	}
+	if filterRowY == 0 {
+		t.Fatalf("paletteLineItem missing filter item %d: %+v", filterPaletteIdx, ed.paletteLineItem)
+	}
+	clickAt(canvasCols+4, filterRowY, tea.MouseLeft, 0)
+	if _, ok := ed.Spec().Nodes["filter"]; !ok {
+		t.Fatalf("expected clicking Palette row to instantiate 'filter', got nodes=%v", ed.Spec().SortedNodeIDs())
+	}
+
+	// Click "[×]" on side-panel header to close Inspector, then click "Inspect" toolbar button to reopen.
+	clickAt(canvasCols+inspCols-2, 1, tea.MouseLeft, 0)
+	_, inspAfterClose := ed.splitColumns()
+	if inspAfterClose != 0 {
+		t.Fatalf("expected [×] click to close side panel, got inspCols=%d", inspAfterClose)
+	}
+	clickAt(findHeaderBtn("inspect"), 0, tea.MouseLeft, 0)
+	canvasCols, inspCols = ed.splitColumns()
+	if inspCols == 0 {
+		t.Fatal("expected Inspect toolbar button to reopen Inspector")
+	}
+
+	// 2. Inspector mouse clicks: toggle boolean, cycle enum, and click [-][+] numeric steppers!
+	ed.SelectNode("filter")
+	_ = ed.View()
+	items := ed.buildInspectorItems()
+	rowLineForKey := func(key string) int {
+		for idx, it := range items {
+			if it.key == key {
+				for lineIdx, mapped := range ed.inspectorLineItem {
+					if mapped == idx {
+						return lineIdx + 2
+					}
+				}
+			}
+		}
+		t.Fatalf("inspector row for %q not found", key)
+		return 0
+	}
+	clickAt(canvasCols+4, rowLineForKey("case_sensitive"), tea.MouseLeft, 0)
+	if got := ed.Spec().Nodes["filter"].Params["case_sensitive"]; got != true {
+		t.Fatalf("clicking case_sensitive row: got %v, want true", got)
+	}
+	clickAt(canvasCols+4, rowLineForKey("mode"), tea.MouseLeft, 0)
+	if got := ed.Spec().Nodes["filter"].Params["mode"]; got != "exclude" {
+		t.Fatalf("clicking mode enum row: got %v, want exclude", got)
+	}
+
+	// Select "typeset" (limit: int = 15) and click [+] twice then [-] once on its numeric stepper!
+	ed.SelectNode("typeset")
+	_ = ed.View()
+	items = ed.buildInspectorItems()
+	limitY := rowLineForKey("limit")
+	plusX := canvasCols + inspCols - 2  // inside "[+]"
+	minusX := canvasCols + inspCols - 5 // inside "[-]"
+	clickAt(plusX, limitY, tea.MouseLeft, 0)
+	clickAt(plusX, limitY, tea.MouseLeft, 0)
+	if got := ed.Spec().Nodes["typeset"].Params["limit"]; got != int64(17) {
+		t.Fatalf("after 2x [+] stepper clicks, limit = %v (%T), want int64(17)", got, got)
+	}
+	clickAt(minusX, limitY, tea.MouseLeft, 0)
+	if got := ed.Spec().Nodes["typeset"].Params["limit"]; got != int64(16) {
+		t.Fatalf("after 1x [-] stepper click, limit = %v, want int64(16)", got)
+	}
+
+	// 3. Connected-inlet wire detach & rewire: drag from connected typeset.json inlet -> filter.in inlet!
+	tIdx := ed.Scene().NodeByID["typeset"]
+	tJsonIn := ed.Scene().Nodes[tIdx].Inlets[0]
+	fIdx := ed.Scene().NodeByID["filter"]
+	var fIn PortAnchor
+	for _, in := range ed.Scene().Nodes[fIdx].Inlets {
+		if in.Name == "in" {
+			fIn = in
+		}
+	}
+	tx, ty := worldToCell(tJsonIn.Center.X, tJsonIn.Center.Y)
+	fx, fy := worldToCell(fIn.Center.X, fIn.Center.Y)
+	ed.Update(tea.MouseClickMsg{X: tx, Y: ty, Button: tea.MouseLeft})
+	ed.Update(tea.MouseMotionMsg{X: fx, Y: fy, Button: tea.MouseLeft})
+	ed.Update(tea.MouseReleaseMsg{X: fx, Y: fy, Button: tea.MouseLeft})
+
+	rewiredEdge := nodegraph.EdgeSpec{
+		From: nodegraph.PortRef{Node: "src", Port: "body"},
+		To:   nodegraph.PortRef{Node: "filter", Port: "in"},
+	}
+	oldEdge := nodegraph.EdgeSpec{
+		From: nodegraph.PortRef{Node: "src", Port: "body"},
+		To:   nodegraph.PortRef{Node: "typeset", Port: "json"},
+	}
+	if !slices.Contains(ed.Spec().Edges, rewiredEdge) || slices.Contains(ed.Spec().Edges, oldEdge) {
+		t.Fatalf("expected connected-inlet drag to rewire src.body -> filter.in; edges=%v", ed.Spec().Edges)
+	}
+
+	// Dragging from connected filter.in and releasing on empty canvas disconnects it!
+	fIdx = ed.Scene().NodeByID["filter"]
+	for _, in := range ed.Scene().Nodes[fIdx].Inlets {
+		if in.Name == "in" {
+			fIn = in
+		}
+	}
+	fx, fy = worldToCell(fIn.Center.X, fIn.Center.Y)
+	emptyX, emptyY := worldToCell(20, 320)
+	ed.Update(tea.MouseClickMsg{X: fx, Y: fy, Button: tea.MouseLeft})
+	ed.Update(tea.MouseMotionMsg{X: emptyX, Y: emptyY, Button: tea.MouseLeft})
+	ed.Update(tea.MouseReleaseMsg{X: emptyX, Y: emptyY, Button: tea.MouseLeft})
+	if slices.Contains(ed.Spec().Edges, rewiredEdge) {
+		t.Fatalf("expected dropping detached inlet wire on empty canvas to disconnect it; edges=%v", ed.Spec().Edges)
+	}
+
+	// Restore clean baseline via Undo twice + remove extra filter node so graph is LiveSynced again.
+	_, _ = ed.DeleteSelected()
+	ed.SelectNode("filter")
+	_, _ = ed.DeleteSelected()
+	_, _ = ed.ApplyEdits(nodegraph.Connect(
+		nodegraph.PortRef{Node: "src", Port: "body"},
+		nodegraph.PortRef{Node: "typeset", Port: "json"},
+		"",
+	))
+	if !ed.LiveSynced() {
+		t.Fatalf("expected clean baseline to be LiveSynced, err=%v", ed.ValidationError())
+	}
+
+	// 4. Shift + Left-Drag marquee box selection across src and typeset!
+	m0x, m0y := worldToCell(10, 60)
+	m1x, m1y := worldToCell(580, 260)
+	ed.Update(tea.MouseClickMsg{X: m0x, Y: m0y, Button: tea.MouseLeft, Mod: tea.ModShift})
+	ed.Update(tea.MouseMotionMsg{X: m1x, Y: m1y, Button: tea.MouseLeft, Mod: tea.ModShift})
+	if ed.Scene().Marquee == nil {
+		t.Fatal("expected Scene().Marquee != nil during Shift+Drag")
+	}
+	_ = RenderSceneVector(ed.Scene(), ed.Camera(), 640, 360, DefaultTheme(), "MARQUEE")
+	_ = ed.View()
+	ed.Update(tea.MouseReleaseMsg{X: m1x, Y: m1y, Button: tea.MouseLeft, Mod: tea.ModShift})
+	if !ed.Selection().HasNode("src") || !ed.Selection().HasNode("typeset") {
+		t.Fatalf("expected marquee selection to include src and typeset, got %+v", ed.Selection().Nodes)
+	}
+
+	// 5. Double-click on wire opens Palette in Splice mode, and clicking transform/filter@1 splices it!
+	var w0 WirePath
+	for _, w := range ed.Scene().Wires {
+		if w.Edge.From.Node == "src" && w.Edge.To.Node == "typeset" {
+			w0 = w
+		}
+	}
+	mid := evalCubicBezier(w0.FromPos, w0.Ctrl1, w0.Ctrl2, w0.ToPos, 0.5)
+	wxCell, wyCell := worldToCell(mid.X, mid.Y)
+	clickAt(wxCell, wyCell, tea.MouseLeft, 0)
+	clickAt(wxCell, wyCell, tea.MouseLeft, 0) // stationary double-click!
+	if ed.focus != focusPalette || !ed.paletteSpliceMode {
+		t.Fatalf("expected wire double-click to open Palette in splice mode (focus=%v splice=%v)", ed.focus, ed.paletteSpliceMode)
+	}
+	_ = ed.View()
+	canvasCols, _ = ed.splitColumns()
+	filterRowY = 0
+	for lineIdx, itemIdx := range ed.paletteLineItem {
+		if itemIdx == filterPaletteIdx {
+			filterRowY = lineIdx + 2
+			break
+		}
+	}
+	clickAt(canvasCols+4, filterRowY, tea.MouseLeft, 0)
+	if !ed.LiveSynced() || ed.Spec().Nodes["filter"].Type.Name != "filter" {
+		t.Fatalf("expected double-click splice to keep graph LiveSynced with filter node, err=%v", ed.ValidationError())
+	}
+
+	// 6. Stationary Right-Click opens floating Context Menu vs Right-Drag pans Camera!
+	vIdx := ed.Scene().NodeByID["view"]
+	vb := ed.Scene().Nodes[vIdx].Bounds
+	vx, vy := worldToCell(vb.X+40, vb.Y+12)
+	clickAt(vx, vy, tea.MouseRight, 0)
+	if ed.Scene().ContextMenu == nil {
+		t.Fatal("expected stationary right-click on node to open ContextMenu")
+	}
+	// Render context menu in both Vector and Grid modes to verify zero panics & clean bounds.
+	_ = RenderSceneVector(ed.Scene(), ed.Camera(), 640, 360, DefaultTheme(), "CTX MENU")
+	if !strings.Contains(ed.View(), "Duplicate Node") {
+		t.Fatalf("expected Grid View to render context menu with 'Duplicate Node'")
+	}
+	// Click "Duplicate Node" (item index 2 -> canvasRow = r0 + 2 + 2, editor Y = canvasRow + 1)!
+	c0, r0, _, _ := ed.Scene().ContextMenu.CellBounds(canvasCols, max(4, ed.rows-2))
+	clickAt(c0+3, r0+2+2+1, tea.MouseLeft, 0)
+	if _, ok := ed.Spec().Nodes["view_copy"]; !ok {
+		t.Fatalf("expected clicking 'Duplicate Node' in context menu to create view_copy; nodes=%v", ed.Spec().SortedNodeIDs())
+	}
+
+	// Right-click + drag pans Camera without opening ContextMenu!
+	panBefore := ed.Camera().PanX
+	ed.Update(tea.MouseClickMsg{X: 8, Y: 5, Button: tea.MouseRight})
+	ed.Update(tea.MouseMotionMsg{X: 16, Y: 8, Button: tea.MouseRight})
+	ed.Update(tea.MouseReleaseMsg{X: 16, Y: 8, Button: tea.MouseRight})
+	if ed.Scene().ContextMenu != nil {
+		t.Fatal("expected right-drag pan NOT to open ContextMenu")
+	}
+	if ed.Camera().PanX == panBefore {
+		t.Fatal("expected right-drag to pan Camera.PanX")
+	}
+
+	// 7. Passive hover motion highlights port/node & updates footer; mouse wheel over side panel scrolls Inspector!
+	vIdx = ed.Scene().NodeByID["view"]
+	vb = ed.Scene().Nodes[vIdx].Bounds
+	hx, hy := worldToCell(vb.X+30, vb.Y+12)
+	ed.Update(tea.MouseMotionMsg{X: hx, Y: hy, Button: tea.MouseNone})
+	if !ed.Scene().Nodes[ed.Scene().NodeByID["view"]].Hovered {
+		t.Fatal("expected passive MouseMotionMsg over node to mark NodeBox.Hovered=true")
+	}
+	if !strings.Contains(ed.View(), "Node view") {
+		t.Fatal("expected footer hover readout to mention hovered node")
+	}
+
+	ed.SelectNode("filter")
+	ed.focus = focusInspector
+	rowBefore := ed.inspectorRow
+	ed.Update(tea.MouseWheelMsg{X: canvasCols + 4, Y: 6, Button: tea.MouseWheelDown})
+	if ed.inspectorRow <= rowBefore {
+		t.Fatalf("expected MouseWheelDown over Inspector to advance inspectorRow (%d -> %d)", rowBefore, ed.inspectorRow)
+	}
+}
+
 func FuzzEditorInteractions(f *testing.F) {
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte{5, 12, 3, 8, 1, 14, 9, 2, 6, 11, 4, 7, 13, 0})
@@ -444,10 +713,12 @@ func FuzzEditorInteractions(f *testing.F) {
 			}
 		}()
 
-		keys := []string{"a", "c", "i", "v", "G", "z", "L", "0", "+", "-", "n", "e", "x", "u", "U", "?"}
+		keys := []string{"a", "c", "d", "i", "v", "G", "z", "L", "0", "+", "-", "n", "e", "x", "u", "U", "?"}
 
 		for idx, b := range ops {
-			switch b % 5 {
+			x := int(b) % 96
+			y := (idx * 7) % 28
+			switch b % 8 {
 			case 0:
 				k := keys[int(b>>3)%len(keys)]
 				ed.Update(tea.KeyPressMsg{Code: rune(k[0]), Text: k})
@@ -456,12 +727,30 @@ func FuzzEditorInteractions(f *testing.F) {
 			case 2:
 				ed.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case 3:
-				x := int(b) % 96
-				y := (idx * 7) % 28
-				ed.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
-				ed.Update(tea.MouseMotionMsg{X: (x + 6) % 96, Y: (y + 3) % 28, Button: tea.MouseLeft})
-				ed.Update(tea.MouseReleaseMsg{X: (x + 6) % 96, Y: (y + 3) % 28, Button: tea.MouseLeft})
+				mod := tea.KeyMod(0)
+				if b&0x40 != 0 {
+					mod = tea.ModShift
+				}
+				ed.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft, Mod: mod})
+				ed.Update(tea.MouseMotionMsg{X: (x + 6) % 96, Y: (y + 3) % 28, Button: tea.MouseLeft, Mod: mod})
+				ed.Update(tea.MouseReleaseMsg{X: (x + 6) % 96, Y: (y + 3) % 28, Button: tea.MouseLeft, Mod: mod})
 			case 4:
+				// Stationary right-click or right-drag.
+				ed.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseRight})
+				if b&0x20 != 0 {
+					ed.Update(tea.MouseMotionMsg{X: (x + 5) % 96, Y: (y + 2) % 28, Button: tea.MouseRight})
+				}
+				ed.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseRight})
+			case 5:
+				// Passive hover motion.
+				ed.Update(tea.MouseMotionMsg{X: x, Y: y, Button: tea.MouseNone})
+			case 6:
+				btn := tea.MouseWheelUp
+				if b&0x10 != 0 {
+					btn = tea.MouseWheelDown
+				}
+				ed.Update(tea.MouseWheelMsg{X: x, Y: y, Button: btn})
+			case 7:
 				_ = ed.View()
 			}
 

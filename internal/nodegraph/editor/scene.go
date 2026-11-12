@@ -76,6 +76,26 @@ func (r Rect) Union(other Rect) Rect {
 	return Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
+// Intersects reports whether r and other overlap.
+func (r Rect) Intersects(other Rect) bool {
+	return r.X <= other.X+other.W &&
+		r.X+r.W >= other.X &&
+		r.Y <= other.Y+other.H &&
+		r.Y+r.H >= other.Y
+}
+
+// NormalizedRect constructs an axis-aligned Rect spanning arbitrary corner points a and b.
+func NormalizedRect(a, b Point) Rect {
+	x0 := min(a.X, b.X)
+	y0 := min(a.Y, b.Y)
+	return Rect{
+		X: x0,
+		Y: y0,
+		W: math.Abs(b.X - a.X),
+		H: math.Abs(b.Y - a.Y),
+	}
+}
+
 // Camera maps between unbounded world coordinates and viewport pixel/cell
 // coordinates.
 type Camera struct {
@@ -202,6 +222,7 @@ type PortAnchor struct {
 	Required    bool
 	IsOutlet    bool
 	Connected   bool
+	Hovered     bool
 	CompatState PortCompatState
 	Center      Point
 }
@@ -224,6 +245,7 @@ type NodeBox struct {
 	Bounds       Rect
 	Collapsed    bool
 	Selected     bool
+	Hovered      bool
 	GroupHidden  bool
 	CapBadges    []string
 	ParamSummary []string
@@ -238,6 +260,7 @@ type GroupBox struct {
 	Bounds    Rect
 	Collapsed bool
 	Selected  bool
+	Hovered   bool
 	Members   []string
 }
 
@@ -253,6 +276,7 @@ type WirePath struct {
 	Compat    nodegraph.Compatibility
 	Coercion  nodegraph.CoercionKind
 	Selected  bool
+	Hovered   bool
 }
 
 // WireDragPreview describes an in-progress interactive port connection gesture.
@@ -267,6 +291,50 @@ type WireDragPreview struct {
 	Kind       string
 }
 
+// ContextMenuOverlay describes a floating right-click context menu anchored in
+// canvas cell coordinates (AnchorCol, AnchorRow).
+type ContextMenuOverlay struct {
+	Title      string
+	AnchorCol  int
+	AnchorRow  int
+	CanvasCols int
+	CanvasRows int
+	Items      []string
+	HoverIdx   int
+}
+
+// CellBounds returns the clamped inclusive cell rectangle (c0, r0, c1, r1) for
+// rendering and hit-testing the context menu inside a (cols x rows) canvas.
+func (cm ContextMenuOverlay) CellBounds(cols, rows int) (c0, r0, c1, r1 int) {
+	maxLen := len([]rune(cm.Title)) + 4
+	for _, it := range cm.Items {
+		if l := len([]rune(it)) + 6; l > maxLen {
+			maxLen = l
+		}
+	}
+	menuW := min(max(18, maxLen), max(10, cols-2))
+	menuH := len(cm.Items) + 3 // top border/title + items + bottom border
+	c0 = min(max(0, cm.AnchorCol), max(0, cols-menuW))
+	r0 = min(max(0, cm.AnchorRow), max(0, rows-menuH))
+	c1 = min(cols-1, c0+menuW-1)
+	r1 = min(rows-1, r0+menuH-1)
+	return c0, r0, c1, r1
+}
+
+// ItemAt returns the menu item index at canvas cell (col, row), and whether the
+// coordinate landed anywhere inside the context menu box.
+func (cm ContextMenuOverlay) ItemAt(col, row, cols, rows int) (itemIdx int, inside bool) {
+	c0, r0, c1, r1 := cm.CellBounds(cols, rows)
+	if col < c0 || col > c1 || row < r0 || row > r1 {
+		return -1, false
+	}
+	idx := row - (r0 + 2)
+	if idx >= 0 && idx < len(cm.Items) {
+		return idx, true
+	}
+	return -1, true
+}
+
 // Scene is a deterministic, immutable layout snapshot of a Spec ready for both
 // vector and cell-grid rendering as well as mouse hit-testing.
 type Scene struct {
@@ -275,7 +343,51 @@ type Scene struct {
 	NodeByID    map[string]int
 	Wires       []WirePath
 	DragPreview *WireDragPreview
+	Marquee     *Rect
+	ContextMenu *ContextMenuOverlay
 	WorldBounds Rect
+}
+
+// ApplyHover marks the hovered element in sc from hit.
+func (sc *Scene) ApplyHover(hit HitResult) {
+	if sc == nil {
+		return
+	}
+	switch hit.Kind {
+	case HitPort:
+		if idx, ok := sc.NodeByID[hit.Port.NodeID]; ok {
+			nb := &sc.Nodes[idx]
+			if hit.Port.IsOutlet {
+				for i := range nb.Outlets {
+					if nb.Outlets[i].Name == hit.Port.Name {
+						nb.Outlets[i].Hovered = true
+					}
+				}
+			} else {
+				for i := range nb.Inlets {
+					if nb.Inlets[i].Name == hit.Port.Name {
+						nb.Inlets[i].Hovered = true
+					}
+				}
+			}
+		}
+	case HitNode:
+		if idx, ok := sc.NodeByID[hit.NodeID]; ok {
+			sc.Nodes[idx].Hovered = true
+		}
+	case HitWire:
+		for i := range sc.Wires {
+			if sc.Wires[i].Edge == hit.Edge {
+				sc.Wires[i].Hovered = true
+			}
+		}
+	case HitGroup:
+		for i := range sc.Groups {
+			if sc.Groups[i].ID == hit.GroupID {
+				sc.Groups[i].Hovered = true
+			}
+		}
+	}
 }
 
 // BuildScene computes a deterministic Scene for spec against reg.

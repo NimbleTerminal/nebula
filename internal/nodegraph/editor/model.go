@@ -74,22 +74,49 @@ const (
 	dragNodes
 	dragGroup
 	dragWire
+	dragMarquee
 )
 
 type dragState struct {
-	kind         activeDragKind
-	startWorld   Point
-	startScreenX float64
-	startScreenY float64
-	startPanX    float64
-	startPanY    float64
-	moved        bool
-	nodeOrigins  map[string]Point
-	groupID      string
-	groupOrigin  Point
-	groupSize    Point
-	baseSnapshot *nodegraph.Spec
-	wire         WireDragPreview
+	kind                activeDragKind
+	startWorld          Point
+	curWorld            Point
+	startScreenX        float64
+	startScreenY        float64
+	startPanX           float64
+	startPanY           float64
+	moved               bool
+	rightClickCandidate bool
+	rightClickCol       int
+	rightClickRow       int
+	nodeOrigins         map[string]Point
+	baseSelNodes        []string
+	groupID             string
+	groupOrigin         Point
+	groupSize           Point
+	baseSnapshot        *nodegraph.Spec
+	wire                WireDragPreview
+	detachedEdge        *nodegraph.EdgeSpec
+}
+
+type uiButtonSpan struct {
+	id       string
+	startCol int
+	endCol   int
+}
+
+type contextMenuAction struct {
+	id    string
+	label string
+}
+
+type contextMenuState struct {
+	title     string
+	anchorCol int
+	anchorRow int
+	worldPt   Point
+	actions   []contextMenuAction
+	hoverIdx  int
 }
 
 // Model is the reusable Bubble Tea v2 ntnodegraph visual editor component.
@@ -119,6 +146,20 @@ type Model struct {
 	sel  Selection
 	drag dragState
 
+	// Mouse hover, double-click, toolbar, and context-menu state
+	hoverHit          HitResult
+	hoverText         string
+	hoverHeaderBtn    string
+	headerButtons     []uiButtonSpan
+	ctxMenu           *contextMenuState
+	pendingClickCol   int
+	pendingClickRow   int
+	pendingPureClick  bool
+	lastPureClickAt   time.Time
+	lastPureClickCol  int
+	lastPureClickRow  int
+	pendingSpawnWorld *Point
+
 	undoStack []*nodegraph.Spec
 	redoStack []*nodegraph.Spec
 
@@ -127,19 +168,23 @@ type Model struct {
 	statusMsg     string
 
 	// Palette state
-	paletteQuery  string
-	paletteCursor int
+	paletteQuery      string
+	paletteCursor     int
+	paletteSpliceMode bool
+	paletteLineItem   map[int]int
 
 	// Inspector state
-	inspectorRow   int
-	editingField   bool
-	fieldBuffer    string
-	fieldTargetKey string
+	inspectorRow      int
+	editingField      bool
+	fieldBuffer       string
+	fieldTargetKey    string
+	inspectorLineItem map[int]int
 
 	// Quick-connect state
 	qcCandidates []quickConnectItem
 	qcCursor     int
 	qcKindIndex  int
+	qcLineItem   map[int]int
 }
 
 type quickConnectItem struct {
@@ -588,6 +633,12 @@ func (m *Model) FitToView() {
 // AddNodeFromType instantiates a node of typeID at the center of the current
 // viewport, generating a deterministic unique ID and default static parameters.
 func (m *Model) AddNodeFromType(typeID nodegraph.TypeID) (string, tea.Cmd, error) {
+	center := m.viewportCenterWorld()
+	return m.AddNodeFromTypeAt(typeID, center.X-DefaultNodeWidth*0.5, center.Y-50)
+}
+
+// AddNodeFromTypeAt instantiates a node of typeID at explicit world coordinates (x, y).
+func (m *Model) AddNodeFromTypeAt(typeID nodegraph.TypeID, x, y float64) (string, tea.Cmd, error) {
 	def, ok := m.registry.Lookup(typeID)
 	if !ok {
 		err := fmt.Errorf("%w: %s", nodegraph.ErrUnknownNodeType, typeID)
@@ -595,8 +646,7 @@ func (m *Model) AddNodeFromType(typeID nodegraph.TypeID) (string, tea.Cmd, error
 		return "", nil, err
 	}
 	newID := uniqueNodeID(m.spec, typeID.Name)
-	center := m.viewportCenterWorld()
-	nspec := buildDefaultNodeSpec(def, center.X-DefaultNodeWidth*0.5, center.Y-50)
+	nspec := buildDefaultNodeSpec(def, x, y)
 	cmd, err := m.ApplyEdits(nodegraph.AddNode(newID, nspec))
 	if err != nil {
 		return "", nil, err
@@ -607,6 +657,79 @@ func (m *Model) AddNodeFromType(typeID nodegraph.TypeID) (string, tea.Cmd, error
 		cmd = tea.Batch(cmd, m.refreshVectorPicture())
 	}
 	return newID, cmd, nil
+}
+
+// DuplicateSelectedNodes clones the currently selected node(s) offset by (+36, +36)
+// world units, preserving their configured parameters and capabilities.
+func (m *Model) DuplicateSelectedNodes() ([]string, tea.Cmd, error) {
+	if len(m.sel.Nodes) == 0 {
+		return nil, nil, nil
+	}
+	var (
+		ops    []nodegraph.EditOp
+		newIDs []string
+		used   = make(map[string]bool, len(m.spec.Nodes)+len(m.sel.Nodes))
+	)
+	for id := range m.spec.Nodes {
+		used[id] = true
+	}
+	srcIDs := append([]string(nil), m.sel.Nodes...)
+	slices.Sort(srcIDs)
+	for _, srcID := range srcIDs {
+		orig, ok := m.spec.Nodes[srcID]
+		if !ok {
+			continue
+		}
+		cand := srcID + "_copy"
+		for n := 2; used[cand]; n++ {
+			cand = fmt.Sprintf("%s_copy_%d", srcID, n)
+		}
+		used[cand] = true
+		cp := nodegraph.NodeSpec{
+			Type:         orig.Type,
+			Capabilities: append([]nodegraph.Capability(nil), orig.Capabilities...),
+		}
+		if len(orig.Params) > 0 {
+			cp.Params = make(map[string]any, len(orig.Params))
+			for k, v := range orig.Params {
+				cp.Params[k] = v
+			}
+		}
+		x, y := 80.0, 80.0
+		var label string
+		collapsed := false
+		if orig.UI != nil {
+			x, y = orig.UI.X+36, orig.UI.Y+36
+			label = orig.UI.Label
+			collapsed = orig.UI.Collapsed
+		} else if idx, hasBox := m.scene.NodeByID[srcID]; hasBox {
+			x = m.scene.Nodes[idx].Bounds.X + 36
+			y = m.scene.Nodes[idx].Bounds.Y + 36
+		}
+		cp.UI = &nodegraph.NodeUI{
+			X:         math.Round(x),
+			Y:         math.Round(y),
+			Label:     label,
+			Collapsed: collapsed,
+		}
+		ops = append(ops, nodegraph.AddNode(cand, cp))
+		newIDs = append(newIDs, cand)
+	}
+	if len(ops) == 0 {
+		return nil, nil, nil
+	}
+	cmd, err := m.ApplyEdits(ops...)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.sel = Selection{Nodes: newIDs}
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.statusMsg = fmt.Sprintf("Duplicated %d node(s)", len(newIDs))
+	if m.mode == RenderVector {
+		cmd = tea.Batch(cmd, m.refreshVectorPicture())
+	}
+	return newIDs, cmd, nil
 }
 
 // SpliceNodeOnSelectedEdge inserts a new node of typeID directly into the
@@ -725,7 +848,7 @@ func (m *Model) DeleteSelected() (tea.Cmd, error) {
 // editor currently consumes printable keys so parent hosts don't trigger global
 // single-letter shortcuts.
 func (m *Model) WantCaptureKeyboard() bool {
-	return m.focus == focusPalette || m.focus == focusQuickConnect || m.focus == focusHelp || m.editingField
+	return m.focus == focusPalette || m.focus == focusQuickConnect || m.focus == focusHelp || m.editingField || m.ctxMenu != nil
 }
 
 // Update processes Bubble Tea v2 messages (keyboard, mouse, window size, and
@@ -908,6 +1031,29 @@ func (m *Model) rebuildScene() {
 		preview = &m.drag.wire
 	}
 	m.scene = BuildScene(m.spec, m.registry, m.sel, preview)
+	if m.drag.kind == dragMarquee {
+		r := NormalizedRect(m.drag.startWorld, m.drag.curWorld)
+		m.scene.Marquee = &r
+	} else if m.hoverHit.Kind != HitNone {
+		m.scene.ApplyHover(m.hoverHit)
+	}
+	if m.ctxMenu != nil && len(m.ctxMenu.actions) > 0 {
+		canvasCols, _ := m.splitColumns()
+		bodyRows := max(4, m.rows-2)
+		items := make([]string, len(m.ctxMenu.actions))
+		for i, a := range m.ctxMenu.actions {
+			items[i] = a.label
+		}
+		m.scene.ContextMenu = &ContextMenuOverlay{
+			Title:      m.ctxMenu.title,
+			AnchorCol:  m.ctxMenu.anchorCol,
+			AnchorRow:  m.ctxMenu.anchorRow,
+			CanvasCols: max(20, canvasCols),
+			CanvasRows: bodyRows,
+			Items:      items,
+			HoverIdx:   m.ctxMenu.hoverIdx,
+		}
+	}
 }
 
 func (m *Model) fitCameraInitial() {
@@ -1022,23 +1168,85 @@ func (m *Model) hitTestAt(worldPt Point) HitResult {
 }
 
 func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
-	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
-	if !inCanvas {
-		// Click landed in side inspector panel if open.
-		_, inspCols := m.splitColumns()
-		localCol := ev.X - m.offsetX
-		if inspCols > 0 && localCol >= m.cols-inspCols && m.showInspector {
-			m.focus = focusInspector
-			m.editingField = false
+	localCol := ev.X - m.offsetX
+	localRow := ev.Y - m.offsetY
+
+	// 1. Header toolbar button clicks (row 0).
+	if localRow == 0 && localCol >= 0 && localCol < m.cols && ev.Button == tea.MouseLeft {
+		m.ctxMenu = nil
+		if len(m.headerButtons) == 0 {
+			_ = m.renderHeaderBar(m.cols)
+		}
+		for _, btn := range m.headerButtons {
+			if localCol >= btn.startCol && localCol < btn.endCol {
+				return m.executeHeaderButton(btn.id)
+			}
 		}
 		return nil
 	}
 
-	m.focus = focusCanvas
+	canvasCols, inspCols := m.splitColumns()
+	bodyRows := max(4, m.rows-2)
+
+	// 2. Side-panel clicks (Inspector, Palette, Quick-Connect, Help).
+	if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 1 && localRow <= bodyRows {
+		m.ctxMenu = nil
+		return m.handleSidePanelClick(ev, localCol-canvasCols, localRow-1, inspCols)
+	}
+
+	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
+	if !inCanvas {
+		return nil
+	}
+
+	// 3. Floating context menu hit-test (if open).
+	if m.ctxMenu != nil {
+		canvasRow := localRow - 1
+		cm := ContextMenuOverlay{
+			Title:     m.ctxMenu.title,
+			AnchorCol: m.ctxMenu.anchorCol,
+			AnchorRow: m.ctxMenu.anchorRow,
+			Items:     make([]string, len(m.ctxMenu.actions)),
+		}
+		for i, a := range m.ctxMenu.actions {
+			cm.Items[i] = a.label
+		}
+		itemIdx, inside := cm.ItemAt(localCol, canvasRow, max(20, canvasCols), bodyRows)
+		if inside && ev.Button == tea.MouseLeft {
+			if itemIdx >= 0 && itemIdx < len(m.ctxMenu.actions) {
+				act := m.ctxMenu.actions[itemIdx]
+				pt := m.ctxMenu.worldPt
+				m.ctxMenu = nil
+				m.rebuildScene()
+				m.vectorDirty = true
+				return m.executeContextAction(act.id, pt)
+			}
+			return nil
+		}
+		// Click outside context menu dismisses it cleanly.
+		m.ctxMenu = nil
+		m.rebuildScene()
+		m.vectorDirty = true
+		if ev.Button != tea.MouseRight {
+			return nil
+		}
+	}
+
+	// Dismiss modal side overlays if the user clicks back onto the canvas.
+	var modalCloseCmd tea.Cmd
+	if m.focus == focusPalette || m.focus == focusQuickConnect || m.focus == focusHelp {
+		m.focus = focusCanvas
+		m.pendingSpawnWorld = nil
+		m.paletteSpliceMode = false
+		modalCloseCmd = m.syncPictureSize()
+	} else {
+		m.focus = focusCanvas
+	}
 	m.editingField = false
 
-	// Middle mouse, right mouse, or Space+left mouse pans the camera.
-	if ev.Button == tea.MouseMiddle || ev.Button == tea.MouseRight || (ev.Button == tea.MouseLeft && m.spaceHeld) {
+	// 4. Middle mouse or Space+left mouse pans immediately; Right mouse pans on drag or opens Context Menu on stationary click!
+	if ev.Button == tea.MouseMiddle || (ev.Button == tea.MouseLeft && m.spaceHeld) {
+		m.pendingPureClick = false
 		m.drag = dragState{
 			kind:         dragPan,
 			startScreenX: screenPt.X,
@@ -1046,15 +1254,84 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 			startPanX:    m.cam.PanX,
 			startPanY:    m.cam.PanY,
 		}
-		return nil
+		return modalCloseCmd
+	}
+	if ev.Button == tea.MouseRight {
+		m.pendingPureClick = false
+		m.drag = dragState{
+			kind:                dragPan,
+			rightClickCandidate: true,
+			rightClickCol:       localCol,
+			rightClickRow:       localRow - 1,
+			startWorld:          worldPt,
+			startScreenX:        screenPt.X,
+			startScreenY:        screenPt.Y,
+			startPanX:           m.cam.PanX,
+			startPanY:           m.cam.PanY,
+		}
+		return modalCloseCmd
 	}
 	if ev.Button != tea.MouseLeft {
-		return nil
+		return modalCloseCmd
 	}
 
+	// Check if this left-click completes a stationary double-click!
+	now := time.Now()
+	isDoubleClick := !m.lastPureClickAt.IsZero() &&
+		now.Sub(m.lastPureClickAt) <= 420*time.Millisecond &&
+		absInt(localCol-m.lastPureClickCol) <= 1 &&
+		absInt((localRow-1)-m.lastPureClickRow) <= 1
+
 	hit := m.hitTestAt(worldPt)
+	if isDoubleClick {
+		m.lastPureClickAt = time.Time{}
+		m.pendingPureClick = false
+		return tea.Batch(modalCloseCmd, m.handleCanvasDoubleClick(hit, worldPt))
+	}
+
+	m.pendingPureClick = true
+	m.pendingClickCol = localCol
+	m.pendingClickRow = localRow - 1
+
 	switch hit.Kind {
 	case HitPort:
+		m.pendingPureClick = false
+		// If dragging from an already-connected INLET (without Shift), unplug its incoming wire so the user can rewire or drop to disconnect!
+		if !hit.Port.IsOutlet && ev.Mod&tea.ModShift == 0 {
+			targetRef := nodegraph.PortRef{Node: hit.Port.NodeID, Port: hit.Port.Name}
+			for i := len(m.spec.Edges) - 1; i >= 0; i-- {
+				e := m.spec.Edges[i]
+				if e.To == targetRef {
+					if srcAnchor, ok := m.scene.findPort(e.From.Node, e.From.Port, true); ok {
+						snap := m.spec.Clone()
+						detached := e
+						if previewSpec, err := nodegraph.ApplyEdits(snap, nodegraph.Disconnect(e.From, e.To, e.Kind)); err == nil {
+							m.spec = previewSpec
+							m.drag = dragState{
+								kind:         dragWire,
+								baseSnapshot: snap,
+								detachedEdge: &detached,
+								wire: WireDragPreview{
+									Active:     true,
+									FromOutlet: true,
+									Anchor:     e.From,
+									AnchorType: srcAnchor.Type,
+									AnchorPos:  srcAnchor.Center,
+									CursorPos:  worldPt,
+									Kind:       e.Kind,
+								},
+							}
+							m.rebuildScene()
+							m.vectorDirty = true
+							m.statusMsg = fmt.Sprintf("Rewiring %s -> ... (drop on canvas to disconnect)", e.From)
+							return modalCloseCmd
+						}
+					}
+					break
+				}
+			}
+		}
+
 		m.drag = dragState{
 			kind: dragWire,
 			wire: WireDragPreview{
@@ -1069,16 +1346,17 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		m.rebuildScene()
 		m.vectorDirty = true
 		m.statusMsg = fmt.Sprintf("Drag wire from %s.%s (%s)...", hit.Port.NodeID, hit.Port.Name, hit.Port.Type)
-		return nil
+		return modalCloseCmd
 
 	case HitNode:
 		if hit.ToggleCollapse {
+			m.pendingPureClick = false
 			cur := false
 			if n := m.spec.Nodes[hit.NodeID]; n.UI != nil {
 				cur = n.UI.Collapsed
 			}
 			cmd, _ := m.ApplyEdits(nodegraph.SetNodeCollapsed(hit.NodeID, !cur))
-			return cmd
+			return tea.Batch(modalCloseCmd, cmd)
 		}
 		if ev.Mod&tea.ModShift != 0 {
 			if m.sel.HasNode(hit.NodeID) {
@@ -1107,7 +1385,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		m.inspectorRow = 0
 		m.rebuildScene()
 		m.vectorDirty = true
-		return nil
+		return modalCloseCmd
 
 	case HitWire:
 		cp := hit.Edge
@@ -1115,18 +1393,19 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		m.inspectorRow = 0
 		m.rebuildScene()
 		m.vectorDirty = true
-		m.statusMsg = fmt.Sprintf("Selected edge %s -> %s", cp.From, cp.To)
-		return nil
+		m.statusMsg = fmt.Sprintf("Selected edge %s -> %s (double-click to splice, right-click for menu)", cp.From, cp.To)
+		return modalCloseCmd
 
 	case HitGroup:
 		g, ok := m.spec.Groups[hit.GroupID]
 		if !ok {
-			return nil
+			return modalCloseCmd
 		}
 		if hit.ToggleCollapse {
+			m.pendingPureClick = false
 			g.Collapsed = !g.Collapsed
 			cmd, _ := m.ApplyEdits(nodegraph.PutGroup(hit.GroupID, g))
-			return cmd
+			return tea.Batch(modalCloseCmd, cmd)
 		}
 		m.sel = Selection{Group: hit.GroupID}
 		origins := make(map[string]Point, len(g.Nodes))
@@ -1156,9 +1435,23 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		m.inspectorRow = 0
 		m.rebuildScene()
 		m.vectorDirty = true
-		return nil
+		return modalCloseCmd
 
 	default:
+		// Shift + Drag on empty canvas performs marquee box multi-selection!
+		if ev.Mod&tea.ModShift != 0 {
+			m.pendingPureClick = false
+			m.drag = dragState{
+				kind:         dragMarquee,
+				startWorld:   worldPt,
+				curWorld:     worldPt,
+				baseSelNodes: append([]string(nil), m.sel.Nodes...),
+			}
+			m.rebuildScene()
+			m.vectorDirty = true
+			m.statusMsg = "Box select: drag across nodes..."
+			return modalCloseCmd
+		}
 		// Clicked empty canvas: clear selection and allow background pan drag!
 		m.sel = Selection{}
 		m.drag = dragState{
@@ -1170,25 +1463,217 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		}
 		m.rebuildScene()
 		m.vectorDirty = true
-		return nil
+		return modalCloseCmd
+	}
+}
+
+func (m *Model) handleCanvasDoubleClick(hit HitResult, worldPt Point) tea.Cmd {
+	switch hit.Kind {
+	case HitNode:
+		m.SelectNode(hit.NodeID)
+		m.showInspector = true
+		m.focus = focusInspector
+		items := m.buildInspectorItems()
+		// Jump straight to first static parameter if the node has one.
+		m.inspectorRow = 0
+		for i, it := range items {
+			if it.kind == inspParam {
+				m.inspectorRow = i
+				break
+			}
+		}
+		m.statusMsg = fmt.Sprintf("Inspecting node %q", hit.NodeID)
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case HitWire:
+		m.SelectEdge(hit.Edge)
+		m.focus = focusPalette
+		m.paletteQuery = ""
+		m.paletteCursor = 0
+		m.paletteSpliceMode = true
+		m.pendingSpawnWorld = nil
+		m.statusMsg = fmt.Sprintf("Splice node into %s -> %s", hit.Edge.From, hit.Edge.To)
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case HitGroup:
+		m.SelectGroup(hit.GroupID)
+		g := m.spec.Groups[hit.GroupID]
+		m.showInspector = true
+		m.focus = focusInspector
+		m.inspectorRow = 0
+		m.editingField = true
+		m.fieldTargetKey = "__group_label__"
+		m.fieldBuffer = g.Label
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	default:
+		// Double-click empty canvas -> open Palette to spawn a node right here!
+		pt := worldPt
+		m.pendingSpawnWorld = &pt
+		m.paletteSpliceMode = false
+		m.focus = focusPalette
+		m.paletteQuery = ""
+		m.paletteCursor = 0
+		m.statusMsg = fmt.Sprintf("Add node at (%d, %d)", int(math.Round(pt.X)), int(math.Round(pt.Y)))
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
 	}
 }
 
 func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
+	localCol := ev.X - m.offsetX
+	localRow := ev.Y - m.offsetY
+
+	// Passive hover tracking when no button drag is active.
 	if m.drag.kind == dragNone {
+		// 1. Header bar button hover.
+		newHdrHover := ""
+		if localRow == 0 && localCol >= 0 && localCol < m.cols {
+			if len(m.headerButtons) == 0 {
+				_ = m.renderHeaderBar(m.cols)
+			}
+			for _, btn := range m.headerButtons {
+				if localCol >= btn.startCol && localCol < btn.endCol {
+					newHdrHover = btn.id
+					break
+				}
+			}
+		}
+		m.hoverHeaderBtn = newHdrHover
+
+		canvasCols, inspCols := m.splitColumns()
+		bodyRows := max(4, m.rows-2)
+
+		// 2. Side-panel hover cursor tracking.
+		if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 2 && localRow <= bodyRows {
+			lineIdx := localRow - 2
+			innerW := max(1, inspCols-2)
+			switch m.focus {
+			case focusPalette:
+				_ = m.renderPaletteLines(innerW)
+				if idx, ok := m.paletteLineItem[lineIdx]; ok {
+					m.paletteCursor = idx
+				}
+			case focusQuickConnect:
+				_ = m.renderQuickConnectLines(innerW)
+				if idx, ok := m.qcLineItem[lineIdx]; ok {
+					m.qcCursor = idx
+				}
+			case focusInspector:
+				if !m.editingField {
+					_ = m.renderInspectorLines(innerW)
+					if idx, ok := m.inspectorLineItem[lineIdx]; ok {
+						m.inspectorRow = idx
+					}
+				}
+			}
+		}
+
+		// 3. Context-menu hover tracking.
+		if m.ctxMenu != nil && localCol >= 0 && localCol < canvasCols && localRow >= 1 && localRow <= bodyRows {
+			cm := ContextMenuOverlay{
+				Title:     m.ctxMenu.title,
+				AnchorCol: m.ctxMenu.anchorCol,
+				AnchorRow: m.ctxMenu.anchorRow,
+				Items:     make([]string, len(m.ctxMenu.actions)),
+			}
+			for i, a := range m.ctxMenu.actions {
+				cm.Items[i] = a.label
+			}
+			idx, _ := cm.ItemAt(localCol, localRow-1, max(20, canvasCols), bodyRows)
+			if idx != m.ctxMenu.hoverIdx {
+				m.ctxMenu.hoverIdx = idx
+				m.rebuildScene()
+				m.vectorDirty = true
+			}
+			return nil
+		}
+
+		// 4. Canvas element hover highlighting (ports, nodes, wires, groups).
+		worldPt, _, inCanvas := m.mouseToCanvasWorld(ev)
+		var nextHit HitResult
+		var nextText string
+		if inCanvas {
+			nextHit = m.hitTestAt(worldPt)
+			switch nextHit.Kind {
+			case HitPort:
+				dir := "inlet"
+				if nextHit.Port.IsOutlet {
+					dir = "outlet"
+				}
+				req := ""
+				if nextHit.Port.Required {
+					req = " · required"
+				}
+				nextText = fmt.Sprintf("Port %s.%s (%s · %s%s) — drag to wire", nextHit.Port.NodeID, nextHit.Port.Name, dir, nextHit.Port.Type, req)
+			case HitWire:
+				kind := nextHit.Edge.Kind
+				if kind == "" {
+					kind = "signal"
+				}
+				nextText = fmt.Sprintf("Wire %s -> %s [%s] — double-click to splice, right-click for menu", nextHit.Edge.From, nextHit.Edge.To, kind)
+			case HitNode:
+				if ns, ok := m.spec.Nodes[nextHit.NodeID]; ok {
+					nextText = fmt.Sprintf("Node %s (%s) — drag to move, double-click to inspect, right-click for menu", nextHit.NodeID, ns.Type)
+				}
+			case HitGroup:
+				if g, ok := m.spec.Groups[nextHit.GroupID]; ok {
+					nextText = fmt.Sprintf("Group %q (%d nodes) — drag header to move all, double-click to rename", g.Label, len(g.Nodes))
+				}
+			}
+		}
+		if !sameHoverTarget(m.hoverHit, nextHit) || m.hoverText != nextText {
+			m.hoverHit = nextHit
+			m.hoverText = nextText
+			m.rebuildScene()
+			m.vectorDirty = true
+		}
 		return nil
 	}
+
 	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
-	if !inCanvas && m.drag.kind != dragPan {
+	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragMarquee {
 		return nil
 	}
 
 	switch m.drag.kind {
 	case dragPan:
+		distPx := math.Hypot(screenPt.X-m.drag.startScreenX, screenPt.Y-m.drag.startScreenY)
+		if distPx >= 5.0 {
+			m.drag.moved = true
+			m.drag.rightClickCandidate = false
+		}
+		if m.drag.rightClickCandidate {
+			return nil
+		}
 		dx := (screenPt.X - m.drag.startScreenX) / m.cam.normalized().Zoom
 		dy := (screenPt.Y - m.drag.startScreenY) / m.cam.normalized().Zoom
 		m.cam.PanX = m.drag.startPanX - dx
 		m.cam.PanY = m.drag.startPanY - dy
+		m.vectorDirty = true
+
+	case dragMarquee:
+		if !inCanvas {
+			return nil
+		}
+		m.drag.moved = true
+		m.drag.curWorld = worldPt
+		box := NormalizedRect(m.drag.startWorld, worldPt)
+		selected := append([]string(nil), m.drag.baseSelNodes...)
+		for _, nb := range m.scene.Nodes {
+			if nb.GroupHidden {
+				continue
+			}
+			if box.Intersects(nb.Bounds) && !slices.Contains(selected, nb.ID) {
+				selected = append(selected, nb.ID)
+			}
+		}
+		slices.Sort(selected)
+		m.sel = Selection{Nodes: selected}
+		m.rebuildScene()
 		m.vectorDirty = true
 
 	case dragNodes:
@@ -1246,6 +1731,7 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		}
 
 	case dragWire:
+		m.drag.moved = true
 		m.drag.wire.CursorPos = worldPt
 		m.rebuildScene()
 		m.vectorDirty = true
@@ -1254,6 +1740,14 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 }
 
 func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
+	wasPure := m.pendingPureClick && !m.drag.moved
+	m.pendingPureClick = false
+	if wasPure && ev.Button == tea.MouseLeft {
+		m.lastPureClickAt = time.Now()
+		m.lastPureClickCol = m.pendingClickCol
+		m.lastPureClickRow = m.pendingClickRow
+	}
+
 	if m.drag.kind == dragNone {
 		return nil
 	}
@@ -1264,6 +1758,16 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 	}()
 
 	switch m.drag.kind {
+	case dragPan:
+		if m.drag.rightClickCandidate && !m.drag.moved {
+			m.openContextMenuAt(m.drag.rightClickCol, m.drag.rightClickRow, m.drag.startWorld)
+		}
+		return nil
+
+	case dragMarquee:
+		m.statusMsg = fmt.Sprintf("Selected %d node(s)", len(m.sel.Nodes))
+		return nil
+
 	case dragNodes, dragGroup:
 		if !m.drag.moved || m.drag.baseSnapshot == nil {
 			return nil
@@ -1289,6 +1793,32 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 				target = &cp
 			}
 		}
+
+		// Handle detached-inlet rewire / unplug gesture!
+		if m.drag.detachedEdge != nil && m.drag.baseSnapshot != nil {
+			detached := *m.drag.detachedEdge
+			m.spec = m.drag.baseSnapshot
+			m.drag = dragState{}
+			if target == nil {
+				cmd, _ := m.ApplyEdits(nodegraph.Disconnect(detached.From, detached.To, detached.Kind))
+				m.statusMsg = fmt.Sprintf("Disconnected %s -> %s", detached.From, detached.To)
+				return cmd
+			}
+			newTo := nodegraph.PortRef{Node: target.NodeID, Port: target.Name}
+			if newTo == detached.To {
+				m.statusMsg = "Wire unchanged"
+				return nil
+			}
+			cmd, err := m.ApplyEdits(
+				nodegraph.Disconnect(detached.From, detached.To, detached.Kind),
+				nodegraph.Connect(detached.From, newTo, detached.Kind),
+			)
+			if err == nil {
+				m.SelectEdge(nodegraph.EdgeSpec{From: detached.From, To: newTo, Kind: detached.Kind})
+			}
+			return cmd
+		}
+
 		if target == nil {
 			m.statusMsg = "Wire cancelled"
 			return nil
@@ -1313,8 +1843,54 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 }
 
 func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
+	localCol := ev.X - m.offsetX
+	localRow := ev.Y - m.offsetY
+	canvasCols, inspCols := m.splitColumns()
+	bodyRows := max(4, m.rows-2)
+
+	// Scroll side panel lists when wheeling over the docked panel!
+	if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 1 && localRow <= bodyRows {
+		delta := 0
+		switch ev.Button {
+		case tea.MouseWheelUp:
+			delta = -1
+		case tea.MouseWheelDown:
+			delta = 1
+		}
+		if delta != 0 {
+			switch m.focus {
+			case focusPalette:
+				if items := m.filteredPaletteTypes(); len(items) > 0 {
+					m.paletteCursor = modPos(m.paletteCursor+delta, len(items))
+				}
+			case focusQuickConnect:
+				if len(m.qcCandidates) > 0 {
+					m.qcCursor = modPos(m.qcCursor+delta, len(m.qcCandidates))
+				}
+			default:
+				m.focus = focusInspector
+				if items := m.buildInspectorItems(); len(items) > 0 {
+					m.inspectorRow = modPos(m.inspectorRow+delta, len(items))
+				}
+			}
+		}
+		return nil
+	}
+
 	_, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
 	if !inCanvas {
+		return nil
+	}
+	// Shift+Wheel pans vertically; Ctrl/Alt+Wheel or plain Wheel zooms smoothly!
+	if ev.Mod&tea.ModShift != 0 {
+		switch ev.Button {
+		case tea.MouseWheelUp:
+			m.cam.PanY -= 32 / m.cam.normalized().Zoom
+			m.vectorDirty = true
+		case tea.MouseWheelDown:
+			m.cam.PanY += 32 / m.cam.normalized().Zoom
+			m.vectorDirty = true
+		}
 		return nil
 	}
 	switch ev.Button {
@@ -1332,6 +1908,31 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 		m.vectorDirty = true
 	}
 	return nil
+}
+
+func sameHoverTarget(a, b HitResult) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case HitPort:
+		return a.Port.NodeID == b.Port.NodeID && a.Port.Name == b.Port.Name && a.Port.IsOutlet == b.Port.IsOutlet
+	case HitNode:
+		return a.NodeID == b.NodeID
+	case HitWire:
+		return a.Edge == b.Edge
+	case HitGroup:
+		return a.GroupID == b.GroupID
+	default:
+		return true
+	}
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // Helpers

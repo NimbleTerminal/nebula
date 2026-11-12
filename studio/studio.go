@@ -152,6 +152,12 @@ func (p *engineEventPump) drain() ([]nebula.FrameRenderEvent, []nebula.Diagnosti
 
 type pumpTickMsg struct{}
 
+type topBarButton struct {
+	id       string
+	startCol int
+	endCol   int
+}
+
 // Model is the Bubble Tea v2 root model for Nebula Studio.
 type Model struct {
 	cfg       Config
@@ -166,10 +172,16 @@ type Model struct {
 	editor     *editor.Model
 	surfacePic *ntpicture.Picture
 
-	cols, rows     int
-	layout         LayoutMode
-	focusRightPane bool
-	scrollY        int
+	cols, rows       int
+	layout           LayoutMode
+	customRightCols  int
+	draggingDivider  bool
+	hoverDivider     bool
+	lastDividerClick time.Time
+	topButtons       []topBarButton
+	hoverTopBtn      string
+	focusRightPane   bool
+	scrollY          int
 
 	lastTTY        string
 	lastSurfaceID  string
@@ -522,14 +534,93 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseClickMsg:
+		mev := ev.Mouse()
+		mx, my := mev.X, mev.Y
+		// 1. Studio top bar button clicks (row 0).
+		if my == 0 && mev.Button == tea.MouseLeft {
+			if len(m.topButtons) == 0 {
+				_ = m.renderStudioBar(m.cols)
+			}
+			for _, btn := range m.topButtons {
+				if mx >= btn.startCol && mx < btn.endCol {
+					return m, m.executeStudioButton(btn.id)
+				}
+			}
+			return m, nil
+		}
 		leftW, _ := m.paneWidths()
-		mx := ev.Mouse().X
 		if m.layout == LayoutSplit {
-			if mx >= leftW {
+			// 2. Draggable vertical divider (or double-click divider to reset split ratio).
+			if absInt(mx-leftW) <= 1 && my >= 1 && mev.Button == tea.MouseLeft {
+				// Only intercept exact divider column so canvas edges stay clickable.
+				if mx == leftW {
+					now := time.Now()
+					if !m.lastDividerClick.IsZero() && now.Sub(m.lastDividerClick) <= 420*time.Millisecond {
+						m.lastDividerClick = time.Time{}
+						m.customRightCols = 0
+						m.draggingDivider = false
+						return m, m.applyPaneGeometry()
+					}
+					m.lastDividerClick = now
+					m.draggingDivider = true
+					return m, nil
+				}
+			}
+			if mx > leftW {
 				m.focusRightPane = true
 				return m, nil
 			}
 			m.focusRightPane = false
+		}
+
+	case tea.MouseMotionMsg:
+		mev := ev.Mouse()
+		mx, my := mev.X, mev.Y
+		if m.draggingDivider {
+			if m.layout == LayoutSplit && m.cols >= 76 {
+				newRight := m.cols - mx - 1
+				newRight = max(28, min(m.cols-44, newRight))
+				if newRight != m.customRightCols {
+					m.customRightCols = newRight
+					return m, m.applyPaneGeometry()
+				}
+			}
+			return m, nil
+		}
+		// Track top-bar button & split-divider hover states.
+		newHoverBtn := ""
+		if my == 0 {
+			if len(m.topButtons) == 0 {
+				_ = m.renderStudioBar(m.cols)
+			}
+			for _, btn := range m.topButtons {
+				if mx >= btn.startCol && mx < btn.endCol {
+					newHoverBtn = btn.id
+					break
+				}
+			}
+		}
+		m.hoverTopBtn = newHoverBtn
+		leftW, _ := m.paneWidths()
+		m.hoverDivider = m.layout == LayoutSplit && my >= 1 && mx == leftW
+
+	case tea.MouseReleaseMsg:
+		if m.draggingDivider {
+			m.draggingDivider = false
+			return m, nil
+		}
+
+	case tea.MouseWheelMsg:
+		mev := ev.Mouse()
+		leftW, _ := m.paneWidths()
+		if m.layout == LayoutOutputFull || (m.layout == LayoutSplit && mev.X > leftW) {
+			switch mev.Button {
+			case tea.MouseWheelUp:
+				m.scrollY = max(0, m.scrollY-3)
+			case tea.MouseWheelDown:
+				m.scrollY += 3
+			}
+			return m, nil
 		}
 	}
 
@@ -546,6 +637,37 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+func (m *Model) executeStudioButton(id string) tea.Cmd {
+	switch id {
+	case "save":
+		if err := m.SaveSpec(); err != nil {
+			m.statusBanner = "Save failed: " + err.Error()
+		}
+		return nil
+	case "bang":
+		m.TriggerSources()
+		m.statusBanner = "Triggered live event sources"
+		return nil
+	case "split":
+		m.layout = LayoutSplit
+		return m.applyPaneGeometry()
+	case "graph":
+		m.layout = LayoutGraphFull
+		return m.applyPaneGeometry()
+	case "output":
+		m.layout = LayoutOutputFull
+		return m.applyPaneGeometry()
+	}
+	return nil
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
 func (m *Model) paneWidths() (leftCols, rightCols int) {
 	switch m.layout {
 	case LayoutGraphFull:
@@ -557,6 +679,9 @@ func (m *Model) paneWidths() (leftCols, rightCols int) {
 			return m.cols, 0
 		}
 		rightW := max(32, min(58, (m.cols*2)/5))
+		if m.customRightCols > 0 {
+			rightW = max(28, min(m.cols-44, m.customRightCols))
+		}
 		return m.cols - rightW - 1, rightW
 	}
 }
@@ -596,7 +721,7 @@ func (m *Model) View() tea.View {
 	switch {
 	case leftW > 0 && rightW > 0:
 		leftView := m.editor.View()
-		divider := renderVerticalDivider(bodyH, m.focusRightPane)
+		divider := renderVerticalDivider(bodyH, m.focusRightPane || m.hoverDivider || m.draggingDivider)
 		rightView := m.renderOutputPane(rightW, bodyH)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, leftView, divider, rightView)
 	case leftW > 0:
@@ -607,7 +732,7 @@ func (m *Model) View() tea.View {
 
 	v := tea.NewView(topBar + "\n" + body)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	v.MouseMode = tea.MouseModeAllMotion
 	return v
 }
 
@@ -624,24 +749,65 @@ func (m *Model) renderStudioBar(width int) string {
 		Padding(0, 1).
 		Render("NEBULA STUDIO")
 
-	layoutTag := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#E2E8F0")).
-		Background(lipgloss.Color("#1E293B")).
-		Padding(0, 1).
-		Render(m.layout.String())
+	type pillDef struct {
+		id     string
+		label  string
+		active bool
+	}
+	pills := []pillDef{
+		{id: "split", label: "Split", active: m.layout == LayoutSplit},
+		{id: "graph", label: "Graph", active: m.layout == LayoutGraphFull},
+		{id: "output", label: "Output", active: m.layout == LayoutOutputFull},
+		{id: "bang", label: "⚡Bang"},
+		{id: "save", label: "Save" + dirtyMark},
+	}
+
+	curCol := lipgloss.Width(left)
+	m.topButtons = m.topButtons[:0]
+	parts := []string{left}
+	for _, p := range pills {
+		txt := " " + p.label + " "
+		pw := len([]rune(txt))
+		if curCol+pw+1 > width {
+			break
+		}
+		bg := "#1E293B"
+		fg := "#CBD5E1"
+		bold := false
+		if m.hoverTopBtn == p.id {
+			bg = "#0284C7"
+			fg = "#F8FAFC"
+			bold = true
+		} else if p.active {
+			bg = "#334155"
+			fg = "#38BDF8"
+			bold = true
+		}
+		spacer := lipgloss.NewStyle().Background(lipgloss.Color("#020617")).Render(" ")
+		pill := lipgloss.NewStyle().Bold(bold).Foreground(lipgloss.Color(fg)).Background(lipgloss.Color(bg)).Render(txt)
+		parts = append(parts, spacer, pill)
+		curCol += 1
+		m.topButtons = append(m.topButtons, topBarButton{
+			id:       p.id,
+			startCol: curCol,
+			endCol:   curCol + pw,
+		})
+		curCol += pw
+	}
 
 	fileLabel := m.cfg.SpecPath
 	if fileLabel == "" {
 		fileLabel = m.editor.Spec().Name + ".yaml"
 	}
-	telemetry := fmt.Sprintf(" %s%s │ frames:%d reloads:%d renders:%d faults:%d │ [\\]layout [b]ang [Ctrl+S]save [q]uit",
+	telemetry := fmt.Sprintf("  %s%s │ frames:%d reloads:%d renders:%d faults:%d",
 		filepath.Base(fileLabel), dirtyMark, stats.Frames, stats.Reloads, stats.SurfaceRenders, stats.FaultedNodes)
 
 	right := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#CBD5E1")).
+		Foreground(lipgloss.Color("#94A3B8")).
 		Render(telemetry)
+	parts = append(parts, right)
 
-	row := lipgloss.JoinHorizontal(lipgloss.Center, left, layoutTag, right)
+	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
 	return lipgloss.NewStyle().
 		Width(width).
 		MaxWidth(width).

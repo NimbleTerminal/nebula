@@ -186,17 +186,69 @@ edges:
 		t.Fatal("rogue node was not rolled back after capability rejection")
 	}
 
-	// 6. Cycle layouts (\ key) and save canonical YAML (SaveSpec).
-	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutGraphFull
-	_ = st.View()
-	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutOutputFull
-	_ = st.View()
-	st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // LayoutSplit
-	_ = st.View()
-
-	if err := st.SaveSpec(); err != nil {
-		t.Fatalf("SaveSpec: %v", err)
+	// 6. Studio mouse interactions: AllMotion mode, top-bar buttons, draggable split divider, and right-pane wheel scroll!
+	v := st.View()
+	if v.MouseMode != tea.MouseModeAllMotion {
+		t.Fatalf("expected View().MouseMode == tea.MouseModeAllMotion, got %v", v.MouseMode)
 	}
+
+	findTopBtn := func(id string) int {
+		_ = st.View()
+		for _, b := range st.topButtons {
+			if b.id == id {
+				return b.startCol + 1
+			}
+		}
+		t.Fatalf("studio top button %q not found in %+v", id, st.topButtons)
+		return 0
+	}
+
+	// Click "Graph", "Output", and "Split" pills in the top bar!
+	st.Update(tea.MouseClickMsg{X: findTopBtn("graph"), Y: 0, Button: tea.MouseLeft})
+	if st.layout != LayoutGraphFull {
+		t.Fatalf("expected LayoutGraphFull after clicking Graph pill, got %v", st.layout)
+	}
+	st.Update(tea.MouseClickMsg{X: findTopBtn("output"), Y: 0, Button: tea.MouseLeft})
+	if st.layout != LayoutOutputFull {
+		t.Fatalf("expected LayoutOutputFull after clicking Output pill, got %v", st.layout)
+	}
+	st.Update(tea.MouseClickMsg{X: findTopBtn("split"), Y: 0, Button: tea.MouseLeft})
+	if st.layout != LayoutSplit {
+		t.Fatalf("expected LayoutSplit after clicking Split pill, got %v", st.layout)
+	}
+
+	// Drag vertical split-pane divider left by 10 columns, then double-click divider to reset!
+	origLeftW, _ := st.paneWidths()
+	st.Update(tea.MouseClickMsg{X: origLeftW, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseMotionMsg{X: origLeftW - 10, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: origLeftW - 10, Y: 10, Button: tea.MouseLeft})
+	resizedLeftW, _ := st.paneWidths()
+	if resizedLeftW >= origLeftW {
+		t.Fatalf("expected dragging divider left to shrink left pane (%d -> %d)", origLeftW, resizedLeftW)
+	}
+	// Double-click the new divider position to reset split ratio!
+	st.lastDividerClick = time.Time{}
+	st.Update(tea.MouseClickMsg{X: resizedLeftW, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: resizedLeftW, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseClickMsg{X: resizedLeftW, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: resizedLeftW, Y: 10, Button: tea.MouseLeft})
+	resetLeftW, _ := st.paneWidths()
+	if resetLeftW != origLeftW {
+		t.Fatalf("expected double-clicking divider to reset leftW (%d, want %d)", resetLeftW, origLeftW)
+	}
+
+	// Hover-aware mouse wheel scroll over right-hand Live Surface Output pane!
+	st.Update(tea.MouseWheelMsg{X: origLeftW + 8, Y: 12, Button: tea.MouseWheelDown})
+	if st.scrollY != 3 {
+		t.Fatalf("expected MouseWheelDown over right pane to set scrollY=3, got %d", st.scrollY)
+	}
+	st.Update(tea.MouseWheelMsg{X: origLeftW + 8, Y: 12, Button: tea.MouseWheelUp})
+	if st.scrollY != 0 {
+		t.Fatalf("expected MouseWheelUp over right pane to return scrollY=0, got %d", st.scrollY)
+	}
+
+	// Click "Save" pill in the top bar to save canonical YAML to disk!
+	st.Update(tea.MouseClickMsg{X: findTopBtn("save"), Y: 0, Button: tea.MouseLeft})
 	savedBytes, err := os.ReadFile(specPath)
 	if err != nil {
 		t.Fatal(err)

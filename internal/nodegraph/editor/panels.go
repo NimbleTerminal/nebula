@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -41,6 +43,62 @@ type inspectorItem struct {
 func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 	if ev.Code == tea.KeySpace {
 		m.spaceHeld = true
+	}
+
+	// 0. Cancel active wire-drag or floating context menu with Escape / navigate context menu with arrows+Enter!
+	if m.drag.kind == dragWire && ev.Code == tea.KeyEscape {
+		if m.drag.baseSnapshot != nil {
+			m.spec = m.drag.baseSnapshot
+		}
+		m.drag = dragState{}
+		m.rebuildScene()
+		m.vectorDirty = true
+		m.statusMsg = "Wire cancelled"
+		return nil
+	}
+	if m.ctxMenu != nil {
+		switch ev.Code {
+		case tea.KeyEscape:
+			m.ctxMenu = nil
+			m.rebuildScene()
+			m.vectorDirty = true
+			return nil
+		case tea.KeyUp:
+			if len(m.ctxMenu.actions) > 0 {
+				if m.ctxMenu.hoverIdx < 0 {
+					m.ctxMenu.hoverIdx = 0
+				} else {
+					m.ctxMenu.hoverIdx = modPos(m.ctxMenu.hoverIdx-1, len(m.ctxMenu.actions))
+				}
+				m.rebuildScene()
+				m.vectorDirty = true
+			}
+			return nil
+		case tea.KeyDown:
+			if len(m.ctxMenu.actions) > 0 {
+				if m.ctxMenu.hoverIdx < 0 {
+					m.ctxMenu.hoverIdx = 0
+				} else {
+					m.ctxMenu.hoverIdx = modPos(m.ctxMenu.hoverIdx+1, len(m.ctxMenu.actions))
+				}
+				m.rebuildScene()
+				m.vectorDirty = true
+			}
+			return nil
+		case tea.KeyEnter:
+			if m.ctxMenu.hoverIdx >= 0 && m.ctxMenu.hoverIdx < len(m.ctxMenu.actions) {
+				act := m.ctxMenu.actions[m.ctxMenu.hoverIdx]
+				pt := m.ctxMenu.worldPt
+				m.ctxMenu = nil
+				m.rebuildScene()
+				m.vectorDirty = true
+				return m.executeContextAction(act.id, pt)
+			}
+			m.ctxMenu = nil
+			m.rebuildScene()
+			m.vectorDirty = true
+			return nil
+		}
 	}
 
 	// 1. Active inline text input inside the Inspector.
@@ -87,7 +145,13 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		m.focus = focusPalette
 		m.paletteQuery = ""
 		m.paletteCursor = 0
+		m.paletteSpliceMode = false
+		m.pendingSpawnWorld = nil
 		return m.syncPictureSize()
+
+	case "d":
+		_, cmd, _ := m.DuplicateSelectedNodes()
+		return cmd
 
 	case "i":
 		if !m.showInspector {
@@ -322,8 +386,16 @@ func (m *Model) handlePaletteKey(ev tea.KeyPressMsg) tea.Cmd {
 	switch ev.Code {
 	case tea.KeyEscape:
 		m.focus = focusCanvas
+		m.pendingSpawnWorld = nil
+		m.paletteSpliceMode = false
 		m.vectorDirty = true
 		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case tea.KeyTab:
+		if m.sel.Edge != nil {
+			m.paletteSpliceMode = !m.paletteSpliceMode
+		}
+		return nil
 
 	case tea.KeyUp:
 		if len(items) > 0 {
@@ -350,15 +422,7 @@ func (m *Model) handlePaletteKey(ev tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		idx := min(len(items)-1, max(0, m.paletteCursor))
-		chosen := items[idx]
-		m.focus = focusCanvas
-		var cmd tea.Cmd
-		if ev.Mod&tea.ModShift != 0 && m.sel.Edge != nil {
-			_, cmd, _ = m.SpliceNodeOnSelectedEdge(chosen.ID)
-		} else {
-			_, cmd, _ = m.AddNodeFromType(chosen.ID)
-		}
-		return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+		return m.choosePaletteItem(items[idx], ev.Mod&tea.ModShift != 0 || m.paletteSpliceMode)
 	}
 
 	// Ctrl+S inside palette splices onto selected edge if one is active.
@@ -824,22 +888,75 @@ func (m *Model) renderHeaderBar(width int) string {
 			Render("DRAFT")
 	}
 
-	modeBadge := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#E2E8F0")).
-		Background(lipgloss.Color("#1E293B")).
-		Padding(0, 1).
-		Render(strings.ToUpper(m.mode.String()))
-
 	title := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#F8FAFC")).
-		Render(fmt.Sprintf(" ntnodegraph · %s ", m.spec.Name))
+		Render(fmt.Sprintf(" %s ", truncateASCII(m.spec.Name, 18)))
 
-	hints := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#94A3B8")).
-		Render(" [a]dd [c]onnect [i]nspect [v]ector/grid [G]roup [u]ndo [?]help")
+	type btnSpec struct {
+		id    string
+		label string
+	}
+	modeLabel := "Vector"
+	if m.mode == RenderGrid {
+		modeLabel = "Grid"
+	}
+	buttons := []btnSpec{
+		{id: "add", label: "+Add"},
+		{id: "connect", label: "Wire"},
+		{id: "mode", label: modeLabel},
+		{id: "fit", label: "Fit"},
+		{id: "layout", label: "Layout"},
+		{id: "group", label: "Group"},
+		{id: "delete", label: "Del"},
+		{id: "undo", label: "Undo"},
+		{id: "redo", label: "Redo"},
+		{id: "inspect", label: "Inspect"},
+		{id: "help", label: "?"},
+	}
 
-	row := lipgloss.JoinHorizontal(lipgloss.Center, syncBadge, modeBadge, title, hints)
+	curCol := lipgloss.Width(syncBadge) + lipgloss.Width(title)
+	m.headerButtons = m.headerButtons[:0]
+	parts := []string{syncBadge, title}
+
+	for _, b := range buttons {
+		text := " " + b.label + " "
+		pillW := len([]rune(text))
+		if curCol+pillW+1 > width {
+			break
+		}
+		bg := "#1E293B"
+		fg := "#CBD5E1"
+		bold := false
+		if m.hoverHeaderBtn == b.id {
+			bg = "#0284C7"
+			fg = "#F8FAFC"
+			bold = true
+		} else if (b.id == "inspect" && m.showInspector) ||
+			(b.id == "add" && m.focus == focusPalette) ||
+			(b.id == "connect" && m.focus == focusQuickConnect) ||
+			(b.id == "help" && m.focus == focusHelp) {
+			bg = "#334155"
+			fg = "#38BDF8"
+			bold = true
+		}
+		pill := lipgloss.NewStyle().
+			Bold(bold).
+			Foreground(lipgloss.Color(fg)).
+			Background(lipgloss.Color(bg)).
+			Render(text)
+		spacer := lipgloss.NewStyle().Background(lipgloss.Color("#0F172A")).Render(" ")
+		parts = append(parts, spacer, pill)
+		curCol += 1
+		m.headerButtons = append(m.headerButtons, uiButtonSpan{
+			id:       b.id,
+			startCol: curCol,
+			endCol:   curCol + pillW,
+		})
+		curCol += pillW
+	}
+
+	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
 	return lipgloss.NewStyle().
 		Width(width).
 		MaxWidth(width).
@@ -853,11 +970,17 @@ func (m *Model) renderFooterBar(width int) string {
 	if m.lastErr != nil {
 		msg = "⚠ " + firstLine(m.lastErr.Error())
 		fg = "#FCA5A5"
+	} else if m.hoverText != "" {
+		msg = "⌖ " + m.hoverText
+		fg = "#7DD3FC"
+		if m.validationErr != nil {
+			msg += "  ·  ● " + firstLine(m.validationErr.Error())
+		}
 	} else if m.validationErr != nil {
 		msg = "● " + firstLine(m.validationErr.Error())
 		fg = "#FCD34D"
 	} else if msg == "" {
-		msg = fmt.Sprintf("Ready · %d nodes · %d edges · %d groups", len(m.spec.Nodes), len(m.spec.Edges), len(m.spec.Groups))
+		msg = fmt.Sprintf("Ready · %d nodes · %d edges · %d groups · right-click or double-click canvas", len(m.spec.Nodes), len(m.spec.Edges), len(m.spec.Groups))
 	}
 
 	return lipgloss.NewStyle().
@@ -895,6 +1018,13 @@ func (m *Model) renderSidePanel(cols, rows int) string {
 		lines = m.renderInspectorLines(cols - 2)
 	}
 
+	innerHdrW := max(4, cols-2)
+	closeBtn := "[×]"
+	maxTitle := max(1, innerHdrW-len([]rune(closeBtn))-1)
+	titleTrim := truncateASCII(headerTitle, maxTitle)
+	pad := max(1, innerHdrW-len([]rune(titleTrim))-len([]rune(closeBtn)))
+	hdrLine := titleTrim + strings.Repeat(" ", pad) + closeBtn
+
 	hdrStyle := lipgloss.NewStyle().
 		Width(cols).
 		MaxWidth(cols).
@@ -911,7 +1041,7 @@ func (m *Model) renderSidePanel(cols, rows int) string {
 		Padding(0, 1)
 
 	out := make([]string, 0, rows)
-	out = append(out, hdrStyle.Render(truncateASCII(headerTitle, max(4, cols-2))))
+	out = append(out, hdrStyle.Render(hdrLine))
 	for i := 0; i < rows-1; i++ {
 		line := ""
 		if i < len(lines) {
@@ -923,10 +1053,19 @@ func (m *Model) renderSidePanel(cols, rows int) string {
 }
 
 func (m *Model) renderPaletteLines(w int) []string {
+	m.paletteLineItem = make(map[int]int)
 	items := m.filteredPaletteTypes()
+	modeLine := "Click or Enter=Add · Esc=Close"
+	if m.sel.Edge != nil {
+		if m.paletteSpliceMode {
+			modeLine = "Mode: [SPLICE INTO WIRE] (click to toggle)"
+		} else {
+			modeLine = "Mode: [ADD NODE] (click for SPLICE)"
+		}
+	}
 	lines := []string{
 		fmt.Sprintf("Search: %s▌", m.paletteQuery),
-		"Enter=Add  Shift+Enter=Splice  Esc=Close",
+		truncateASCII(modeLine, w),
 		strings.Repeat("─", max(4, w)),
 	}
 	if len(items) == 0 {
@@ -939,8 +1078,10 @@ func (m *Model) renderPaletteLines(w int) []string {
 		if i == cur {
 			prefix = "▸ "
 		}
+		m.paletteLineItem[len(lines)] = i
 		lines = append(lines, truncateASCII(prefix+def.ID.String(), w))
 		if i == cur && def.Description != "" {
+			m.paletteLineItem[len(lines)] = i
 			lines = append(lines, "    "+truncateASCII(def.Description, max(4, w-4)))
 		}
 	}
@@ -948,14 +1089,15 @@ func (m *Model) renderPaletteLines(w int) []string {
 }
 
 func (m *Model) renderQuickConnectLines(w int) []string {
+	m.qcLineItem = make(map[int]int)
 	kinds := m.availableEdgeKinds()
 	kLabel := kinds[min(len(kinds)-1, max(0, m.qcKindIndex))]
 	if kLabel == "" {
 		kLabel = "default"
 	}
 	lines := []string{
-		fmt.Sprintf("Edge Kind [Tab]: %s", kLabel),
-		"Enter=Connect  Esc=Cancel",
+		fmt.Sprintf("Edge Kind [Click/Tab]: %s ↻", kLabel),
+		"Click or Enter=Connect · Esc=Cancel",
 		strings.Repeat("─", max(4, w)),
 	}
 	cur := min(len(m.qcCandidates)-1, max(0, m.qcCursor))
@@ -964,6 +1106,7 @@ func (m *Model) renderQuickConnectLines(w int) []string {
 		if i == cur {
 			prefix = "▸ "
 		}
+		m.qcLineItem[len(lines)] = i
 		row := fmt.Sprintf("%s%s -> %s (%s->%s)", prefix, c.From.Port, c.To, c.OutT, c.InT)
 		lines = append(lines, truncateASCII(row, w))
 	}
@@ -974,13 +1117,18 @@ func (m *Model) renderHelpLines(w int) []string {
 	raw := []string{
 		"Mouse:",
 		"  Drag Node/Group : Move layout",
-		"  Drag Socket     : Wire ports",
+		"  Drag Socket     : Wire / Rewire inlet",
+		"  Shift + Drag    : Box multi-select",
+		"  Double-Click    : Add / Inspect / Splice",
+		"  Right-Click     : Context menu",
 		"  Wheel / Space+Dr: Zoom / Pan",
-		"  Click Wire      : Select edge",
+		"  Click Toolbar   : +Add, Wire, Fit, etc.",
+		"  Click Inspector : Toggle / [-][+] step",
 		"",
 		"Keyboard:",
 		"  a or /   Open Node Palette",
 		"  c        Quick-Connect ports",
+		"  d        Duplicate selected node",
 		"  i / I    Focus / Toggle Inspector",
 		"  n / p    Next / Prev node",
 		"  e        Cycle edges",
@@ -990,8 +1138,6 @@ func (m *Model) renderHelpLines(w int) []string {
 		"  v        Toggle Vector / Grid",
 		"  g        Toggle Kitty / Glyph",
 		"  + - 0    Zoom in / out / Fit",
-		"  h j k l  Pan camera",
-		"  HJKL     Nudge selected node",
 		"  L        Auto-layout graph",
 		"  u / U    Undo / Redo",
 	}
@@ -1003,6 +1149,7 @@ func (m *Model) renderHelpLines(w int) []string {
 }
 
 func (m *Model) renderInspectorLines(w int) []string {
+	m.inspectorLineItem = make(map[int]int)
 	var lines []string
 	switch {
 	case m.sel.Edge != nil:
@@ -1029,9 +1176,10 @@ func (m *Model) renderInspectorLines(w int) []string {
 		return []string{
 			"Nothing selected.",
 			"",
-			"Click a node, wire, or group,",
-			"or press [n] to select a node",
-			"or [a] to add from Palette.",
+			"• Click a node, wire, or group",
+			"• Shift+Drag canvas to box-select",
+			"• Double-click canvas to add node",
+			"• Right-click anywhere for menu",
 		}
 	}
 
@@ -1043,14 +1191,440 @@ func (m *Model) renderInspectorLines(w int) []string {
 			prefix = "▸ "
 		}
 		val := it.value
-		if m.editingField && i == cur {
+		editingThis := m.editingField && i == cur
+		if editingThis {
 			val = m.fieldBuffer + "▌"
 		}
-		lines = append(lines, truncateASCII(fmt.Sprintf("%s%s: %s", prefix, it.label, val), w))
+		m.inspectorLineItem[len(lines)] = i
+
+		isNumeric := it.kind == inspParam && (it.paramDef.Type == nodegraph.ParamInt || it.paramDef.Type == nodegraph.ParamNumber)
+		if isNumeric && !editingThis && w >= 18 {
+			stepper := "[-][+]"
+			leftMax := max(4, w-len(stepper)-1)
+			left := padOrTruncate(fmt.Sprintf("%s%s: %s", prefix, it.label, val), leftMax)
+			lines = append(lines, left+" "+stepper)
+		} else {
+			lines = append(lines, truncateASCII(fmt.Sprintf("%s%s: %s", prefix, it.label, val), w))
+		}
 	}
 
-	lines = append(lines, "", "Enter=Edit/Toggle  Esc=Canvas")
+	lines = append(lines, "", "Click row to edit/toggle · [-][+] step")
 	return lines
+}
+
+func (m *Model) choosePaletteItem(chosen nodegraph.TypeDef, splice bool) tea.Cmd {
+	spawnPt := m.pendingSpawnWorld
+	m.pendingSpawnWorld = nil
+	m.paletteSpliceMode = false
+	m.focus = focusCanvas
+
+	var cmd tea.Cmd
+	switch {
+	case splice && m.sel.Edge != nil:
+		_, cmd, _ = m.SpliceNodeOnSelectedEdge(chosen.ID)
+	case spawnPt != nil:
+		_, cmd, _ = m.AddNodeFromTypeAt(chosen.ID, spawnPt.X-DefaultNodeWidth*0.5, spawnPt.Y-40)
+	default:
+		_, cmd, _ = m.AddNodeFromType(chosen.ID)
+	}
+	return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+}
+
+func (m *Model) executeHeaderButton(id string) tea.Cmd {
+	m.editingField = false
+	switch id {
+	case "add":
+		if m.focus == focusPalette {
+			m.focus = focusCanvas
+			m.pendingSpawnWorld = nil
+			m.paletteSpliceMode = false
+		} else {
+			m.focus = focusPalette
+			m.paletteQuery = ""
+			m.paletteCursor = 0
+			m.paletteSpliceMode = m.sel.Edge != nil
+			m.pendingSpawnWorld = nil
+		}
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "connect":
+		if m.focus == focusQuickConnect {
+			m.focus = focusCanvas
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		}
+		return m.openQuickConnect()
+
+	case "mode":
+		return m.ToggleMode()
+
+	case "fit":
+		m.FitToView()
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+
+	case "layout":
+		cmd, _ := m.AutoLayout()
+		return cmd
+
+	case "group":
+		_, cmd, _ := m.GroupSelectedNodes("")
+		return cmd
+
+	case "delete":
+		cmd, _ := m.DeleteSelected()
+		return cmd
+
+	case "undo":
+		cmd, _ := m.Undo()
+		return cmd
+
+	case "redo":
+		cmd, _ := m.Redo()
+		return cmd
+
+	case "inspect":
+		m.showInspector = !m.showInspector
+		if !m.showInspector && m.focus == focusInspector {
+			m.focus = focusCanvas
+		} else if m.showInspector {
+			m.focus = focusInspector
+		}
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "help":
+		if m.focus == focusHelp {
+			m.focus = focusCanvas
+		} else {
+			m.focus = focusHelp
+		}
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+	}
+	return nil
+}
+
+func (m *Model) handleSidePanelClick(ev tea.Mouse, panelCol, panelRow, panelCols int) tea.Cmd {
+	if ev.Button != tea.MouseLeft {
+		return nil
+	}
+	// Panel header row (panelRow == 0): check [×] button at right edge.
+	if panelRow == 0 {
+		if panelCol >= max(0, panelCols-5) {
+			m.editingField = false
+			if m.focus == focusPalette || m.focus == focusQuickConnect || m.focus == focusHelp {
+				m.focus = focusCanvas
+				m.pendingSpawnWorld = nil
+				m.paletteSpliceMode = false
+			} else {
+				m.showInspector = false
+				m.focus = focusCanvas
+			}
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		}
+		return nil
+	}
+
+	lineIdx := panelRow - 1
+	innerW := max(1, panelCols-2)
+	contentCol := panelCol - 1 // account for 1-col left padding
+
+	switch m.focus {
+	case focusPalette:
+		_ = m.renderPaletteLines(innerW)
+		if lineIdx == 1 && m.sel.Edge != nil {
+			m.paletteSpliceMode = !m.paletteSpliceMode
+			return nil
+		}
+		if itemIdx, ok := m.paletteLineItem[lineIdx]; ok {
+			items := m.filteredPaletteTypes()
+			if itemIdx >= 0 && itemIdx < len(items) {
+				m.paletteCursor = itemIdx
+				return m.choosePaletteItem(items[itemIdx], ev.Mod&tea.ModShift != 0 || m.paletteSpliceMode)
+			}
+		}
+		return nil
+
+	case focusQuickConnect:
+		_ = m.renderQuickConnectLines(innerW)
+		if lineIdx == 0 {
+			kinds := m.availableEdgeKinds()
+			m.qcKindIndex = modPos(m.qcKindIndex+1, len(kinds))
+			return nil
+		}
+		if itemIdx, ok := m.qcLineItem[lineIdx]; ok && itemIdx >= 0 && itemIdx < len(m.qcCandidates) {
+			m.qcCursor = itemIdx
+			cand := m.qcCandidates[itemIdx]
+			kinds := m.availableEdgeKinds()
+			kind := kinds[min(len(kinds)-1, max(0, m.qcKindIndex))]
+			m.focus = focusCanvas
+			cmd, err := m.ApplyEdits(nodegraph.Connect(cand.From, cand.To, kind))
+			if err == nil {
+				m.SelectEdge(nodegraph.EdgeSpec{From: cand.From, To: cand.To, Kind: kind})
+			}
+			return tea.Batch(cmd, m.syncPictureSize(), m.refreshVectorPicture())
+		}
+		return nil
+
+	case focusHelp:
+		m.focus = focusCanvas
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	default:
+		m.focus = focusInspector
+		_ = m.renderInspectorLines(innerW)
+		itemIdx, ok := m.inspectorLineItem[lineIdx]
+		if !ok {
+			m.editingField = false
+			return nil
+		}
+		items := m.buildInspectorItems()
+		if itemIdx < 0 || itemIdx >= len(items) {
+			return nil
+		}
+		// If clicking a different row while inline editing, cancel previous edit first.
+		if m.editingField && m.inspectorRow != itemIdx {
+			m.editingField = false
+		}
+		m.inspectorRow = itemIdx
+		it := items[itemIdx]
+
+		// Check [-][+] numeric stepper buttons at right edge of row!
+		isNumeric := it.kind == inspParam && (it.paramDef.Type == nodegraph.ParamInt || it.paramDef.Type == nodegraph.ParamNumber)
+		if isNumeric && !m.editingField && innerW >= 18 && contentCol >= innerW-6 {
+			if contentCol < innerW-3 {
+				return m.stepNumericParam(it, -1)
+			}
+			return m.stepNumericParam(it, +1)
+		}
+		return m.activateInspectorItem(it)
+	}
+}
+
+func (m *Model) stepNumericParam(item inspectorItem, dir int) tea.Cmd {
+	id := m.sel.PrimaryNode()
+	if id == "" {
+		return nil
+	}
+	nspec, ok := m.spec.Nodes[id]
+	if !ok {
+		return nil
+	}
+	raw, has := nspec.Params[item.key]
+	if !has {
+		raw = item.paramDef.Default
+	}
+
+	switch item.paramDef.Type {
+	case nodegraph.ParamInt:
+		var cur int64
+		switch v := raw.(type) {
+		case int64:
+			cur = v
+		case int:
+			cur = int64(v)
+		case float64:
+			cur = int64(math.Round(v))
+		case string:
+			cur, _ = strconv.ParseInt(v, 10, 64)
+		}
+		next := cur + int64(dir)
+		if item.paramDef.Min != nil && float64(next) < *item.paramDef.Min {
+			next = int64(math.Ceil(*item.paramDef.Min))
+		}
+		if item.paramDef.Max != nil && float64(next) > *item.paramDef.Max {
+			next = int64(math.Floor(*item.paramDef.Max))
+		}
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, next))
+		return cmd
+
+	case nodegraph.ParamNumber:
+		var cur float64
+		switch v := raw.(type) {
+		case float64:
+			cur = v
+		case int64:
+			cur = float64(v)
+		case int:
+			cur = float64(v)
+		case string:
+			cur, _ = strconv.ParseFloat(v, 64)
+		}
+		step := 1.0
+		if math.Abs(cur) < 2.0 && cur != math.Trunc(cur) {
+			step = 0.1
+		}
+		next := math.Round((cur+float64(dir)*step)*1000) / 1000
+		if item.paramDef.Min != nil && next < *item.paramDef.Min {
+			next = *item.paramDef.Min
+		}
+		if item.paramDef.Max != nil && next > *item.paramDef.Max {
+			next = *item.paramDef.Max
+		}
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, next))
+		return cmd
+	}
+	return nil
+}
+
+func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
+	hit := m.hitTestAt(worldPt)
+	switch hit.Kind {
+	case HitNode:
+		if !m.sel.HasNode(hit.NodeID) {
+			m.SelectNode(hit.NodeID)
+		}
+		actions := []contextMenuAction{
+			{id: "inspect", label: "Inspect Parameters"},
+			{id: "connect", label: "Quick-Connect Outlet..."},
+			{id: "duplicate", label: "Duplicate Node"},
+			{id: "collapse", label: "Collapse / Expand"},
+		}
+		if len(m.sel.Nodes) >= 1 {
+			actions = append(actions, contextMenuAction{id: "group", label: "Group Selected"})
+		}
+		actions = append(actions, contextMenuAction{id: "delete", label: "Delete Node"})
+		m.ctxMenu = &contextMenuState{
+			title:     "Node · " + hit.NodeID,
+			anchorCol: canvasCol,
+			anchorRow: canvasRow,
+			worldPt:   worldPt,
+			actions:   actions,
+			hoverIdx:  0,
+		}
+
+	case HitWire:
+		m.SelectEdge(hit.Edge)
+		m.ctxMenu = &contextMenuState{
+			title:     fmt.Sprintf("Wire · %s -> %s", hit.Edge.From, hit.Edge.To),
+			anchorCol: canvasCol,
+			anchorRow: canvasRow,
+			worldPt:   worldPt,
+			actions: []contextMenuAction{
+				{id: "splice", label: "Splice Node Into Wire..."},
+				{id: "edge_kind", label: "Cycle Delivery Kind"},
+				{id: "delete", label: "Disconnect Wire"},
+			},
+			hoverIdx: 0,
+		}
+
+	case HitGroup:
+		m.SelectGroup(hit.GroupID)
+		m.ctxMenu = &contextMenuState{
+			title:     "Group · " + hit.GroupID,
+			anchorCol: canvasCol,
+			anchorRow: canvasRow,
+			worldPt:   worldPt,
+			actions: []contextMenuAction{
+				{id: "rename_group", label: "Rename Group"},
+				{id: "collapse", label: "Collapse / Expand"},
+				{id: "delete", label: "Ungroup Nodes"},
+			},
+			hoverIdx: 0,
+		}
+
+	default:
+		m.ctxMenu = &contextMenuState{
+			title:     "Canvas",
+			anchorCol: canvasCol,
+			anchorRow: canvasRow,
+			worldPt:   worldPt,
+			actions: []contextMenuAction{
+				{id: "add_here", label: "Add Node Here..."},
+				{id: "layout", label: "Auto-Layout Graph"},
+				{id: "fit", label: "Fit Camera to Graph"},
+				{id: "mode", label: "Toggle Vector / Grid"},
+			},
+			hoverIdx: 0,
+		}
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+}
+
+func (m *Model) executeContextAction(actionID string, worldPt Point) tea.Cmd {
+	switch actionID {
+	case "add_here":
+		pt := worldPt
+		m.pendingSpawnWorld = &pt
+		m.paletteSpliceMode = false
+		m.focus = focusPalette
+		m.paletteQuery = ""
+		m.paletteCursor = 0
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "inspect":
+		m.showInspector = true
+		m.focus = focusInspector
+		m.inspectorRow = 0
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "connect":
+		return m.openQuickConnect()
+
+	case "duplicate":
+		_, cmd, _ := m.DuplicateSelectedNodes()
+		return cmd
+
+	case "collapse":
+		return m.toggleSelectedCollapse()
+
+	case "group":
+		_, cmd, _ := m.GroupSelectedNodes("")
+		return cmd
+
+	case "splice":
+		m.focus = focusPalette
+		m.paletteQuery = ""
+		m.paletteCursor = 0
+		m.paletteSpliceMode = true
+		m.pendingSpawnWorld = nil
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "edge_kind":
+		return m.activateInspectorItem(inspectorItem{kind: inspEdgeKind})
+
+	case "rename_group":
+		if m.sel.Group != "" {
+			g := m.spec.Groups[m.sel.Group]
+			m.showInspector = true
+			m.focus = focusInspector
+			m.inspectorRow = 0
+			m.editingField = true
+			m.fieldTargetKey = "__group_label__"
+			m.fieldBuffer = g.Label
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		}
+
+	case "delete":
+		cmd, _ := m.DeleteSelected()
+		return cmd
+
+	case "layout":
+		cmd, _ := m.AutoLayout()
+		return cmd
+
+	case "fit":
+		m.FitToView()
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+
+	case "mode":
+		return m.ToggleMode()
+	}
+	return nil
 }
 
 func hexColor(c color.NRGBA) string {
