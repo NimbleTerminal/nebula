@@ -524,6 +524,17 @@ func (m *Model) ApplyEdits(ops ...nodegraph.EditOp) (tea.Cmd, error) {
 	return m.commitCandidate(candidate, true)
 }
 
+// ReplaceSpec transactionally commits next into the editor (validating, pushing
+// the previous spec onto the undo stack, invoking Options.Commit, and refreshing
+// the canvas), allowing external co-editors such as an attached MCP server to
+// update the live canvas cleanly.
+func (m *Model) ReplaceSpec(next *nodegraph.Spec) (tea.Cmd, error) {
+	if next == nil {
+		return nil, fmt.Errorf("%w: nil spec", nodegraph.ErrInvalidSpec)
+	}
+	return m.commitCandidate(next.Clone().Canonicalize(), true)
+}
+
 func (m *Model) commitCandidate(candidate *nodegraph.Spec, recordUndo bool) (tea.Cmd, error) {
 	_, valErr := nodegraph.Validate(candidate, m.registry, m.validateOpts())
 	if valErr != nil && !isPermissibleDraftError(valErr) {

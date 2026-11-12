@@ -23,6 +23,7 @@ import (
 	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
+	"nimbleterminal.dev/nebula/mcp"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
 )
@@ -63,6 +64,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runGraph(ctx, args[1:], stdout, stderr)
 	case "edit":
 		return runEdit(ctx, args[1:], stdin, stdout, stderr)
+	case "mcp":
+		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "fmt":
 		return runFmt(args[1:], stdin, stdout, stderr)
 	case "diff":
@@ -80,6 +83,7 @@ func printUsage(w io.Writer) {
 Commands:
   run [flags] <spec.yaml>    Validate, authorize capabilities, and execute a graph
   edit [flags] <spec.yaml>   Launch interactive Nebula Studio visual node editor
+  mcp [flags] [spec.yaml]    Serve Model Context Protocol (MCP) authoring & runtime tools
   validate [--json] <file>   Validate a graph spec against Nebula's node catalog
   catalog [--json]           List registered Nebula node types, ports, and capabilities
   fmt [--json] [-w] [file]   Parse and emit canonical diff-stable YAML (or JSON)
@@ -317,6 +321,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	perfLogPath := fs.String("perf-log", "", "Write editor drag/raster/present JSONL telemetry and exit summary to file")
 	benchDragSteps := fs.Int("bench-drag", 0, "Run automated N-step node-drag benchmark and exit cleanly")
 	benchInterval := fs.Duration("bench-interval", 8*time.Millisecond, "Interval between synthetic drag motion events for --bench-drag")
+	mcpListen := fs.String("mcp-listen", "", "Expose a loopback/unix MCP co-editing endpoint (e.g. 127.0.0.1:9777 or /tmp/nebula.sock)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -453,7 +458,52 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		tea.WithOutput(stdout),
 		tea.WithoutSignalHandler(),
 	)
+
+	var (
+		mcpBridge   *studio.RemoteBridge
+		mcpListener *mcp.Listener
+	)
+	if strings.TrimSpace(*mcpListen) != "" {
+		mcpBridge = studio.NewRemoteBridge(st)
+		mcpBridge.BindProgram(prog.Send)
+		mcpSrv, mErr := mcp.NewServer(mcp.Config{
+			Version: version,
+			Catalog: nodes.DefaultCatalog(),
+			Policy: nebula.Policy{
+				Grants:          grants,
+				AllowPrivateNet: *allowPrivateNet,
+			},
+			Studio: mcpBridge,
+		})
+		if mErr != nil {
+			_ = st.Shutdown()
+			if perfFile != nil {
+				_ = perfFile.Close()
+			}
+			fmt.Fprintf(stderr, "nebula edit: --mcp-listen: %v\n", mErr)
+			return 1
+		}
+		ln, lErr := mcp.ListenLoopback(ctx, *mcpListen, mcpSrv)
+		if lErr != nil {
+			mcpBridge.Close()
+			_ = st.Shutdown()
+			if perfFile != nil {
+				_ = perfFile.Close()
+			}
+			fmt.Fprintf(stderr, "nebula edit: --mcp-listen: %v\n", lErr)
+			return 1
+		}
+		mcpListener = ln
+		st.SetStatusBanner("MCP live co-editing on " + ln.Addr())
+	}
+
 	_, progErr := prog.Run()
+	if mcpBridge != nil {
+		mcpBridge.Close()
+	}
+	if mcpListener != nil {
+		_ = mcpListener.Close()
+	}
 	perfSummary := st.Editor().PerfStats()
 	shutErr := st.Shutdown()
 	if perfFile != nil {
@@ -474,6 +524,77 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	if shutErr != nil {
 		fmt.Fprintf(stderr, "nebula edit: %v\n", shutErr)
+		return 1
+	}
+	return 0
+}
+
+func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("mcp", pflag.ContinueOnError)
+	fs.SetOutput(stderr)
+	rootDir := fs.String("root", ".", "Confined workspace directory for reading and writing graph files")
+	defaultSpec := fs.String("spec", "", "Optional default target spec file path within --root")
+	connectAddr := fs.String("connect", "", "Attach stdio MCP stream to a running Nebula Studio listener (from nebula edit --mcp-listen)")
+	capFlags := fs.StringArray("cap", nil, "Grant host capability for validate/run (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses during run")
+	maxRunDuration := fs.Duration("max-run-duration", mcp.DefaultRunTimeout, "Maximum execution timeout per MCP run call (max 15s)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintln(stderr, "nebula mcp: expected at most one optional [spec.yaml] argument")
+		return 2
+	}
+
+	if strings.TrimSpace(*connectAddr) != "" {
+		if fs.NArg() > 0 || len(*capFlags) > 0 {
+			fmt.Fprintln(stderr, "nebula mcp: --connect attaches to an existing Studio session (set --cap on nebula edit instead)")
+			return 2
+		}
+		if err := mcp.ConnectStdio(ctx, *connectAddr, stdin, stdout); err != nil {
+			fmt.Fprintf(stderr, "nebula mcp: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	targetSpec := strings.TrimSpace(*defaultSpec)
+	if fs.NArg() == 1 {
+		if targetSpec != "" {
+			fmt.Fprintln(stderr, "nebula mcp: specify either --spec or a positional [spec.yaml], not both")
+			return 2
+		}
+		targetSpec = fs.Arg(0)
+	}
+
+	var grants []nodegraph.Capability
+	for _, rawCap := range *capFlags {
+		c, err := nodegraph.ParseCapability(rawCap)
+		if err != nil {
+			fmt.Fprintf(stderr, "nebula mcp: invalid --cap %q: %v\n", rawCap, err)
+			return 2
+		}
+		grants = append(grants, c)
+	}
+
+	srv, err := mcp.NewServer(mcp.Config{
+		Version:       version,
+		Catalog:       nodes.DefaultCatalog(),
+		WorkspaceRoot: *rootDir,
+		DefaultSpec:   targetSpec,
+		Policy: nebula.Policy{
+			Grants:          grants,
+			AllowPrivateNet: *allowPrivateNet,
+		},
+		MaxRunDuration: *maxRunDuration,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula mcp: %v\n", err)
+		return 1
+	}
+
+	if err := srv.ServeStdio(ctx, stdin, stdout); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(stderr, "nebula mcp: %v\n", err)
 		return 1
 	}
 	return 0

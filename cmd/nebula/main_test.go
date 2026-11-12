@@ -412,3 +412,50 @@ edges: []
 		t.Fatalf("unexpected saved YAML:\n%s", string(saved))
 	}
 }
+
+func TestCLIMCPSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "timer.yaml")
+	specYAML := `version: 1
+name: cli-mcp-timer
+nodes:
+  t:
+    type: source/timer@1
+    params:
+      interval: 10ms
+  l:
+    type: surface/log@1
+edges:
+  - from: t.count
+    to: l.in
+`
+	if err := os.WriteFile(specPath, []byte(specYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"mcp", "--root", dir, "timer.yaml"}, strings.NewReader(sessionInput), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("nebula mcp exit %d: %s", code, errBuf.String())
+	}
+	got := out.String()
+	for _, want := range []string{`"protocolVersion":"2025-06-18"`, `cli-mcp-timer`, `"valid":true`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("nebula mcp output missing %q:\n%s", want, got)
+		}
+	}
+
+	// Reject combining --connect with --cap (capabilities belong to the Studio host).
+	out.Reset()
+	errBuf.Reset()
+	if badCode := run([]string{"mcp", "--connect", "127.0.0.1:9999", "--cap", "net:example.com"}, strings.NewReader(""), &out, &errBuf); badCode != 2 {
+		t.Fatalf("expected exit 2 for --connect + --cap, got %d", badCode)
+	}
+}

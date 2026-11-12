@@ -490,6 +490,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch ev := msg.(type) {
+	case remoteActionMsg:
+		if ev.fn != nil {
+			cmds = append(cmds, ev.fn(m))
+		}
+		return m, tea.Batch(cmds...)
+
 	case benchStartMsg:
 		cmds = append(cmds, m.handleBenchStart())
 		return m, tea.Batch(cmds...)

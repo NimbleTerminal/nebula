@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./internal/nodegraph ./internal/nodegraph/editor ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor
+  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -89,6 +89,8 @@ tasks:
         ./internal/nodegraph:FuzzParseDataType
         ./internal/nodegraph:FuzzParseTypeID
         ./internal/nodegraph/editor:FuzzEditorInteractions
+        ./internal/nodegraph/ngmcp:FuzzHandleJSON
+        ./internal/nodegraph/ngmcp:FuzzDecodePatchOps
         ./internal/wasmabi:FuzzDecodeWireValue
         ./nodes:FuzzHNTypesetter
         ./nodes:FuzzFilterTransform
@@ -109,6 +111,7 @@ tasks:
       - go build -mod=readonly -o bin/m4-wasm-hn{{.EXE}} ./examples/m4-wasm-hn
       - go build -mod=readonly -o bin/m5-hot-reload{{.EXE}} ./examples/m5-hot-reload
       - go build -mod=readonly -o bin/m6-editor{{.EXE}} ./examples/m6-editor
+      - go build -mod=readonly -o bin/m7-mcp{{.EXE}} ./examples/m7-mcp
 
   test:
     desc: Run the test suite under the race detector
@@ -188,6 +191,11 @@ tasks:
     desc: Run the Milestone 6 Nebula Studio live-editing walkthrough
     cmds:
       - go run ./examples/m6-editor --demo
+
+  example-m7:
+    desc: Run the Milestone 7 MCP agent authoring, validation, execution, and live Studio co-editing walkthrough
+    cmds:
+      - go run ./examples/m7-mcp
 
   studio:
     desc: Launch the interactive Split-Pane Nebula Studio TUI
