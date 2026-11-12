@@ -5,13 +5,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCLISubcommands(t *testing.T) {
@@ -246,5 +249,97 @@ edges:
 	}
 	if out.String() != nativeOut {
 		t.Fatalf("WASM CLI output differed from native CLI output:\ngot:\n%s\nwant:\n%s", out.String(), nativeOut)
+	}
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestCLIWatchHotReload(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "watch-timer.yaml")
+	v1 := `version: 1
+name: cli-watch
+nodes:
+  t:
+    type: source/timer@1
+    params:
+      interval: 15ms
+  l:
+    type: surface/log@1
+    params:
+      prefix: v1
+edges:
+  - from: t.count
+    to: l.in
+`
+	if err := os.WriteFile(specPath, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Combining --watch and --once must fail closed with exit code 2.
+	var badOut, badErr bytes.Buffer
+	if code := run([]string{"run", "--watch", "--once", specPath}, strings.NewReader(""), &badOut, &badErr); code != 2 {
+		t.Fatalf("expected exit 2 for --watch --once, got %d (%s)", code, badErr.String())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var stdout, stderr safeBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runContext(ctx, []string{"run", "--watch", "--watch-interval", "10ms", specPath}, strings.NewReader(""), &stdout, &stderr)
+	}()
+
+	waitForSubstr := func(buf *safeBuffer, sub string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(buf.String(), sub) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in:\nstdout:\n%s\nstderr:\n%s", sub, stdout.String(), stderr.String())
+	}
+
+	waitForSubstr(&stdout, "v1: number(1)")
+
+	// Atomically update prefix from v1 -> v2 while source/timer@1 keeps ticking!
+	tmpPath := filepath.Join(dir, ".watch-timer.tmp")
+	v2 := strings.Replace(v1, "prefix: v1", "prefix: v2", 1)
+	if err := os.WriteFile(tmpPath, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, specPath); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForSubstr(&stderr, "nebula [reload] runtime_changed=true kept=1 added=0 restarted=1 removed=0")
+	waitForSubstr(&stdout, "v2: number(")
+
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("nebula run --watch exit %d: %s", code, stderr.String())
+	}
+
+	// Because source/timer@1 was kept without restart, v2 must NOT have restarted at number(1)!
+	if strings.Contains(stdout.String(), "v2: number(1)\n") {
+		t.Fatalf("source/timer@1 appears to have restarted back to 1:\n%s", stdout.String())
 	}
 }

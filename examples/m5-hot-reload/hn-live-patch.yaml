@@ -1,0 +1,31 @@
+version: 1
+name: hn-live-patch
+nodes:
+  bang:
+    type: source/timer@1
+    params:
+      immediate: false
+      interval: 60s
+    ui: {x: 40, y: 40}
+  hn:
+    type: source/http@1
+    capabilities: ['net:hacker-news.firebaseio.com']
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui: {x: 40, y: 160}
+  typeset:
+    type: wasm/neomantra.hn-typesetter@1
+    params:
+      limit: 30
+    ui: {x: 340, y: 160}
+  view:
+    type: surface/nthtml@1
+    ui: {x: 640, y: 160}
+edges:
+  - from: bang.tick
+    to: hn.trigger
+  - from: hn.body
+    to: typeset.json
+  - from: typeset.document
+    to: view.document

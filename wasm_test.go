@@ -607,3 +607,116 @@ edges:
 		t.Fatalf("expected ErrFrameCopyForbidden diagnostic, got %+v", diags)
 	}
 }
+
+func TestWASMHotReloadPreservesSurvivingInstanceAndRollsBackInitFailure(t *testing.T) {
+	host := DefaultNodeHost()
+	cat, captured, mu := newProbeCatalog(t, WASMModuleConfig{}, nil)
+
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: wasm-hot-reload
+nodes:
+  s:
+    type: source/emit@1
+  w1:
+    type: wasm/test.probe@1
+    params:
+      action: echo
+      prefix: "A:"
+  sink:
+    type: surface/sink@1
+edges:
+  - from: s.tag
+    to: w1.tag
+  - from: s.str
+    to: w1.in
+  - from: w1.out
+    to: sink.in
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(spec, cat, EngineOptions{
+		Clock:    NewManualClock(time.Unix(0, 0)),
+		NodeHost: host,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origW1, _ := eng.Node("w1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- eng.Run(ctx) }()
+
+	// Latch cold tag="live" on w1 and run Wave 1.
+	if err := eng.Inject(ctx, "s", "tag", MustStringValue("live")); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Inject(ctx, "s", "str", MustStringValue("one")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed WASM nebula_init during ApplyEdits MUST roll back cleanly without restarting w1!
+	if _, err := eng.ApplyEdits(ctx, nodegraph.SetParam("w1", "action", "init_fail")); err == nil {
+		t.Fatal("expected WASM nebula_init failure during reload")
+	}
+	if curW1, _ := eng.Node("w1"); curW1 != origW1 {
+		t.Fatal("failed reload unexpectedly replaced live w1 WASM instance")
+	}
+
+	// Splice a second WASM node w2 between w1 and sink without restarting w1!
+	rep, err := eng.ApplyEdits(
+		ctx,
+		nodegraph.AddNode("w2", nodegraph.NodeSpec{
+			Type:   nodegraph.MustParseTypeID("wasm/test.probe@1"),
+			Params: map[string]any{"action": "echo", "prefix": "B:"},
+		}),
+		nodegraph.Disconnect(
+			nodegraph.PortRef{Node: "w1", Port: "out"},
+			nodegraph.PortRef{Node: "sink", Port: "in"},
+			"",
+		),
+		nodegraph.Connect(
+			nodegraph.PortRef{Node: "w1", Port: "out"},
+			nodegraph.PortRef{Node: "w2", Port: "in"},
+			"",
+		),
+		nodegraph.Connect(
+			nodegraph.PortRef{Node: "w2", Port: "out"},
+			nodegraph.PortRef{Node: "sink", Port: "in"},
+			"",
+		),
+	)
+	if err != nil {
+		t.Fatalf("ApplyEdits splice w2: %v", err)
+	}
+	if curW1, _ := eng.Node("w1"); curW1 != origW1 {
+		t.Fatal("splicing w2 unexpectedly replaced unaffected w1 WASM instance")
+	}
+	if len(rep.AddedNodes) != 1 || rep.AddedNodes[0] != "w2" || len(rep.RestartedNodes) != 0 {
+		t.Fatalf("unexpected ReloadReport: %+v", rep)
+	}
+
+	// Wave 2: w1 still holds cold tag="live" without re-injecting -> "B:A:live:two"!
+	if err := eng.Inject(ctx, "s", "str", MustStringValue("two")); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*captured) != 2 {
+		t.Fatalf("captured %d values, want 2: %v", len(*captured), *captured)
+	}
+	s0, _ := (*captured)[0].StringVal()
+	s1, _ := (*captured)[1].StringVal()
+	if s0 != "A:live:one" || s1 != "B:A:live:two" {
+		t.Fatalf("got [%q, %q], want [\"A:live:one\", \"B:A:live:two\"]", s0, s1)
+	}
+}

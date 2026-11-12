@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/pflag"
 
@@ -178,11 +179,17 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
 	duration := fs.Duration("duration", 0, "Optional maximum run duration (e.g. 2s)")
 	once := fs.Bool("once", false, "Stop cleanly once reachable frame-bound surfaces complete their first render")
+	watch := fs.Bool("watch", false, "Watch <spec-file> and hot-reload edits without restarting unaffected nodes")
+	watchInterval := fs.Duration("watch-interval", nebula.DefaultWatchInterval, "Polling interval when --watch is enabled")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "nebula run: expected <spec-file>")
+		return 2
+	}
+	if *watch && *once {
+		fmt.Fprintln(stderr, "nebula run: --watch and --once cannot be combined")
 		return 2
 	}
 
@@ -202,7 +209,8 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	raw, err := os.ReadFile(filepath.Clean(fs.Arg(0)))
+	specPath := filepath.Clean(fs.Arg(0))
+	raw, err := os.ReadFile(specPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "nebula run: %v\n", err)
 		return 1
@@ -211,6 +219,13 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		fmt.Fprintf(stderr, "nebula run: %v\n", err)
 		return 1
+	}
+
+	var errMu sync.Mutex
+	logStderr := func(format string, a ...any) {
+		errMu.Lock()
+		defer errMu.Unlock()
+		fmt.Fprintf(stderr, format, a...)
 	}
 
 	eng, err := nebula.NewEngine(spec, nodes.DefaultCatalog(), nebula.EngineOptions{
@@ -223,9 +238,9 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		StopAfterFirstRender: *once,
 		OnDiagnostic: func(d nebula.Diagnostic) {
 			if d.Err != nil {
-				fmt.Fprintf(stderr, "nebula [%s] node=%s: %s: %v\n", d.Level, d.NodeID, d.Message, d.Err)
+				logStderr("nebula [%s] node=%s: %s: %v\n", d.Level, d.NodeID, d.Message, d.Err)
 			} else {
-				fmt.Fprintf(stderr, "nebula [%s] node=%s: %s\n", d.Level, d.NodeID, d.Message)
+				logStderr("nebula [%s] node=%s: %s\n", d.Level, d.NodeID, d.Message)
 			}
 		},
 	})
@@ -234,15 +249,44 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 1
 	}
 
-	runCtx := ctx
-	var cancel context.CancelFunc
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	if *duration > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, *duration)
-		defer cancel()
+		var cancelDur context.CancelFunc
+		runCtx, cancelDur = context.WithTimeout(runCtx, *duration)
+		defer cancelDur()
 	}
 
-	if err := eng.Run(runCtx); err != nil {
-		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+	var watchWG sync.WaitGroup
+	if *watch {
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			_ = nebula.WatchSpecFile(runCtx, eng, specPath, nebula.WatchOptions{
+				Interval:     *watchInterval,
+				InitialBytes: raw,
+				OnReload: func(rep nebula.ReloadReport) {
+					logStderr(
+						"nebula [reload] runtime_changed=%v kept=%d added=%d restarted=%d removed=%d\n",
+						rep.RuntimeChanged,
+						len(rep.KeptNodes),
+						len(rep.AddedNodes),
+						len(rep.RestartedNodes),
+						len(rep.RemovedNodes),
+					)
+				},
+				OnError: func(wErr error) {
+					logStderr("nebula [reload-error] %v\n", wErr)
+				},
+			})
+		}()
+	}
+
+	runErr := eng.Run(runCtx)
+	cancelRun()
+	watchWG.Wait()
+	if runErr != nil {
+		logStderr("nebula run: %v\n", runErr)
 		return 1
 	}
 	return 0

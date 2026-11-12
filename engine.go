@@ -56,6 +56,7 @@ type Stats struct {
 	ColdUpdates    uint64
 	FrameCoalesced uint64
 	SurfaceRenders uint64
+	Reloads        uint64
 	Errors         uint64
 	FaultedNodes   uint64
 }
@@ -134,9 +135,12 @@ type nodeRuntime struct {
 	outlets      map[string]nodegraph.DataType
 	inlets       map[string]Value
 	sourceActive bool
+	sourceCancel context.CancelFunc
+	sourceDone   chan struct{}
 	dirty        bool
 	rendered     bool
 	faulted      bool
+	retired      bool
 	closed       bool
 }
 
@@ -160,6 +164,7 @@ type asyncEmission struct {
 	nodeID string
 	outlet string
 	val    Value
+	source *nodeRuntime
 }
 
 type injectReq struct {
@@ -175,6 +180,7 @@ type signalDelivery struct {
 
 type sourceExitEvent struct {
 	nodeID   string
+	source   *nodeRuntime
 	err      error
 	panicked bool
 }
@@ -182,8 +188,11 @@ type sourceExitEvent struct {
 // Engine executes a validated nodegraph.Spec in Nebula's push-based,
 // frame-synchronous runtime model.
 type Engine struct {
+	stateMu             sync.RWMutex
 	spec                *nodegraph.Spec
 	report              *nodegraph.ValidationReport
+	cat                 *Catalog
+	backend             *nodegraph.BackendProfile
 	opts                EngineOptions
 	clock               Clock
 	output              io.Writer
@@ -194,17 +203,21 @@ type Engine struct {
 	outgoingByOutlet    map[nodegraph.PortRef][]int
 	frameMailbox        []frameSlot
 	reachableFrameNodes map[string]bool
+	activeSources       int
 
-	ingressCh    chan asyncEmission
-	sourceExitCh chan sourceExitEvent
-	injectCh     chan injectReq
-	barrierCh    chan chan struct{}
-	diagNotifyCh chan struct{}
-	diagMu       sync.Mutex
-	pendingDiags []Diagnostic
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	started      atomic.Bool
+	ingressCh          chan asyncEmission
+	injectCh           chan injectReq
+	reloadCh           chan reloadReq
+	barrierCh          chan chan struct{}
+	sourceExitNotifyCh chan struct{}
+	exitMu             sync.Mutex
+	pendingExits       []sourceExitEvent
+	diagNotifyCh       chan struct{}
+	diagMu             sync.Mutex
+	pendingDiags       []Diagnostic
+	stopCh             chan struct{}
+	stopOnce           sync.Once
+	started            atomic.Bool
 
 	framesCount         atomic.Uint64
 	emittedCount        atomic.Uint64
@@ -212,6 +225,7 @@ type Engine struct {
 	coldUpdatesCount    atomic.Uint64
 	frameCoalescedCount atomic.Uint64
 	surfaceRendersCount atomic.Uint64
+	reloadsCount        atomic.Uint64
 	errorsCount         atomic.Uint64
 	faultedNodesCount   atomic.Uint64
 }
@@ -230,13 +244,14 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 	if backend == nil {
 		backend = BackendProfile()
 	}
+	canonSpec := spec.Canonicalize()
 	reg := cat.Registry()
-	report, err := nodegraph.Validate(spec, reg, nodegraph.ValidateOptions{Backend: backend})
+	report, err := nodegraph.Validate(canonSpec, reg, nodegraph.ValidateOptions{Backend: backend})
 	if err != nil {
 		return nil, err
 	}
 
-	if err := VerifySpecCapabilities(spec, opts.Policy); err != nil {
+	if err := VerifySpecCapabilities(canonSpec, opts.Policy); err != nil {
 		return nil, err
 	}
 
@@ -266,21 +281,23 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 	}
 
 	eng := &Engine{
-		spec:             spec.Clone(),
-		report:           report,
-		opts:             opts,
-		clock:            clk,
-		output:           outWriter,
-		wasmHost:         wasmHost,
-		nodes:            make(map[string]*nodeRuntime, len(spec.Nodes)),
-		topoOrder:        append([]string(nil), report.TopologicalOrder...),
-		outgoingByOutlet: make(map[nodegraph.PortRef][]int),
-		ingressCh:        make(chan asyncEmission, opts.IngressBuffer),
-		sourceExitCh:     make(chan sourceExitEvent, max(1, len(spec.Nodes))),
-		injectCh:         make(chan injectReq),
-		barrierCh:        make(chan chan struct{}),
-		diagNotifyCh:     make(chan struct{}, 1),
-		stopCh:           make(chan struct{}),
+		spec:               canonSpec,
+		report:             report,
+		cat:                cat,
+		backend:            backend,
+		opts:               opts,
+		clock:              clk,
+		output:             outWriter,
+		wasmHost:           wasmHost,
+		nodes:              make(map[string]*nodeRuntime, len(canonSpec.Nodes)),
+		topoOrder:          append([]string(nil), report.TopologicalOrder...),
+		ingressCh:          make(chan asyncEmission, opts.IngressBuffer),
+		injectCh:           make(chan injectReq),
+		reloadCh:           make(chan reloadReq),
+		barrierCh:          make(chan chan struct{}),
+		sourceExitNotifyCh: make(chan struct{}, 1),
+		diagNotifyCh:       make(chan struct{}, 1),
+		stopCh:             make(chan struct{}),
 	}
 
 	var constructed []*nodeRuntime
@@ -291,71 +308,84 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 	}
 
 	for _, id := range eng.topoOrder {
-		ns := spec.Nodes[id]
-		desc, ok := cat.Lookup(ns.Type)
-		if !ok {
-			cleanupConstructed()
-			return nil, fmt.Errorf("node %q: %w: %s", id, nodegraph.ErrUnknownNodeType, ns.Type)
-		}
-
-		mergedParams := materializeDefaults(desc.TypeDef, ns.Params)
-		host := &nodeHost{
-			eng:     eng,
-			nodeID:  id,
-			fetcher: newScopedHTTPFetcher(id, ns.Capabilities, opts.Policy),
-		}
-		inst, err := desc.Factory(NodeInit{
-			ID:           id,
-			Type:         ns.Type,
-			Params:       NewParams(mergedParams),
-			Capabilities: append([]nodegraph.Capability(nil), ns.Capabilities...),
-			Host:         host,
-		})
+		nr, err := eng.constructNodeRuntime(id, canonSpec.Nodes[id])
 		if err != nil {
 			cleanupConstructed()
-			return nil, fmt.Errorf("node %q (%s): %w", id, ns.Type, err)
+			return nil, err
 		}
-		if inst == nil {
-			cleanupConstructed()
-			return nil, fmt.Errorf("node %q (%s): constructor returned nil Node", id, ns.Type)
-		}
-
-		outlets := make(map[string]nodegraph.DataType, len(desc.TypeDef.Outlets))
-		for _, od := range desc.TypeDef.Outlets {
-			outlets[od.Name] = od.Type
-		}
-
-		nr := &nodeRuntime{
-			id:       id,
-			desc:     desc,
-			instance: inst,
-			outlets:  outlets,
-			inlets:   make(map[string]Value, len(desc.TypeDef.Inlets)),
-		}
-		if s, ok := inst.(SourceNode); ok {
-			nr.sourceNode = s
-		}
-		if in, ok := inst.(InputNode); ok {
-			nr.inputNode = in
-		}
-		if fn, ok := inst.(FrameNode); ok {
-			nr.frameNode = fn
-		}
-		if desc.FrameBound && nr.frameNode == nil {
-			_ = nr.closeOnce()
-			cleanupConstructed()
-			return nil, fmt.Errorf("node %q (%s): FrameBound node does not implement FrameNode", id, ns.Type)
-		}
-
 		eng.nodes[id] = nr
 		constructed = append(constructed, nr)
 	}
 
-	eng.edges = make([]resolvedEdge, len(report.Edges))
-	eng.frameMailbox = make([]frameSlot, len(report.Edges))
+	eng.edges, eng.outgoingByOutlet, eng.reachableFrameNodes = buildEdgeTables(report, eng.nodes)
+	eng.frameMailbox = make([]frameSlot, len(eng.edges))
+
+	return eng, nil
+}
+
+func (e *Engine) constructNodeRuntime(id string, ns nodegraph.NodeSpec) (*nodeRuntime, error) {
+	desc, ok := e.cat.Lookup(ns.Type)
+	if !ok {
+		return nil, fmt.Errorf("node %q: %w: %s", id, nodegraph.ErrUnknownNodeType, ns.Type)
+	}
+
+	mergedParams := materializeDefaults(desc.TypeDef, ns.Params)
+	host := &nodeHost{
+		eng:     e,
+		nodeID:  id,
+		fetcher: newScopedHTTPFetcher(id, ns.Capabilities, e.opts.Policy),
+	}
+	inst, err := desc.Factory(NodeInit{
+		ID:           id,
+		Type:         ns.Type,
+		Params:       NewParams(mergedParams),
+		Capabilities: append([]nodegraph.Capability(nil), ns.Capabilities...),
+		Host:         host,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("node %q (%s): %w", id, ns.Type, err)
+	}
+	if inst == nil {
+		return nil, fmt.Errorf("node %q (%s): constructor returned nil Node", id, ns.Type)
+	}
+
+	outlets := make(map[string]nodegraph.DataType, len(desc.TypeDef.Outlets))
+	for _, od := range desc.TypeDef.Outlets {
+		outlets[od.Name] = od.Type
+	}
+
+	nr := &nodeRuntime{
+		id:       id,
+		desc:     desc,
+		instance: inst,
+		outlets:  outlets,
+		inlets:   make(map[string]Value, len(desc.TypeDef.Inlets)),
+	}
+	if s, ok := inst.(SourceNode); ok {
+		nr.sourceNode = s
+	}
+	if in, ok := inst.(InputNode); ok {
+		nr.inputNode = in
+	}
+	if fn, ok := inst.(FrameNode); ok {
+		nr.frameNode = fn
+	}
+	if desc.FrameBound && nr.frameNode == nil {
+		_ = nr.closeOnce()
+		return nil, fmt.Errorf("node %q (%s): FrameBound node does not implement FrameNode", id, ns.Type)
+	}
+	return nr, nil
+}
+
+func buildEdgeTables(
+	report *nodegraph.ValidationReport,
+	nodes map[string]*nodeRuntime,
+) ([]resolvedEdge, map[nodegraph.PortRef][]int, map[string]bool) {
+	edges := make([]resolvedEdge, len(report.Edges))
+	outgoing := make(map[nodegraph.PortRef][]int)
 	reachableFrameNodes := make(map[string]bool)
 	for i, er := range report.Edges {
-		targetNode := eng.nodes[er.Edge.To.Node]
+		targetNode := nodes[er.Edge.To.Node]
 		re := resolvedEdge{
 			index:         i,
 			from:          er.Edge.From,
@@ -367,15 +397,13 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 			kind:          er.EffectiveKind,
 			toHot:         targetNode.desc.IsInletHot(er.Edge.To.Port),
 		}
-		eng.edges[i] = re
-		eng.outgoingByOutlet[re.from] = append(eng.outgoingByOutlet[re.from], i)
+		edges[i] = re
+		outgoing[re.from] = append(outgoing[re.from], i)
 		if targetNode.desc.FrameBound && re.toHot {
 			reachableFrameNodes[targetNode.id] = true
 		}
 	}
-	eng.reachableFrameNodes = reachableFrameNodes
-
-	return eng, nil
+	return edges, outgoing, reachableFrameNodes
 }
 
 func materializeDefaults(td nodegraph.TypeDef, raw map[string]any) map[string]any {
@@ -393,7 +421,9 @@ func materializeDefaults(td nodegraph.TypeDef, raw map[string]any) map[string]an
 
 // Node returns the instantiated runtime Node for id, if present.
 func (e *Engine) Node(id string) (Node, bool) {
+	e.stateMu.RLock()
 	nr, ok := e.nodes[id]
+	e.stateMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
@@ -409,6 +439,7 @@ func (e *Engine) Stats() Stats {
 		ColdUpdates:    e.coldUpdatesCount.Load(),
 		FrameCoalesced: e.frameCoalescedCount.Load(),
 		SurfaceRenders: e.surfaceRendersCount.Load(),
+		Reloads:        e.reloadsCount.Load(),
 		Errors:         e.errorsCount.Load(),
 		FaultedNodes:   e.faultedNodesCount.Load(),
 	}
@@ -424,13 +455,6 @@ func (e *Engine) Stop() {
 // Inject synchronously emits val from (nodeID, outlet) into the running Engine
 // and waits until the resulting immediate signal/event wave finishes.
 func (e *Engine) Inject(ctx context.Context, nodeID, outlet string, val Value) error {
-	nr, ok := e.nodes[nodeID]
-	if !ok {
-		return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, nodeID)
-	}
-	if err := validateOutletEmission(nr, outlet, val); err != nil {
-		return err
-	}
 	resp := make(chan error, 1)
 	req := injectReq{
 		em:   asyncEmission{nodeID: nodeID, outlet: outlet, val: val},
@@ -497,37 +521,15 @@ func (e *Engine) Run(ctx context.Context) error {
 	tickCh := e.clock.Start(runCtx)
 
 	var sourceWG sync.WaitGroup
-	sourceCount := 0
-	sourcesDoneCh := make(chan struct{})
 	for _, id := range e.topoOrder {
-		nr := e.nodes[id]
-		if nr.sourceNode == nil {
-			continue
-		}
-		nr.sourceActive = true
-		sourceCount++
-		sourceWG.Add(1)
-		em := &asyncEmitter{eng: e, nr: nr}
-		go func(n *nodeRuntime, emitter Emitter) {
-			defer sourceWG.Done()
-			e.runSourceSupervised(runCtx, n, emitter)
-		}(nr, em)
-	}
-	if sourceCount > 0 {
-		go func() {
-			sourceWG.Wait()
-			close(sourcesDoneCh)
-		}()
-	} else {
-		close(sourcesDoneCh)
+		e.startSourceNode(runCtx, e.nodes[id], &sourceWG)
 	}
 
-	sourcesExited := sourceCount == 0
 	var loopErr error
 
 loop:
 	for {
-		if e.shouldAutoStop(sourcesExited) {
+		if e.shouldAutoStop(e.activeSources == 0) {
 			break loop
 		}
 
@@ -535,24 +537,21 @@ loop:
 		case <-runCtx.Done():
 			break loop
 
-		case <-sourcesDoneCh:
-			sourcesExited = true
-			sourcesDoneCh = nil
+		case <-e.sourceExitNotifyCh:
 			e.drainPendingAsync(runCtx)
-			if e.shouldAutoStop(sourcesExited) {
-				break loop
-			}
-
-		case ev := <-e.sourceExitCh:
-			e.handleSourceExit(ev)
 
 		case <-e.diagNotifyCh:
 			e.flushAsyncDiags()
 
 		case req := <-e.injectCh:
-			err := e.processEmissionWave(runCtx, req.em)
+			err := e.handleInject(runCtx, req.em)
 			e.flushAsyncDiags()
 			req.resp <- err
+
+		case req := <-e.reloadCh:
+			rep, err := e.handleReloadReq(runCtx, req, &sourceWG)
+			e.flushAsyncDiags()
+			req.resp <- reloadResp{report: rep, err: err}
 
 		case em := <-e.ingressCh:
 			_ = e.processEmissionWave(runCtx, em)
@@ -585,6 +584,34 @@ loop:
 		}
 	}
 	return loopErr
+}
+
+func (e *Engine) startSourceNode(runCtx context.Context, nr *nodeRuntime, sourceWG *sync.WaitGroup) {
+	if nr == nil || nr.sourceNode == nil || nr.faulted {
+		return
+	}
+	nodeCtx, nodeCancel := context.WithCancel(runCtx)
+	nr.sourceActive = true
+	nr.sourceCancel = nodeCancel
+	nr.sourceDone = make(chan struct{})
+	e.activeSources++
+	sourceWG.Add(1)
+	em := &asyncEmitter{eng: e, nr: nr, doneCh: nodeCtx.Done()}
+	go func(n *nodeRuntime, ctx context.Context, emitter Emitter) {
+		defer sourceWG.Done()
+		e.runSourceSupervised(ctx, n, emitter)
+	}(nr, nodeCtx, em)
+}
+
+func (e *Engine) handleInject(ctx context.Context, em asyncEmission) error {
+	nr, ok := e.nodes[em.nodeID]
+	if !ok {
+		return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, em.nodeID)
+	}
+	if err := validateOutletEmission(nr, em.outlet, em.val); err != nil {
+		return err
+	}
+	return e.processEmissionWave(ctx, em)
 }
 
 func (e *Engine) shouldAutoStop(sourcesExited bool) bool {
@@ -651,7 +678,7 @@ func (e *Engine) computeLiveSourceReachability() map[string]bool {
 }
 
 func (e *Engine) hasPendingFrameWork() bool {
-	if len(e.ingressCh) > 0 || len(e.sourceExitCh) > 0 {
+	if len(e.ingressCh) > 0 || e.hasPendingSourceExits() {
 		return true
 	}
 	for i := range e.frameMailbox {
@@ -680,16 +707,9 @@ func (e *Engine) drainPendingAsync(ctx context.Context) {
 			}
 		}
 	drainedIngress:
-		for {
-			select {
-			case ev := <-e.sourceExitCh:
-				e.handleSourceExit(ev)
-				progressed = true
-			default:
-				goto drainedExits
-			}
+		if e.flushSourceExits() {
+			progressed = true
 		}
-	drainedExits:
 		e.flushAsyncDiags()
 		if !progressed {
 			return
@@ -698,41 +718,77 @@ func (e *Engine) drainPendingAsync(ctx context.Context) {
 }
 
 func (e *Engine) drainExitsAndDiags() {
-	for {
-		select {
-		case ev := <-e.sourceExitCh:
-			e.handleSourceExit(ev)
-		default:
-			e.flushAsyncDiags()
-			return
-		}
+	e.flushSourceExits()
+	e.flushAsyncDiags()
+}
+
+func (e *Engine) enqueueSourceExit(ev sourceExitEvent) {
+	e.exitMu.Lock()
+	e.pendingExits = append(e.pendingExits, ev)
+	e.exitMu.Unlock()
+	select {
+	case e.sourceExitNotifyCh <- struct{}{}:
+	default:
 	}
 }
 
+func (e *Engine) hasPendingSourceExits() bool {
+	e.exitMu.Lock()
+	n := len(e.pendingExits)
+	e.exitMu.Unlock()
+	return n > 0
+}
+
+func (e *Engine) flushSourceExits() bool {
+	e.exitMu.Lock()
+	if len(e.pendingExits) == 0 {
+		e.exitMu.Unlock()
+		return false
+	}
+	batch := e.pendingExits
+	e.pendingExits = nil
+	e.exitMu.Unlock()
+
+	for _, ev := range batch {
+		e.handleSourceExit(ev)
+	}
+	return true
+}
+
 func (e *Engine) handleSourceExit(ev sourceExitEvent) {
-	nr := e.nodes[ev.nodeID]
-	if nr == nil {
+	src := ev.source
+	if src == nil {
 		return
 	}
-	nr.sourceActive = false
+	if src.sourceActive {
+		src.sourceActive = false
+		e.activeSources--
+	}
+	if src.retired || e.nodes[ev.nodeID] != src {
+		if ev.panicked {
+			e.errorsCount.Add(1)
+			e.emitDiagnostic(DiagFault, ev.nodeID, "retired source fatal fault during shutdown", ev.err)
+		}
+		return
+	}
 	if ev.err == nil || errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, ErrEngineStopped) {
 		return
 	}
-	if nr.faulted {
+	if src.faulted {
 		return
 	}
-	nr.faulted = true
-	closeErr := nr.closeOnce()
+	src.faulted = true
+	closeErr := src.closeOnce()
 	e.faultsCounterAdd()
 
 	msg := "source exited with error; node isolated"
 	if ev.panicked || errors.Is(ev.err, ErrFatalNode) {
 		msg = "source fatal fault; node isolated"
 	}
-	e.emitDiagnostic(DiagFault, nr.id, msg, ev.err)
+	e.emitDiagnostic(DiagFault, src.id, msg, ev.err)
 	if closeErr != nil {
 		e.errorsCount.Add(1)
-		e.emitDiagnostic(DiagError, nr.id, "Close failed during source isolation", closeErr)
+		e.emitDiagnostic(DiagError, src.id, "Close failed during source isolation", closeErr)
 	}
 }
 
@@ -746,16 +802,21 @@ func (e *Engine) runSourceSupervised(ctx context.Context, nr *nodeRuntime, out E
 			panicked = true
 			exitErr = fmt.Errorf("%w: source panic: %v", ErrFatalNode, r)
 		}
-		e.sourceExitCh <- sourceExitEvent{
+		e.enqueueSourceExit(sourceExitEvent{
 			nodeID:   nr.id,
+			source:   nr,
 			err:      exitErr,
 			panicked: panicked,
-		}
+		})
+		close(nr.sourceDone)
 	}()
 	exitErr = nr.sourceNode.Run(ctx, out)
 }
 
 func (e *Engine) processEmissionWave(ctx context.Context, root asyncEmission) error {
+	if root.source != nil && (root.source.retired || e.nodes[root.nodeID] != root.source) {
+		return nil
+	}
 	var signalQueue []signalDelivery
 	e.routeEmission(root, &signalQueue)
 	return e.drainSignalWave(ctx, &signalQueue)
@@ -999,8 +1060,9 @@ func (l *loopEmitter) Emit(_ context.Context, outlet string, val Value) error {
 }
 
 type asyncEmitter struct {
-	eng *Engine
-	nr  *nodeRuntime
+	eng    *Engine
+	nr     *nodeRuntime
+	doneCh <-chan struct{}
 }
 
 func (a *asyncEmitter) Emit(ctx context.Context, outlet string, val Value) error {
@@ -1011,10 +1073,13 @@ func (a *asyncEmitter) Emit(ctx context.Context, outlet string, val Value) error
 		nodeID: a.nr.id,
 		outlet: outlet,
 		val:    val,
+		source: a.nr,
 	}
 	select {
 	case a.eng.ingressCh <- msg:
 		return nil
+	case <-a.doneCh:
+		return context.Canceled
 	case <-a.eng.stopCh:
 		return ErrEngineStopped
 	case <-ctx.Done():

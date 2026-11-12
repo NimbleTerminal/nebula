@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn
+  WASM_PKGS: . ./nodes ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -83,6 +83,7 @@ tasks:
     vars:
       DURATION: '{{default "5s" .DURATION}}'
       TARGETS: >-
+        .:FuzzHotReload
         ./internal/nodegraph:FuzzParseYAML
         ./internal/nodegraph:FuzzParseJSON
         ./internal/nodegraph:FuzzParseDataType
@@ -105,6 +106,7 @@ tasks:
       - go build -mod=readonly -o bin/m2-hn-runtime{{.EXE}} ./examples/m2-hn-runtime
       - go build -mod=readonly -o bin/m3-fourth-node{{.EXE}} ./examples/m3-fourth-node
       - go build -mod=readonly -o bin/m4-wasm-hn{{.EXE}} ./examples/m4-wasm-hn
+      - go build -mod=readonly -o bin/m5-hot-reload{{.EXE}} ./examples/m5-hot-reload
 
   test:
     desc: Run the test suite under the race detector
@@ -174,3 +176,8 @@ tasks:
     desc: Run the Milestone 4 WASI-hosted Hacker News pipeline and parity example
     cmds:
       - go run ./examples/m4-wasm-hn
+
+  example-m5:
+    desc: Run the Milestone 5 live hot-reload rewiring example
+    cmds:
+      - go run ./examples/m5-hot-reload

@@ -4,6 +4,12 @@ All notable changes to `nebula` and `internal/nodegraph` are documented in this 
 
 ## [Unreleased]
 
+### Added (2026-11-12 — Milestone 5: Hot Reload)
+- `nebula`: live transactional graph hot reload via `Engine.Spec`, `Engine.Reload`, `Engine.ApplyEdits`, `ReloadReport`, and `Stats.Reloads` (`reload.go`, `engine.go`), rewiring running pipelines without restarting unaffected native Go or WASI WebAssembly nodes, preserving `SourceNode` goroutines, cold `InletState` latches, WASI linear memory, and untouched `kind: frame` mailbox slots while rolling back atomically on validation, capability, or constructor errors (`FuzzHotReload`).
+- `nebula`: `WatchSpecFile` and `WatchOptions` (`watch.go`) providing bounded SHA-256 file polling across atomic editor rename-saves with single-shot error reporting that keeps the running graph alive across broken saves.
+- `cmd/nebula`: `nebula run --watch` and `--watch-interval` flags for live spec reloading from disk.
+- `examples/m5-hot-reload`: runnable 5-phase live hot-reload demonstration (`hn-live-patch.yaml`) splicing `transform/filter@1` + `surface/log@1`, retuning `filter.keyword`, rejecting an ungranted capability edit transactionally, and unpatching back to the full feed while keeping `source/http@1`, `wasm/neomantra.hn-typesetter@1`, and `surface/nthtml@1` running without restart.
+
 ### Added (2026-11-12 — Milestone 4: WebAssembly Hosting)
 - `nebula`: `NodeHost`, `WASMCompiledModule`, `WASMInstance`, `WASMCallEnv`, `WASMModuleConfig`, and `NewWASMNodeDescriptor` (`wasm_host.go`), enabling `wasm/*` nodes in `BackendProfile()` with staged atomic outlet emission, `ErrFrameCopyForbidden` CPU `Frame` protection, lightweight `TextureHandle` pass-through, and `GOOS=js GOARCH=wasm` build compatibility (`wasm_js.go`).
 - `nebula`: `ExtismNodeHost` (`wasm_extism.go`, `!js`) backed by `github.com/extism/go-sdk v1.7.1` and `github.com/tetratelabs/wazero v1.12.0`, exposing `"nebula:host/v1"` (`read_inlet`, `write_outlet`, `get_param`, `log`, `fetch_http`), SHA-256 compiled-module caching, zero ambient WASI filesystem/env/stdio, blocked `extism:host/env.http_request` bypass, 64 MiB linear-memory ceiling, per-call preemption timeouts, and `ErrFatalNode` trap/panic/OOM fault isolation.
