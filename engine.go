@@ -101,6 +101,10 @@ type EngineOptions struct {
 
 	// TextureBridge optionally provides CPU<->GPU frame/texture conversions.
 	TextureBridge TextureBridge
+
+	// NodeHost optionally overrides DefaultNodeHost() for compiling and
+	// instantiating sandboxed WebAssembly (wasm/*) nodes.
+	NodeHost NodeHost
 }
 
 type resolvedEdge struct {
@@ -183,6 +187,7 @@ type Engine struct {
 	opts                EngineOptions
 	clock               Clock
 	output              io.Writer
+	wasmHost            NodeHost
 	nodes               map[string]*nodeRuntime
 	topoOrder           []string
 	edges               []resolvedEdge
@@ -255,12 +260,18 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		outWriter = wrapSyncWriter(opts.Output)
 	}
 
+	wasmHost := opts.NodeHost
+	if wasmHost == nil {
+		wasmHost = DefaultNodeHost()
+	}
+
 	eng := &Engine{
 		spec:             spec.Clone(),
 		report:           report,
 		opts:             opts,
 		clock:            clk,
 		output:           outWriter,
+		wasmHost:         wasmHost,
 		nodes:            make(map[string]*nodeRuntime, len(spec.Nodes)),
 		topoOrder:        append([]string(nil), report.TopologicalOrder...),
 		outgoingByOutlet: make(map[nodegraph.PortRef][]int),
@@ -1075,6 +1086,14 @@ func (e *Engine) flushAsyncDiags() {
 
 func (h *nodeHost) Logf(format string, args ...any) {
 	h.eng.enqueueAsyncDiagnostic(DiagInfo, h.nodeID, fmt.Sprintf(format, args...), nil)
+}
+
+func (h *nodeHost) LogLevel(level DiagnosticLevel, msg string) {
+	h.eng.enqueueAsyncDiagnostic(level, h.nodeID, msg, nil)
+}
+
+func (h *nodeHost) NodeHost() NodeHost {
+	return h.eng.wasmHost
 }
 
 type syncWriter struct {

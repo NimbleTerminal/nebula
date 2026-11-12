@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node
+  WASM_PKGS: . ./nodes ./internal/nodegraph ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -87,6 +87,7 @@ tasks:
         ./internal/nodegraph:FuzzParseJSON
         ./internal/nodegraph:FuzzParseDataType
         ./internal/nodegraph:FuzzParseTypeID
+        ./internal/wasmabi:FuzzDecodeWireValue
         ./nodes:FuzzHNTypesetter
         ./nodes:FuzzFilterTransform
     env:
@@ -103,6 +104,7 @@ tasks:
       - go build -mod=readonly -o bin/m1-hn-spec{{.EXE}} ./examples/m1-hn-spec
       - go build -mod=readonly -o bin/m2-hn-runtime{{.EXE}} ./examples/m2-hn-runtime
       - go build -mod=readonly -o bin/m3-fourth-node{{.EXE}} ./examples/m3-fourth-node
+      - go build -mod=readonly -o bin/m4-wasm-hn{{.EXE}} ./examples/m4-wasm-hn
 
   test:
     desc: Run the test suite under the race detector
@@ -122,6 +124,16 @@ tasks:
     cmds:
       - go build {{.WASM_PKGS}}
 
+  wasm-guests:
+    desc: Rebuild embedded WASI preview 1 guest modules (.wasm.gz)
+    cmds:
+      - go run ./internal/tools/buildwasm
+
+  wasm-guests-check:
+    desc: Verify embedded WASI preview 1 guest modules match reproducible build
+    cmds:
+      - go run ./internal/tools/buildwasm --check
+
   notices:
     desc: Regenerate THIRD_PARTY_NOTICES.md from the modules linked by cmd/nebula
     cmds:
@@ -135,11 +147,12 @@ tasks:
       - cmp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
   check:
-    desc: Vet, race tests, WASM compile gate, and dependency notices
+    desc: Vet, race tests, WASM compile gate, WASI guest reproducibility, and dependency notices
     cmds:
       - task: vet
       - task: test
       - task: wasm
+      - task: wasm-guests-check
       - task: notices-check
 
   example-m1:
@@ -156,3 +169,8 @@ tasks:
     desc: Run the Milestone 3 fourth-node filter and dual-surface preview example
     cmds:
       - go run ./examples/m3-fourth-node
+
+  example-m4:
+    desc: Run the Milestone 4 WASI-hosted Hacker News pipeline and parity example
+    cmds:
+      - go run ./examples/m4-wasm-hn

@@ -14,6 +14,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		TimerSourceDescriptor(),
 		FilterTransformDescriptor(),
 		HNTypesetterDescriptor(),
+		WASMHNTypesetterDescriptor(),
 		NTHTMLSurfaceDescriptor(),
 		ImageSurfaceDescriptor(),
 		LogSurfaceDescriptor(),

@@ -4,6 +4,13 @@ All notable changes to `nebula` and `internal/nodegraph` are documented in this 
 
 ## [Unreleased]
 
+### Added (2026-11-12 — Milestone 4: WebAssembly Hosting)
+- `nebula`: `NodeHost`, `WASMCompiledModule`, `WASMInstance`, `WASMCallEnv`, `WASMModuleConfig`, and `NewWASMNodeDescriptor` (`wasm_host.go`), enabling `wasm/*` nodes in `BackendProfile()` with staged atomic outlet emission, `ErrFrameCopyForbidden` CPU `Frame` protection, lightweight `TextureHandle` pass-through, and `GOOS=js GOARCH=wasm` build compatibility (`wasm_js.go`).
+- `nebula`: `ExtismNodeHost` (`wasm_extism.go`, `!js`) backed by `github.com/extism/go-sdk v1.7.1` and `github.com/tetratelabs/wazero v1.12.0`, exposing `"nebula:host/v1"` (`read_inlet`, `write_outlet`, `get_param`, `log`, `fetch_http`), SHA-256 compiled-module caching, zero ambient WASI filesystem/env/stdio, blocked `extism:host/env.http_request` bypass, 64 MiB linear-memory ceiling, per-call preemption timeouts, and `ErrFatalNode` trap/panic/OOM fault isolation.
+- `internal/wasmabi` & `internal/wasmguests`: bounded binary `WireValue` / HTTP / `FrameTick` codecs (`FuzzDecodeWireValue`), zero-`unsafe` Go WASI guest PDK (`internal/wasmguests/pdk`), reproducible WASI reactor builder (`internal/tools/buildwasm`, `task wasm-guests`, `task wasm-guests-check`), and shared stdlib HN typesetter (`internal/hntypeset`).
+- `nodes`: `wasm/neomantra.hn-typesetter@1` registered in `DefaultCatalog()` with byte-for-byte HTML/TTY parity against `transform/hn-typesetter@1`, plus `BenchmarkHNTypesetterNativeVsWASM` and `BenchmarkFullHNGraphWaveNativeVsWASM`.
+- `examples/m4-wasm-hn`: runnable WASI-hosted Hacker News pipeline (`hn-frontpage-wasm.yaml`), structural diff verification against Milestone 2, fail-closed capability gate check, and native-vs-WASM output parity check.
+
 ### Added (2026-11-11 — Milestone 3: The Fourth-Node Test)
 - `nodes`: `transform/filter@1` JSON array and story/hit envelope substring filter (hot `in` inlet, cold `keyword` inlet, nested `field` path lookup, `case_sensitive` / `invert` controls, byte-verbatim `json.RawMessage` splicing, and deterministic sorted envelope serialization) plus `FuzzFilterTransform`.
 - `nodes`: `surface/image@1` frame-bound terminal raster preview surface backed by `nimbleterminal.dev/ntpicture` (`v0.2.0`), rendering `frame<rgba8>` inputs via Kitty graphics where supported with truecolor half-block (`▄`) glyph fallback (`mode: auto | kitty | glyph | halfblock | discard`) and cold `columns` resize support.

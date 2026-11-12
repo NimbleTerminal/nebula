@@ -167,7 +167,7 @@ groups:
 	if code := run([]string{"catalog"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("catalog exit %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "transform/hn-typesetter@1") || !strings.Contains(out.String(), "[frame-bound]") {
+	if !strings.Contains(out.String(), "transform/hn-typesetter@1") || !strings.Contains(out.String(), "wasm/neomantra.hn-typesetter@1") || !strings.Contains(out.String(), "[frame-bound]") {
 		t.Fatalf("unexpected catalog output:\n%s", out.String())
 	}
 
@@ -228,7 +228,23 @@ edges:
 	if code := run([]string{"run", "--once", "--allow-private-net", "--cap", "net:127.0.0.1", runSpecPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("nebula run exit %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "CLI Run Story") {
-		t.Fatalf("expected rendered CLI Run Story in stdout:\n%s", out.String())
+	nativeOut := out.String()
+	if !strings.Contains(nativeOut, "CLI Run Story") {
+		t.Fatalf("expected rendered CLI Run Story in stdout:\n%s", nativeOut)
+	}
+
+	// Verify swapping transform/hn-typesetter@1 -> wasm/neomantra.hn-typesetter@1 produces identical output via CLI.
+	wasmRunSpecPath := filepath.Join(dir, "hn-run-wasm.yaml")
+	wasmRunSpec := strings.Replace(runSpec, "transform/hn-typesetter@1", "wasm/neomantra.hn-typesetter@1", 1)
+	if err := os.WriteFile(wasmRunSpecPath, []byte(wasmRunSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"run", "--once", "--allow-private-net", "--cap", "net:127.0.0.1", wasmRunSpecPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("nebula run wasm exit %d: %s", code, errBuf.String())
+	}
+	if out.String() != nativeOut {
+		t.Fatalf("WASM CLI output differed from native CLI output:\ngot:\n%s\nwant:\n%s", out.String(), nativeOut)
 	}
 }

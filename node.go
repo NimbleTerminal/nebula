@@ -260,6 +260,7 @@ type HostServices interface {
 	Output() io.Writer
 	NotifyRender(ev FrameRenderEvent)
 	Logf(format string, args ...any)
+	NodeHost() NodeHost
 }
 
 // NodeInit supplies construction-time configuration and host capabilities to a
