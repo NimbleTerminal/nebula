@@ -66,6 +66,9 @@ type Config struct {
 	Mode                editor.RenderMode
 	Layout              LayoutMode
 	GraphLayout         editor.LayoutOptions
+	OnPerfEvent         func(editor.PerfEvent)
+	ShowPerfHUD         bool
+	BenchDrag           BenchDragConfig
 	Width               int
 	Height              int
 	ShowInspector       bool
@@ -190,6 +193,7 @@ type Model struct {
 	lastReport     *nebula.ReloadReport
 	statusBanner   string
 	dirtyDisk      bool
+	bench          benchDragState
 	closed         bool
 }
 
@@ -241,12 +245,15 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 
 	picSession := ntpicture.NewTerminalSession(ntpicture.TerminalOptions{})
 	surfPic := ntpicture.New(ntpicture.Options{
-		Session:  picSession,
-		AutoMode: true,
-		StableID: true,
+		Session:     picSession,
+		AutoMode:    true,
+		StableID:    true,
+		RetireDelay: -1,
 		Render: ntpicture.Config{
-			Fit:        ntpicture.FitContain,
-			Background: color.NRGBA{R: 11, G: 15, B: 25, A: 255},
+			Transient:   true,
+			Fit:         ntpicture.FitContain,
+			Background:  color.NRGBA{R: 11, G: 15, B: 25, A: 255},
+			KittyFormat: ntpicture.KittyFormatZlib,
 		},
 	})
 
@@ -270,6 +277,8 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		Mode:           cfg.Mode,
 		Layout:         cfg.GraphLayout,
 		PictureSession: picSession,
+		OnPerfEvent:    cfg.OnPerfEvent,
+		ShowPerfHUD:    cfg.ShowPerfHUD,
 		Width:          cols / 2,
 		Height:         rows - 1,
 		ShowInspector:  cfg.ShowInspector,
@@ -462,6 +471,9 @@ func (m *Model) Init() tea.Cmd {
 	if m.surfacePic != nil {
 		cmds = append(cmds, m.surfacePic.Init())
 	}
+	if benchCmd := m.scheduleBenchStart(); benchCmd != nil {
+		cmds = append(cmds, benchCmd)
+	}
 	cmds = append(cmds, m.waitNextEngineEvent())
 	return tea.Batch(cmds...)
 }
@@ -478,6 +490,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch ev := msg.(type) {
+	case benchStartMsg:
+		cmds = append(cmds, m.handleBenchStart())
+		return m, tea.Batch(cmds...)
+
+	case benchStepMsg:
+		cmds = append(cmds, m.handleBenchStep(ev.step))
+		return m, tea.Batch(cmds...)
+
+	case benchFinishMsg:
+		edClose := m.editor.Close()
+		surfClose := m.surfacePic.Close()
+		m.cancelRun()
+		return m, tea.Sequence(tea.Batch(edClose, surfClose), tea.Quit)
+
 	case pumpTickMsg:
 		cmds = append(cmds, m.DrainEngineEvents(), m.waitNextEngineEvent())
 		return m, tea.Batch(cmds...)

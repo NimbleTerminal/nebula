@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/pflag"
@@ -312,6 +313,10 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	rowGap := fs.Float64("row-gap", editor.DefaultRowGap, "Vertical gap in world units between auto-layout sibling cards")
 	newName := fs.String("new", "", "Create a new spec with this graph name if <spec-file> does not exist")
 	showInspector := fs.Bool("inspector", true, "Open the right-hand node inspector panel")
+	perfHUD := fs.Bool("perf-hud", false, "Show live frame/raster/present timing badge on the vector canvas")
+	perfLogPath := fs.String("perf-log", "", "Write editor drag/raster/present JSONL telemetry and exit summary to file")
+	benchDragSteps := fs.Int("bench-drag", 0, "Run automated N-step node-drag benchmark and exit cleanly")
+	benchInterval := fs.Duration("bench-interval", 8*time.Millisecond, "Interval between synthetic drag motion events for --bench-drag")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -395,6 +400,26 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 	}
 
+	var (
+		perfFile *os.File
+		perfMu   sync.Mutex
+		perfHook func(editor.PerfEvent)
+	)
+	if strings.TrimSpace(*perfLogPath) != "" {
+		f, fErr := os.Create(filepath.Clean(*perfLogPath))
+		if fErr != nil {
+			fmt.Fprintf(stderr, "nebula edit: --perf-log: %v\n", fErr)
+			return 1
+		}
+		perfFile = f
+		enc := json.NewEncoder(perfFile)
+		perfHook = func(ev editor.PerfEvent) {
+			perfMu.Lock()
+			_ = enc.Encode(ev)
+			perfMu.Unlock()
+		}
+	}
+
 	st, err := studio.New(ctx, studio.Config{
 		InitialSpec: spec,
 		SpecPath:    specPath,
@@ -407,10 +432,16 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		Mode:                mode,
 		Layout:              layout,
 		GraphLayout:         graphLayout,
+		OnPerfEvent:         perfHook,
+		ShowPerfHUD:         *perfHUD,
+		BenchDrag:           studio.BenchDragConfig{Steps: *benchDragSteps, Interval: *benchInterval},
 		ShowInspector:       *showInspector,
 		AutoTriggerOnReload: true,
 	})
 	if err != nil {
+		if perfFile != nil {
+			_ = perfFile.Close()
+		}
 		fmt.Fprintf(stderr, "nebula edit: %v\n", err)
 		return 1
 	}
@@ -423,7 +454,20 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		tea.WithoutSignalHandler(),
 	)
 	_, progErr := prog.Run()
+	perfSummary := st.Editor().PerfStats()
 	shutErr := st.Shutdown()
+	if perfFile != nil {
+		perfMu.Lock()
+		_ = json.NewEncoder(perfFile).Encode(struct {
+			Kind  string           `json:"kind"`
+			Stats editor.PerfStats `json:"stats"`
+		}{
+			Kind:  "summary",
+			Stats: perfSummary,
+		})
+		perfMu.Unlock()
+		_ = perfFile.Close()
+	}
 	if progErr != nil {
 		fmt.Fprintf(stderr, "nebula edit: %v\n", progErr)
 		return 1

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
+	"golang.org/x/image/vector"
 	"nimbleterminal.dev/ntfonts"
 
 	"nimbleterminal.dev/nebula/internal/nodegraph"
@@ -83,6 +84,178 @@ func withFontFace(px int, bold bool, fn func(face font.Face)) {
 	fn(face)
 }
 
+type pathOp struct {
+	x, y float32
+	move bool
+}
+
+// boundedScanner implements rasterx.Scanner by buffering path vertices and
+// rasterizing/compositing ONLY the tight integer bounding rectangle of each
+// shape into dst. Standard rasterx.ScannerGV resets and sweeps the entire
+// viewport buffer on every single Draw()/Clear() call, which costs hundreds of
+// milliseconds per frame on Retina canvases with ~90 shapes.
+type boundedScanner struct {
+	r       vector.Rasterizer
+	dst     *image.RGBA
+	clip    image.Rectangle
+	uniform image.Uniform
+	src     image.Image
+	ops     []pathOp
+	minX    fixed.Int26_6
+	minY    fixed.Int26_6
+	maxX    fixed.Int26_6
+	maxY    fixed.Int26_6
+}
+
+func (s *boundedScanner) resetTarget(dst *image.RGBA) {
+	s.dst = dst
+	s.clip = image.Rectangle{}
+	s.uniform.C = color.RGBA{A: 255}
+	s.src = &s.uniform
+	s.Clear()
+}
+
+func (s *boundedScanner) recordBounds(a fixed.Point26_6) {
+	if a.X < s.minX {
+		s.minX = a.X
+	}
+	if a.X > s.maxX {
+		s.maxX = a.X
+	}
+	if a.Y < s.minY {
+		s.minY = a.Y
+	}
+	if a.Y > s.maxY {
+		s.maxY = a.Y
+	}
+}
+
+func (s *boundedScanner) Start(a fixed.Point26_6) {
+	s.recordBounds(a)
+	s.ops = append(s.ops, pathOp{x: float32(a.X) / 64.0, y: float32(a.Y) / 64.0, move: true})
+}
+
+func (s *boundedScanner) Line(b fixed.Point26_6) {
+	s.recordBounds(b)
+	s.ops = append(s.ops, pathOp{x: float32(b.X) / 64.0, y: float32(b.Y) / 64.0, move: false})
+}
+
+func (s *boundedScanner) Draw() {
+	if len(s.ops) == 0 || s.dst == nil || s.minX > s.maxX || s.minY > s.maxY {
+		return
+	}
+	x0 := int(s.minX>>6) - 1
+	y0 := int(s.minY>>6) - 1
+	x1 := int((s.maxX+63)>>6) + 1
+	y1 := int((s.maxY+63)>>6) + 1
+	bbox := image.Rect(x0, y0, x1, y1).Intersect(s.dst.Bounds())
+	if !s.clip.Empty() {
+		bbox = bbox.Intersect(s.clip)
+	}
+	if bbox.Empty() {
+		return
+	}
+
+	s.r.Reset(bbox.Dx(), bbox.Dy())
+	s.r.DrawOp = draw.Over
+	ox := float32(bbox.Min.X)
+	oy := float32(bbox.Min.Y)
+	for _, op := range s.ops {
+		if op.move {
+			s.r.MoveTo(op.x-ox, op.y-oy)
+		} else {
+			s.r.LineTo(op.x-ox, op.y-oy)
+		}
+	}
+	s.r.Draw(s.dst, bbox, s.src, bbox.Min)
+}
+
+func (s *boundedScanner) GetPathExtent() fixed.Rectangle26_6 {
+	return fixed.Rectangle26_6{
+		Min: fixed.Point26_6{X: s.minX, Y: s.minY},
+		Max: fixed.Point26_6{X: s.maxX, Y: s.maxY},
+	}
+}
+
+func (s *boundedScanner) SetBounds(_, _ int) {
+	s.Clear()
+}
+
+func (s *boundedScanner) SetColor(clr any) {
+	switch c := clr.(type) {
+	case color.Color:
+		s.uniform.C = c
+		s.src = &s.uniform
+	case rasterx.ColorFunc:
+		s.src = colorFuncImg(c)
+	}
+}
+
+type colorFuncImg rasterx.ColorFunc
+
+func (f colorFuncImg) ColorModel() color.Model { return color.RGBAModel }
+func (f colorFuncImg) Bounds() image.Rectangle { return image.Rect(-1e9, -1e9, 1e9, 1e9) }
+func (f colorFuncImg) At(x, y int) color.Color { return f(x, y) }
+
+func (s *boundedScanner) SetWinding(_ bool) {}
+
+func (s *boundedScanner) SetClip(rect image.Rectangle) {
+	s.clip = rect
+}
+
+func (s *boundedScanner) Clear() {
+	s.ops = s.ops[:0]
+	const mxfi = fixed.Int26_6(math.MaxInt32)
+	s.minX, s.minY = mxfi, mxfi
+	s.maxX, s.maxY = -mxfi, -mxfi
+}
+
+type vectorRenderCtx struct {
+	scanner boundedScanner
+	filler  *rasterx.Filler
+	dasher  *rasterx.Dasher
+}
+
+var vectorCtxPool = sync.Pool{
+	New: func() any {
+		ctx := &vectorRenderCtx{
+			scanner: boundedScanner{ops: make([]pathOp, 0, 256)},
+		}
+		ctx.filler = rasterx.NewFiller(64, 64, &ctx.scanner)
+		ctx.dasher = rasterx.NewDasher(64, 64, &ctx.scanner)
+		return ctx
+	},
+}
+
+func fillSolidRGBA(dst *image.RGBA, c color.NRGBA) {
+	pix := dst.Pix
+	if len(pix) < 4 {
+		return
+	}
+	wBytes := dst.Bounds().Dx() * 4
+	if wBytes <= 0 {
+		return
+	}
+	// Seed first pixel and exponentially double across row 0, then across rows.
+	pix[0], pix[1], pix[2], pix[3] = c.R, c.G, c.B, c.A
+	for filled := 4; filled < wBytes; filled *= 2 {
+		copy(pix[filled:wBytes], pix[:filled])
+	}
+	h := dst.Bounds().Dy()
+	if dst.Stride == wBytes {
+		total := wBytes * h
+		for filled := wBytes; filled < total; filled *= 2 {
+			copy(pix[filled:total], pix[:filled])
+		}
+		return
+	}
+	row0 := pix[:wBytes]
+	for y := 1; y < h; y++ {
+		off := y * dst.Stride
+		copy(pix[off:off+wBytes], row0)
+	}
+}
+
 // RenderSceneVector renders sc through cam into a fresh *image.RGBA of size
 // (widthPx, heightPx) using pure-Go anti-aliased vector geometry and embedded
 // NimbleTerminal fonts.
@@ -92,16 +265,23 @@ func RenderSceneVector(sc *Scene, cam Camera, widthPx, heightPx int, theme Theme
 	cam = cam.normalized()
 
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: theme.CanvasBG}, image.Point{}, draw.Src)
+	fillSolidRGBA(dst, theme.CanvasBG)
 
 	drawVectorGrid(dst, cam, w, h, theme)
 	if sc == nil {
 		return dst
 	}
 
-	scanner := rasterx.NewScannerGV(w, h, dst, dst.Bounds())
-	filler := rasterx.NewFiller(w, h, scanner)
-	dasher := rasterx.NewDasher(w, h, scanner)
+	vctx := vectorCtxPool.Get().(*vectorRenderCtx)
+	vctx.scanner.resetTarget(dst)
+	filler := vctx.filler
+	dasher := vctx.dasher
+	defer func() {
+		vctx.scanner.dst = nil
+		filler.Clear()
+		dasher.Clear()
+		vectorCtxPool.Put(vctx)
+	}()
 
 	// 1. Groups (drawn behind wires and nodes).
 	for _, gb := range sc.Groups {

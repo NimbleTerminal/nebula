@@ -187,6 +187,18 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 	case "g":
 		return m.ToggleKittyMode()
 
+	case "P":
+		m.SetShowPerfHUD(!m.ShowPerfHUD())
+		if m.ShowPerfHUD() {
+			m.statusMsg = "Perf HUD enabled"
+		} else {
+			m.statusMsg = "Perf HUD hidden"
+		}
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+
 	case "G", "ctrl+g":
 		_, cmd, _ := m.GroupSelectedNodes("")
 		return cmd

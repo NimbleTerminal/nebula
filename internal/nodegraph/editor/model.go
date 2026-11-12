@@ -52,6 +52,8 @@ type Options struct {
 	Layout         LayoutOptions
 	PictureSession *ntpicture.TerminalSession
 	Commit         CommitFunc
+	OnPerfEvent    func(PerfEvent)
+	ShowPerfHUD    bool
 	Width          int
 	Height         int
 	ShowInspector  bool
@@ -149,6 +151,12 @@ type Model struct {
 	vectorDirty         bool
 	vectorTickScheduled bool
 
+	onPerfEvent      func(PerfEvent)
+	showPerfHUD      bool
+	perf             PerfStats
+	genSubmittedAt   map[uint64]time.Time
+	lastPresentedGen uint64
+
 	sel  Selection
 	drag dragState
 
@@ -224,30 +232,36 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 	}
 
 	pic := ntpicture.New(ntpicture.Options{
-		Session:  opts.PictureSession,
-		AutoMode: true,
-		StableID: true,
+		Session:     opts.PictureSession,
+		AutoMode:    true,
+		StableID:    true,
+		RetireDelay: -1,
 		Render: ntpicture.Config{
-			Fit:        ntpicture.FitContain,
-			Background: theme.CanvasBG,
+			Transient:   true,
+			Fit:         ntpicture.FitContain,
+			Background:  theme.CanvasBG,
+			KittyFormat: ntpicture.KittyFormatZlib,
 		},
 	})
 
 	m := &Model{
-		spec:          spec,
-		committedSpec: spec.Clone(),
-		registry:      reg,
-		profile:       opts.BackendProfile,
-		commitFn:      opts.Commit,
-		theme:         theme,
-		layoutOpts:    opts.Layout.normalized(),
-		mode:          opts.Mode,
-		cam:           DefaultCamera(),
-		cols:          cols,
-		rows:          rows,
-		showInspector: opts.ShowInspector,
-		pic:           pic,
-		vectorDirty:   true,
+		spec:           spec,
+		committedSpec:  spec.Clone(),
+		registry:       reg,
+		profile:        opts.BackendProfile,
+		commitFn:       opts.Commit,
+		onPerfEvent:    opts.OnPerfEvent,
+		showPerfHUD:    opts.ShowPerfHUD,
+		genSubmittedAt: make(map[uint64]time.Time, 16),
+		theme:          theme,
+		layoutOpts:     opts.Layout.normalized(),
+		mode:           opts.Mode,
+		cam:            DefaultCamera(),
+		cols:           cols,
+		rows:           rows,
+		showInspector:  opts.ShowInspector,
+		pic:            pic,
+		vectorDirty:    true,
 	}
 
 	// Seed UI coordinates if none of the nodes have explicit coordinates yet.
@@ -903,9 +917,59 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 
 	coalesceVector := false
 	switch ev := msg.(type) {
+	case ntpicture.PresentedMsg:
+		if m.pic != nil && ev.Owner == m.pic {
+			now := time.Now()
+			m.perf.FramesPresented++
+			var superseded uint64
+			if ev.Generation > m.lastPresentedGen+1 {
+				superseded = ev.Generation - m.lastPresentedGen - 1
+				m.perf.FramesSuperseded += superseded
+			}
+			m.lastPresentedGen = ev.Generation
+			var lat time.Duration
+			if tSub, ok := m.genSubmittedAt[ev.Generation]; ok {
+				lat = now.Sub(tSub)
+				m.perf.LastPresentLatency = lat
+				if lat > m.perf.MaxPresentLatency {
+					m.perf.MaxPresentLatency = lat
+				}
+				m.perf.TotalPresent += lat
+			}
+			for g := range m.genSubmittedAt {
+				if g <= ev.Generation {
+					delete(m.genSubmittedAt, g)
+				}
+			}
+			st := m.pic.Status()
+			backend := "glyph"
+			if m.pic.Mode() == ntpicture.PictureKitty {
+				backend = "kitty"
+			}
+			m.emitPerfEvent(PerfEvent{
+				Kind:             "picture_present",
+				Timestamp:        now,
+				DragKind:         m.drag.kind.String(),
+				Backend:          backend,
+				KittyFormat:      fmt.Sprint(st.Format),
+				KittyMedium:      fmt.Sprint(st.Medium),
+				PixelW:           m.perf.LastPixelW,
+				PixelH:           m.perf.LastPixelH,
+				Generation:       ev.Generation,
+				Presented:        st.Presented,
+				SupersededFrames: superseded,
+				PresentLatencyUS: lat.Microseconds(),
+			})
+		}
+
 	case vectorRefreshTickMsg:
 		m.vectorTickScheduled = false
 		if m.mode == RenderVector && m.vectorDirty {
+			if m.pic != nil && m.pic.Status().Busy && m.lastPresentedGen > 0 {
+				// Leave m.vectorDirty set; ntpicture.PresentedMsg will flush the
+				// latest frame as soon as the in-flight frame commits!
+				return m, tea.Batch(cmds...)
+			}
 			cmds = append(cmds, m.refreshVectorPicture())
 		}
 		return m, tea.Batch(cmds...)
@@ -947,10 +1011,13 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 	}
 
 	if m.mode == RenderVector && m.vectorDirty {
-		if coalesceVector {
+		if coalesceVector || m.vectorTickScheduled {
 			if cmd := m.scheduleVectorRefresh(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+		} else if m.pic != nil && m.pic.Status().Busy && m.lastPresentedGen > 0 {
+			// Backpressure: never cancel an in-flight ntpicture job mid-encode;
+			// PresentedMsg / ErrorMsg will immediately flush the newest state.
 		} else {
 			cmds = append(cmds, m.refreshVectorPicture())
 		}
@@ -1056,19 +1123,72 @@ func (m *Model) refreshVectorPicture() tea.Cmd {
 	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
 
 	backendTag := "GLYPH"
+	backendLower := "glyph"
 	if m.pic.Mode() == ntpicture.PictureKitty {
 		backendTag = "KITTY"
+		backendLower = "kitty"
 	}
-	hud := fmt.Sprintf("VECTOR·%s  %d%%  (%d,%d)  %dn %de",
+	hud := fmt.Sprintf("VECTOR·%s  %d%%  (%d,%d)  %dn %de%s",
 		backendTag,
 		int(math.Round(m.cam.Zoom*100)),
 		int(math.Round(m.cam.PanX)),
 		int(math.Round(m.cam.PanY)),
 		len(m.spec.Nodes),
 		len(m.spec.Edges),
+		m.formatPerfHUDSuffix(),
 	)
+
+	preStatus := m.pic.Status()
+	busyBefore := preStatus.Busy
+
+	tRaster := time.Now()
 	img := RenderSceneVector(m.scene, m.cam, pxW, pxH, m.theme, hud)
-	return tea.Batch(szCmd, m.pic.SetImageImmutable(img))
+	rasterDur := time.Since(tRaster)
+
+	m.perf.VectorRasters++
+	m.perf.LastPixelW = pxW
+	m.perf.LastPixelH = pxH
+	m.perf.LastVectorRaster = rasterDur
+	if rasterDur > m.perf.MaxVectorRaster {
+		m.perf.MaxVectorRaster = rasterDur
+	}
+	m.perf.TotalVectorRaster += rasterDur
+
+	tSub := time.Now()
+	imgCmd := m.pic.SetImageImmutable(img)
+	postStatus := m.pic.Status()
+	m.perf.FramesSubmitted++
+	if busyBefore {
+		m.perf.SubmittedWhileBusy++
+	}
+	if m.genSubmittedAt == nil {
+		m.genSubmittedAt = make(map[uint64]time.Time, 16)
+	}
+	if len(m.genSubmittedAt) > 64 {
+		for g := range m.genSubmittedAt {
+			if g+32 < postStatus.Generation {
+				delete(m.genSubmittedAt, g)
+			}
+		}
+	}
+	m.genSubmittedAt[postStatus.Generation] = tSub
+
+	m.emitPerfEvent(PerfEvent{
+		Kind:              "vector_submit",
+		Timestamp:         tSub,
+		DragKind:          m.drag.kind.String(),
+		Backend:           backendLower,
+		KittyFormat:       fmt.Sprint(postStatus.Format),
+		KittyMedium:       fmt.Sprint(postStatus.Medium),
+		PixelW:            pxW,
+		PixelH:            pxH,
+		Generation:        postStatus.Generation,
+		Presented:         postStatus.Presented,
+		PictureBusyBefore: busyBefore,
+		VectorRasterUS:    rasterDur.Microseconds(),
+	})
+
+	return tea.Batch(szCmd, imgCmd)
 }
 
 func (m *Model) renderCanvasArea(cols, rows int) string {
@@ -1092,6 +1212,7 @@ func (m *Model) renderCanvasArea(cols, rows int) string {
 }
 
 func (m *Model) rebuildScene() {
+	t0 := time.Now()
 	var preview *WireDragPreview
 	if m.drag.kind == dragWire && m.drag.wire.Active {
 		preview = &m.drag.wire
@@ -1120,6 +1241,13 @@ func (m *Model) rebuildScene() {
 			HoverIdx:   m.ctxMenu.hoverIdx,
 		}
 	}
+	dur := time.Since(t0)
+	m.perf.SceneRebuilds++
+	m.perf.LastSceneBuild = dur
+	if dur > m.perf.MaxSceneBuild {
+		m.perf.MaxSceneBuild = dur
+	}
+	m.perf.TotalSceneBuild += dur
 }
 
 func (m *Model) fitCameraInitial() {
@@ -1669,6 +1797,12 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		dy := (screenPt.Y - m.drag.startScreenY) / m.cam.normalized().Zoom
 		m.cam.PanX = m.drag.startPanX - dx
 		m.cam.PanY = m.drag.startPanY - dy
+		m.perf.DragMoves++
+		m.emitPerfEvent(PerfEvent{
+			Kind:      "drag_move",
+			Timestamp: time.Now(),
+			DragKind:  m.drag.kind.String(),
+		})
 		m.vectorDirty = true
 
 	case dragMarquee:
@@ -1690,6 +1824,13 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		slices.Sort(selected)
 		m.sel = Selection{Nodes: selected}
 		m.rebuildScene()
+		m.perf.DragMoves++
+		m.emitPerfEvent(PerfEvent{
+			Kind:         "drag_move",
+			Timestamp:    time.Now(),
+			DragKind:     m.drag.kind.String(),
+			SceneBuildUS: m.perf.LastSceneBuild.Microseconds(),
+		})
 		m.vectorDirty = true
 
 	case dragNodes:
@@ -1709,9 +1850,25 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 			orig := m.drag.nodeOrigins[id]
 			ops = append(ops, nodegraph.MoveNode(id, orig.X+dx, orig.Y+dy))
 		}
-		if preview, err := nodegraph.ApplyEdits(m.drag.baseSnapshot, ops...); err == nil {
+		tEdit := time.Now()
+		preview, err := nodegraph.ApplyEdits(m.drag.baseSnapshot, ops...)
+		editDur := time.Since(tEdit)
+		if err == nil {
+			m.perf.DragMoves++
+			m.perf.LastApplyEdits = editDur
+			if editDur > m.perf.MaxApplyEdits {
+				m.perf.MaxApplyEdits = editDur
+			}
+			m.perf.TotalApplyEdits += editDur
 			m.spec = preview
 			m.rebuildScene()
+			m.emitPerfEvent(PerfEvent{
+				Kind:         "drag_move",
+				Timestamp:    time.Now(),
+				DragKind:     m.drag.kind.String(),
+				ApplyEditsUS: editDur.Microseconds(),
+				SceneBuildUS: m.perf.LastSceneBuild.Microseconds(),
+			})
 			m.vectorDirty = true
 		}
 
@@ -1740,9 +1897,25 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 			gCopy.UI = &uiCopy
 			ops = append(ops, nodegraph.PutGroup(m.drag.groupID, gCopy))
 		}
-		if preview, err := nodegraph.ApplyEdits(m.drag.baseSnapshot, ops...); err == nil {
+		tEdit := time.Now()
+		preview, err := nodegraph.ApplyEdits(m.drag.baseSnapshot, ops...)
+		editDur := time.Since(tEdit)
+		if err == nil {
+			m.perf.DragMoves++
+			m.perf.LastApplyEdits = editDur
+			if editDur > m.perf.MaxApplyEdits {
+				m.perf.MaxApplyEdits = editDur
+			}
+			m.perf.TotalApplyEdits += editDur
 			m.spec = preview
 			m.rebuildScene()
+			m.emitPerfEvent(PerfEvent{
+				Kind:         "drag_move",
+				Timestamp:    time.Now(),
+				DragKind:     m.drag.kind.String(),
+				ApplyEditsUS: editDur.Microseconds(),
+				SceneBuildUS: m.perf.LastSceneBuild.Microseconds(),
+			})
 			m.vectorDirty = true
 		}
 
@@ -1750,6 +1923,13 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		m.drag.moved = true
 		m.drag.wire.CursorPos = worldPt
 		m.rebuildScene()
+		m.perf.DragMoves++
+		m.emitPerfEvent(PerfEvent{
+			Kind:         "drag_move",
+			Timestamp:    time.Now(),
+			DragKind:     m.drag.kind.String(),
+			SceneBuildUS: m.perf.LastSceneBuild.Microseconds(),
+		})
 		if m.scene.DragPreview != nil && m.scene.DragPreview.SnapTarget != nil {
 			t := m.scene.DragPreview.SnapTarget
 			m.hoverText = fmt.Sprintf("Drop to connect -> %s.%s (%s · compatible)", t.NodeID, t.Name, t.Type)
