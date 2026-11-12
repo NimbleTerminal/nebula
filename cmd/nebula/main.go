@@ -307,6 +307,9 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
 	modeStr := fs.String("mode", "vector", "Canvas render mode: vector (Kitty/half-block) or grid (GraphemeGrid)")
 	layoutStr := fs.String("layout", "split", "Initial studio layout: split, graph, or output")
+	dirStr := fs.String("direction", "lr", "Auto-layout flow direction: lr (left-to-right) or tb (top-to-bottom)")
+	colGap := fs.Float64("col-gap", editor.DefaultColumnGap, "Horizontal gap in world units between auto-layout columns")
+	rowGap := fs.Float64("row-gap", editor.DefaultRowGap, "Vertical gap in world units between auto-layout sibling cards")
 	newName := fs.String("new", "", "Create a new spec with this graph name if <spec-file> does not exist")
 	showInspector := fs.Bool("inspector", true, "Open the right-hand node inspector panel")
 	if err := fs.Parse(args); err != nil {
@@ -338,6 +341,19 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		layout = studio.LayoutOutputFull
 	default:
 		fmt.Fprintf(stderr, "nebula edit: invalid --layout %q (expected split, graph, or output)\n", *layoutStr)
+		return 2
+	}
+
+	graphLayout := editor.DefaultLayoutOptions()
+	graphLayout.ColumnGap = *colGap
+	graphLayout.RowGap = *rowGap
+	switch strings.ToLower(strings.TrimSpace(*dirStr)) {
+	case "lr", "left-to-right", "horizontal":
+		graphLayout.Direction = editor.LayoutLeftToRight
+	case "tb", "top-to-bottom", "vertical":
+		graphLayout.Direction = editor.LayoutTopToBottom
+	default:
+		fmt.Fprintf(stderr, "nebula edit: invalid --direction %q (expected lr or tb)\n", *dirStr)
 		return 2
 	}
 
@@ -390,6 +406,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		Clock:               clk,
 		Mode:                mode,
 		Layout:              layout,
+		GraphLayout:         graphLayout,
 		ShowInspector:       *showInspector,
 		AutoTriggerOnReload: true,
 	})

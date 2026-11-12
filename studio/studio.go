@@ -65,6 +65,7 @@ type Config struct {
 	NodeHost            nebula.NodeHost
 	Mode                editor.RenderMode
 	Layout              LayoutMode
+	GraphLayout         editor.LayoutOptions
 	Width               int
 	Height              int
 	ShowInspector       bool
@@ -176,10 +177,8 @@ type Model struct {
 	layout           LayoutMode
 	customRightCols  int
 	draggingDivider  bool
-	hoverDivider     bool
 	lastDividerClick time.Time
 	topButtons       []topBarButton
-	hoverTopBtn      string
 	focusRightPane   bool
 	scrollY          int
 
@@ -269,6 +268,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 	ed := editor.New(eng.Spec(), cat.Registry(), editor.Options{
 		BackendProfile: *nebula.BackendProfile(),
 		Mode:           cfg.Mode,
+		Layout:         cfg.GraphLayout,
 		PictureSession: picSession,
 		Width:          cols / 2,
 		Height:         rows - 1,
@@ -575,7 +575,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseMotionMsg:
 		mev := ev.Mouse()
-		mx, my := mev.X, mev.Y
+		mx := mev.X
 		if m.draggingDivider {
 			if m.layout == LayoutSplit && m.cols >= 76 {
 				newRight := m.cols - mx - 1
@@ -587,22 +587,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		// Track top-bar button & split-divider hover states.
-		newHoverBtn := ""
-		if my == 0 {
-			if len(m.topButtons) == 0 {
-				_ = m.renderStudioBar(m.cols)
-			}
-			for _, btn := range m.topButtons {
-				if mx >= btn.startCol && mx < btn.endCol {
-					newHoverBtn = btn.id
-					break
-				}
-			}
-		}
-		m.hoverTopBtn = newHoverBtn
-		leftW, _ := m.paneWidths()
-		m.hoverDivider = m.layout == LayoutSplit && my >= 1 && mx == leftW
 
 	case tea.MouseReleaseMsg:
 		if m.draggingDivider {
@@ -721,7 +705,7 @@ func (m *Model) View() tea.View {
 	switch {
 	case leftW > 0 && rightW > 0:
 		leftView := m.editor.View()
-		divider := renderVerticalDivider(bodyH, m.focusRightPane || m.hoverDivider || m.draggingDivider)
+		divider := renderVerticalDivider(bodyH, m.focusRightPane || m.draggingDivider)
 		rightView := m.renderOutputPane(rightW, bodyH)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, leftView, divider, rightView)
 	case leftW > 0:
@@ -732,7 +716,7 @@ func (m *Model) View() tea.View {
 
 	v := tea.NewView(topBar + "\n" + body)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeAllMotion
+	v.MouseMode = tea.MouseModeCellMotion
 	return v
 }
 
@@ -774,11 +758,7 @@ func (m *Model) renderStudioBar(width int) string {
 		bg := "#1E293B"
 		fg := "#CBD5E1"
 		bold := false
-		if m.hoverTopBtn == p.id {
-			bg = "#0284C7"
-			fg = "#F8FAFC"
-			bold = true
-		} else if p.active {
+		if p.active {
 			bg = "#334155"
 			fg = "#38BDF8"
 			bold = true

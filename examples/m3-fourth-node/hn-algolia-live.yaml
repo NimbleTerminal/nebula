@@ -7,19 +7,19 @@ nodes:
     params:
       field: title
       keyword: ""
-    ui: {x: 240, y: 120}
+    ui: {x: 376, y: 158}
   hn:
     type: source/http@1
     capabilities: ['net:hn.algolia.com']
     params:
       poll: 60s
       url: https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30
-    ui: {x: 40, y: 120}
+    ui: {x: 56, y: 158}
   matched_log:
     type: surface/log@1
     params:
       prefix: frontpage_matches
-    ui: {x: 460, y: 20}
+    ui: {x: 696, y: 256}
   preview:
     type: surface/image@1
     params:
@@ -27,25 +27,25 @@ nodes:
       max_rows: 24
       mode: auto
       title: Live HN Raster Thumbnail
-    ui: {x: 920, y: 240}
+    ui: {x: 1336, y: 242}
   raster:
     type: surface/nthtml@1
     params:
       mode: raster
       width: 560
-    ui: {x: 680, y: 240}
+    ui: {x: 1016, y: 242}
   typeset:
     type: transform/hn-typesetter@1
     params:
       limit: 12
       title: Hacker News — Live Front Page
-    ui: {x: 460, y: 120}
+    ui: {x: 696, y: 78}
   view:
     type: surface/nthtml@1
     params:
       columns: 88
       mode: tty
-    ui: {x: 680, y: 80}
+    ui: {x: 1016, y: 64}
 edges:
   - from: filter.count
     to: matched_log.in

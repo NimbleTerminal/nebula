@@ -5,6 +5,8 @@ package editor
 
 import (
 	"errors"
+	"image/color"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -683,6 +685,66 @@ func TestEditorRichMouseInteractions(t *testing.T) {
 	if ed.inspectorRow <= rowBefore {
 		t.Fatalf("expected MouseWheelDown over Inspector to advance inspectorRow (%d -> %d)", rowBefore, ed.inspectorRow)
 	}
+
+	// 8. Vector drag motion coalescing: 25 rapid drag-motion events schedule only 1 frame tick instead of 25 synchronous rasterizations!
+	_ = ed.SetMode(RenderVector)
+	ed.Update(tea.MouseClickMsg{X: 10, Y: 10, Button: tea.MouseMiddle})
+	scheduledCount := 0
+	for step := 1; step <= 25; step++ {
+		_, cmd := ed.Update(tea.MouseMotionMsg{X: 10 + step, Y: 10, Button: tea.MouseMiddle})
+		if cmd != nil {
+			scheduledCount++
+		}
+	}
+	if scheduledCount != 1 || !ed.vectorTickScheduled || !ed.vectorDirty {
+		t.Fatalf("expected 25 rapid vector drag motions to schedule exactly 1 tick (got %d, scheduled=%v, dirty=%v)",
+			scheduledCount, ed.vectorTickScheduled, ed.vectorDirty)
+	}
+	_, _ = ed.Update(vectorRefreshTickMsg{})
+	if ed.vectorDirty || ed.vectorTickScheduled {
+		t.Fatalf("expected vectorRefreshTickMsg to perform single coalesced raster pass (dirty=%v, scheduled=%v)",
+			ed.vectorDirty, ed.vectorTickScheduled)
+	}
+	ed.Update(tea.MouseReleaseMsg{X: 35, Y: 10, Button: tea.MouseMiddle})
+
+	// 9. Custom LayoutOptions: configurable ColumnGap / RowGap / Direction with zero card overlaps!
+	ed.SetLayoutOptions(LayoutOptions{
+		Direction: LayoutLeftToRight,
+		ColumnGap: 180,
+		RowGap:    80,
+	})
+	if _, err := ed.AutoLayout(); err != nil {
+		t.Fatalf("AutoLayout with custom LayoutOptions: %v", err)
+	}
+	boxes := ed.Scene().Nodes
+	for i := 0; i < len(boxes); i++ {
+		for j := i + 1; j < len(boxes); j++ {
+			if boxes[i].Bounds.Expand(12, 12).Intersects(boxes[j].Bounds) {
+				t.Fatalf("AutoLayout cards %s (%+v) and %s (%+v) overlap or violate padding",
+					boxes[i].ID, boxes[i].Bounds, boxes[j].ID, boxes[j].Bounds)
+			}
+		}
+	}
+
+	// 10. Proportional MaxVectorEdgePx clamping keeps Vector click coordinates 1:1 on wide/HiDPI viewports!
+	ed.SetSize(600, 24) // canvasCols ~558 -> rawW 4464 > MaxVectorEdgePx (4096)
+	ed.FitToView()
+	wideCols, _ := ed.splitColumns()
+	wideRows := max(4, ed.rows-2)
+	pxW, pxH := ed.canvasVectorPixelSize(wideCols, wideRows)
+	if pxW != MaxVectorEdgePx {
+		t.Fatalf("expected wide viewport pxW == %d, got %d", MaxVectorEdgePx, pxW)
+	}
+	vBox := ed.Scene().Nodes[ed.Scene().NodeByID["view"]].Bounds
+	centerScreen := ed.Camera().WorldToScreen(vBox.X+vBox.W*0.5, vBox.Y+vBox.H*0.5)
+	targetCol := int(centerScreen.X / (float64(pxW) / float64(wideCols)))
+	targetRow := int(centerScreen.Y/(float64(pxH)/float64(wideRows))) + 1
+	ed.SelectNode("src")
+	clickAt(targetCol, targetRow, tea.MouseLeft, 0)
+	if !ed.Selection().HasNode("view") {
+		t.Fatalf("expected clamped HiDPI Vector click at (%d,%d) to select 'view', got %+v",
+			targetCol, targetRow, ed.Selection().Nodes)
+	}
 }
 
 func FuzzEditorInteractions(f *testing.F) {
@@ -767,4 +829,306 @@ func FuzzEditorInteractions(f *testing.F) {
 			}
 		}
 	})
+}
+
+func newFiveStageBranchingSpec(t *testing.T) (*nodegraph.Spec, *nodegraph.Registry, nodegraph.BackendProfile) {
+	t.Helper()
+	reg, profile := newTestRegistry()
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:          nodegraph.MustParseTypeID("surface/log@1"),
+		Description: "Logs scalar events.",
+		Inlets:      []nodegraph.PortDef{{Name: "in", Type: nodegraph.TypeAny, Required: true}},
+		Params:      []nodegraph.ParamDef{{Name: "prefix", Type: nodegraph.ParamString, Default: "matches"}},
+		Backends:    []string{"nebula"},
+	})
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:          nodegraph.MustParseTypeID("surface/raster@1"),
+		Description: "Rasters a document into frames.",
+		Inlets:      []nodegraph.PortDef{{Name: "document", Type: nodegraph.TypeDocument, Required: true}},
+		Outlets:     []nodegraph.PortDef{{Name: "frame", Type: nodegraph.TypeBytes}},
+		Params:      []nodegraph.ParamDef{{Name: "width", Type: nodegraph.ParamInt, Default: int64(560)}},
+		Backends:    []string{"nebula"},
+	})
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:          nodegraph.MustParseTypeID("surface/image@1"),
+		Description: "Displays raster frames.",
+		Inlets:      []nodegraph.PortDef{{Name: "frame", Type: nodegraph.TypeBytes, Required: true}},
+		Params:      []nodegraph.ParamDef{{Name: "title", Type: nodegraph.ParamString, Default: "Preview"}},
+		Backends:    []string{"nebula"},
+	})
+
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: five-stage-pipeline
+groups:
+  ingest:
+    label: Ingest Stage
+    nodes: [hn, filter]
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:example.com]
+    params:
+      url: https://example.com/feed.json
+  filter:
+    type: transform/filter@1
+    params:
+      keyword: Go
+  typeset:
+    type: transform/typeset@1
+    params:
+      limit: 12
+  matched_log:
+    type: surface/log@1
+    params:
+      prefix: frontpage_matches
+  view:
+    type: surface/view@1
+  raster:
+    type: surface/raster@1
+    params:
+      width: 560
+  preview:
+    type: surface/image@1
+    params:
+      title: Live Thumbnail
+edges:
+  - from: hn.body
+    to: filter.in
+  - from: filter.out
+    to: typeset.json
+  - from: filter.count
+    to: matched_log.in
+  - from: typeset.document
+    to: view.document
+  - from: typeset.document
+    to: raster.document
+  - from: raster.frame
+    to: preview.frame
+    kind: frame
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML five-stage-pipeline: %v", err)
+	}
+	laidOut, err := nodegraph.ApplyEdits(spec, AutoLayoutOpsWith(spec, reg, DefaultLayoutOptions())...)
+	if err != nil {
+		t.Fatalf("ApplyEdits AutoLayoutOpsWith: %v", err)
+	}
+	return laidOut, reg, profile
+}
+
+func rgbDistance(a, b color.Color) float64 {
+	ar, ag, ab, _ := a.RGBA()
+	br, bg, bb, _ := b.RGBA()
+	dr := float64(ar>>8) - float64(br>>8)
+	dg := float64(ag>>8) - float64(bg>>8)
+	db := float64(ab>>8) - float64(bb>>8)
+	return math.Sqrt(dr*dr + dg*dg + db*db)
+}
+
+func TestLayeredAutoLayoutNoOverlapAndPortOrder(t *testing.T) {
+	spec, reg, _ := newFiveStageBranchingSpec(t)
+	sc := BuildSceneWithLayout(spec, reg, Selection{}, nil, DefaultLayoutOptions())
+
+	// 1. No two node bounding boxes overlap, and horizontal/vertical gaps are respected.
+	for i := 0; i < len(sc.Nodes); i++ {
+		for j := i + 1; j < len(sc.Nodes); j++ {
+			a, b := sc.Nodes[i], sc.Nodes[j]
+			if a.Bounds.Intersects(b.Bounds) {
+				t.Fatalf("nodes %q (%+v) and %q (%+v) overlap", a.ID, a.Bounds, b.ID, b.Bounds)
+			}
+			if a.Bounds.X == b.Bounds.X {
+				top, bot := a.Bounds, b.Bounds
+				if bot.Y < top.Y {
+					top, bot = bot, top
+				}
+				vGap := bot.Y - (top.Y + top.H)
+				if vGap < DefaultRowGap-1 {
+					t.Fatalf("vertical gap between %q and %q too small: %.1f < %.1f", a.ID, b.ID, vGap, DefaultRowGap)
+				}
+			}
+		}
+	}
+
+	// 2. Port-aware barycentric ordering places typeset (fed by top outlet filter.out)
+	// above matched_log (fed by bottom outlet filter.count) so wires don't cross!
+	typesetBox := sc.Nodes[sc.NodeByID["typeset"]].Bounds
+	logBox := sc.Nodes[sc.NodeByID["matched_log"]].Bounds
+	if typesetBox.Y >= logBox.Y {
+		t.Fatalf("expected typeset (Y=%.1f) above matched_log (Y=%.1f) to avoid outlet wire crossing", typesetBox.Y, logBox.Y)
+	}
+
+	// 3. Top-to-bottom layout arranges stages vertically with custom gaps.
+	tbSpec, err := nodegraph.ApplyEdits(spec, AutoLayoutOpsWith(spec, reg, LayoutOptions{
+		Direction: LayoutTopToBottom,
+		ColumnGap: 180,
+		RowGap:    90,
+	})...)
+	if err != nil {
+		t.Fatalf("TopToBottom ApplyEdits: %v", err)
+	}
+	tbScene := BuildScene(tbSpec, reg, Selection{}, nil)
+	hnY := tbScene.Nodes[tbScene.NodeByID["hn"]].Bounds.Y
+	filterY := tbScene.Nodes[tbScene.NodeByID["filter"]].Bounds.Y
+	previewY := tbScene.Nodes[tbScene.NodeByID["preview"]].Bounds.Y
+	if !(hnY < filterY && filterY < previewY) {
+		t.Fatalf("expected top-to-bottom Y progression hn(%.1f) < filter(%.1f) < preview(%.1f)", hnY, filterY, previewY)
+	}
+}
+
+func TestVectorCardTypographyAndCameraRefitRegression(t *testing.T) {
+	spec, reg, profile := newFiveStageBranchingSpec(t)
+	theme := DefaultTheme()
+	sc := BuildSceneWithLayout(spec, reg, Selection{Nodes: []string{"hn"}}, nil, DefaultLayoutOptions())
+
+	// 1. Verify EVERY card header renders visible contrasting text glyphs at ALL zoom
+	// levels down to MinZoom (0.25), and port labels render cleanly at Zoom >= 0.34.
+	zoomCases := []struct {
+		name      string
+		zoom      float64
+		pxW, pxH  int
+		wantPorts bool
+	}{
+		{name: "min_zoom_0.25", zoom: MinZoom, pxW: 520, pxH: 260, wantPorts: false},
+		{name: "split_pane_0.34", zoom: 0.34, pxW: 680, pxH: 320, wantPorts: true},
+		{name: "mid_zoom_0.48", zoom: 0.48, pxW: 920, pxH: 420, wantPorts: true},
+		{name: "full_zoom_1.00", zoom: 1.00, pxW: 1800, pxH: 640, wantPorts: true},
+	}
+
+	for _, tc := range zoomCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cam Camera
+			cam.FitBounds(sc.WorldBounds, tc.pxW, tc.pxH)
+			// Pin exact zoom centered on WorldBounds so every node lies inside the frame.
+			padded := sc.WorldBounds.Expand(40, 32)
+			cam.Zoom = tc.zoom
+			cam.PanX = padded.X + (padded.W-float64(tc.pxW)/cam.Zoom)*0.5
+			cam.PanY = padded.Y + (padded.H-float64(tc.pxH)/cam.Zoom)*0.5
+
+			img := RenderSceneVector(sc, cam, tc.pxW, tc.pxH, theme, "TYPOGRAPHY REGRESSION")
+
+			// Check group header text contrast.
+			for _, gb := range sc.Groups {
+				tl := cam.WorldToScreen(gb.Bounds.X, gb.Bounds.Y)
+				br := cam.WorldToScreen(gb.Bounds.X+gb.Bounds.W, gb.Bounds.Y+gb.Bounds.H)
+				hdrH := min(br.Y-tl.Y, max(13.0, GroupHeaderHeight*cam.Zoom))
+				x0 := max(0, int(math.Ceil(tl.X+max(5, 8*cam.Zoom))))
+				x1 := min(tc.pxW, int(math.Floor(br.X-max(5, 8*cam.Zoom))))
+				y0 := max(0, int(math.Ceil(tl.Y+2)))
+				y1 := min(tc.pxH, int(math.Floor(tl.Y+hdrH-2)))
+				glyphPx := 0
+				for y := y0; y < y1; y++ {
+					for x := x0; x < x1; x++ {
+						if rgbDistance(img.RGBAAt(x, y), theme.GroupHeader) >= 65 {
+							glyphPx++
+						}
+					}
+				}
+				if glyphPx < 6 {
+					t.Fatalf("group %q header missing visible text glyphs at zoom %.2f (found %d contrasting pixels)", gb.ID, tc.zoom, glyphPx)
+				}
+			}
+
+			// Check every node card header (and port rows when wantPorts is true).
+			for _, nb := range sc.Nodes {
+				tl := cam.WorldToScreen(nb.Bounds.X, nb.Bounds.Y)
+				br := cam.WorldToScreen(nb.Bounds.X+nb.Bounds.W, nb.Bounds.Y+nb.Bounds.H)
+				hdrH := min(br.Y-tl.Y, max(13.0, HeaderHeight*cam.Zoom))
+				hdrCol := theme.NamespaceColor(nb.Namespace)
+
+				leftPad := max(4.0, 8.0*cam.Zoom)
+				rightReserve := max(10.0, 18.0*cam.Zoom)
+				hx0 := max(0, int(math.Ceil(tl.X+leftPad)))
+				hx1 := min(tc.pxW, int(math.Floor(br.X-rightReserve)))
+				hy0 := max(0, int(math.Ceil(tl.Y+2)))
+				hy1 := min(tc.pxH, int(math.Floor(tl.Y+hdrH-2)))
+
+				headerGlyphPx := 0
+				for y := hy0; y < hy1; y++ {
+					for x := hx0; x < hx1; x++ {
+						if rgbDistance(img.RGBAAt(x, y), hdrCol) >= 80 {
+							headerGlyphPx++
+						}
+					}
+				}
+				if headerGlyphPx < 8 {
+					t.Fatalf("node %q (%s) header has blank/missing title text at zoom %.2f: only %d contrasting pixels in [%d..%d, %d..%d]",
+						nb.ID, nb.Title, tc.zoom, headerGlyphPx, hx0, hx1, hy0, hy1)
+				}
+
+				if tc.wantPorts && (len(nb.Inlets) > 0 || len(nb.Outlets) > 0) {
+					bodyCol := theme.CardBG
+					if nb.Selected {
+						bodyCol = theme.CardBGSelect
+					}
+					portRows := max(len(nb.Inlets), len(nb.Outlets))
+					// Sample interior of port rows well inside card borders and away from port sockets.
+					insetX := max(8.0, 12.0*cam.Zoom)
+					px0 := max(0, int(math.Ceil(tl.X+insetX)))
+					px1 := min(tc.pxW, int(math.Floor(br.X-insetX)))
+					py0 := max(0, int(math.Ceil(tl.Y+hdrH+2)))
+					py1 := min(tc.pxH, int(math.Floor(min(br.Y-3, tl.Y+hdrH+float64(portRows)*PortRowHeight*cam.Zoom+2))))
+
+					portGlyphPx := 0
+					for y := py0; y < py1; y++ {
+						for x := px0; x < px1; x++ {
+							if rgbDistance(img.RGBAAt(x, y), bodyCol) >= 55 {
+								portGlyphPx++
+							}
+						}
+					}
+					if portGlyphPx < 6 {
+						t.Fatalf("node %q missing visible port label glyphs at zoom %.2f: only %d contrasting pixels in [%d..%d, %d..%d]",
+							nb.ID, tc.zoom, portGlyphPx, px0, px1, py0, py1)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Startup camera auto-refit regression:
+	// Constructing with narrow pre-WindowSizeMsg fallback dimensions starts at MinZoom,
+	// then receiving WindowSizeMsg automatically refits the camera to the real viewport
+	// UNLESS the user has manually zoomed or panned!
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Mode:           RenderVector,
+		Width:          48, // pre-WindowSizeMsg split-pane startup fallback (like studio.New)
+		Height:         24,
+		ShowInspector:  true,
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	if ed.Camera().Zoom != MinZoom {
+		t.Fatalf("expected initial narrow fallback camera at MinZoom=%.2f, got %.2f", MinZoom, ed.Camera().Zoom)
+	}
+
+	// Simulate Bubble Tea delivering the real wide terminal WindowSizeMsg on startup.
+	ed.Update(tea.WindowSizeMsg{Width: 240, Height: 56})
+	autoFitZoom := ed.Camera().Zoom
+	if autoFitZoom <= 0.55 {
+		t.Fatalf("expected startup WindowSizeMsg to auto-refit camera Zoom > 0.55, stayed stuck at %.2f", autoFitZoom)
+	}
+
+	// Once the user manually zooms, subsequent WindowSizeMsgs must preserve manual framing.
+	ed.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	manualZoom := ed.Camera().Zoom
+	if manualZoom <= autoFitZoom {
+		t.Fatalf("expected '+' key to zoom in above %.2f, got %.2f", autoFitZoom, manualZoom)
+	}
+	ed.Update(tea.WindowSizeMsg{Width: 200, Height: 48})
+	if math.Abs(ed.Camera().Zoom-manualZoom) > 1e-6 {
+		t.Fatalf("expected manual camera zoom %.3f to survive resize, got %.3f", manualZoom, ed.Camera().Zoom)
+	}
+
+	// Pressing '0' (FitToView) re-engages automatic viewport fitting.
+	ed.Update(tea.KeyPressMsg{Code: '0', Text: "0"})
+	refitZoom := ed.Camera().Zoom
+	ed.Update(tea.WindowSizeMsg{Width: 260, Height: 60})
+	if ed.Camera().Zoom <= refitZoom {
+		t.Fatalf("expected FitToView ('0') to re-enable auto-refit on wider terminal: %.3f -> %.3f", refitZoom, ed.Camera().Zoom)
+	}
 }

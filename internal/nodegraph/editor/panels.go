@@ -126,14 +126,15 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 	// 3. Canvas & global editor shortcuts.
 	canvasCols, _ := m.splitColumns()
 	bodyRows := max(4, m.rows-2)
-	cw, ch := 10, 20
-	if m.pic != nil {
-		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
-			cw, ch = pw, ph
-		}
+	var centerSX, centerSY float64
+	if m.mode == RenderGrid {
+		centerSX = float64(max(1, canvasCols)) * GridCellWorldW * 0.5
+		centerSY = float64(max(1, bodyRows)) * GridCellWorldH * 0.5
+	} else {
+		pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+		centerSX = float64(pxW) * 0.5
+		centerSY = float64(pxH) * 0.5
 	}
-	centerSX := float64(max(1, canvasCols)*cw) * 0.5
-	centerSY := float64(max(1, bodyRows)*ch) * 0.5
 
 	key := ev.String()
 	switch key {
@@ -205,28 +206,34 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		return nil
 
 	case "+", "=":
+		m.userMovedCamera = true
 		m.cam.ZoomAt(1.18, centerSX, centerSY)
 		m.vectorDirty = true
 		return nil
 
 	case "-", "_":
+		m.userMovedCamera = true
 		m.cam.ZoomAt(1.0/1.18, centerSX, centerSY)
 		m.vectorDirty = true
 		return nil
 
 	case "h", "left":
+		m.userMovedCamera = true
 		m.cam.PanX -= 36.0 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 		return nil
 	case "l", "right":
+		m.userMovedCamera = true
 		m.cam.PanX += 36.0 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 		return nil
 	case "k", "up":
+		m.userMovedCamera = true
 		m.cam.PanY -= 36.0 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 		return nil
 	case "j", "down":
+		m.userMovedCamera = true
 		m.cam.PanY += 36.0 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 		return nil
@@ -928,11 +935,7 @@ func (m *Model) renderHeaderBar(width int) string {
 		bg := "#1E293B"
 		fg := "#CBD5E1"
 		bold := false
-		if m.hoverHeaderBtn == b.id {
-			bg = "#0284C7"
-			fg = "#F8FAFC"
-			bold = true
-		} else if (b.id == "inspect" && m.showInspector) ||
+		if (b.id == "inspect" && m.showInspector) ||
 			(b.id == "add" && m.focus == focusPalette) ||
 			(b.id == "connect" && m.focus == focusQuickConnect) ||
 			(b.id == "help" && m.focus == focusHelp) {

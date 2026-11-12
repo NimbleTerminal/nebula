@@ -34,7 +34,60 @@ const (
 
 	GridCellWorldW = 10.0
 	GridCellWorldH = 20.0
+
+	DefaultColumnGap = 104.0
+	DefaultRowGap    = 48.0
+	DefaultOriginX   = 56.0
+	DefaultOriginY   = 64.0
 )
+
+// LayoutDirection controls the primary dataflow axis for automatic graph arrangement.
+type LayoutDirection uint8
+
+const (
+	// LayoutLeftToRight arranges topological stages in columns from left to right.
+	LayoutLeftToRight LayoutDirection = iota
+	// LayoutTopToBottom arranges topological stages in rows from top to bottom.
+	LayoutTopToBottom
+)
+
+// LayoutOptions configures automatic topological node arrangement for AutoLayout
+// and fallback positioning when NodeSpec.UI is omitted.
+type LayoutOptions struct {
+	Direction      LayoutDirection
+	ColumnGap      float64 // Clear horizontal gap between columns (<= 0 uses DefaultColumnGap)
+	RowGap         float64 // Clear vertical gap between sibling cards (<= 0 uses DefaultRowGap)
+	OriginX        float64 // Left world margin (<= 0 uses DefaultOriginX)
+	OriginY        float64 // Top world margin (<= 0 uses DefaultOriginY)
+	DisableCenterY bool    // When false (default), shorter columns are vertically centered against the tallest column
+}
+
+// DefaultLayoutOptions returns the standard spacious Sugiyama/Kahn layout settings.
+func DefaultLayoutOptions() LayoutOptions {
+	return LayoutOptions{
+		Direction: LayoutLeftToRight,
+		ColumnGap: DefaultColumnGap,
+		RowGap:    DefaultRowGap,
+		OriginX:   DefaultOriginX,
+		OriginY:   DefaultOriginY,
+	}
+}
+
+func (o LayoutOptions) normalized() LayoutOptions {
+	if o.ColumnGap <= 0 {
+		o.ColumnGap = DefaultColumnGap
+	}
+	if o.RowGap <= 0 {
+		o.RowGap = DefaultRowGap
+	}
+	if o.OriginX <= 0 {
+		o.OriginX = DefaultOriginX
+	}
+	if o.OriginY <= 0 {
+		o.OriginY = DefaultOriginY
+	}
+	return o
+}
 
 // Point is a 2D point in world or screen space.
 type Point struct {
@@ -390,12 +443,23 @@ func (sc *Scene) ApplyHover(hit HitResult) {
 	}
 }
 
-// BuildScene computes a deterministic Scene for spec against reg.
+// BuildScene computes a deterministic Scene for spec against reg using DefaultLayoutOptions.
 func BuildScene(
 	spec *nodegraph.Spec,
 	reg *nodegraph.Registry,
 	sel Selection,
 	drag *WireDragPreview,
+) *Scene {
+	return BuildSceneWithLayout(spec, reg, sel, drag, DefaultLayoutOptions())
+}
+
+// BuildSceneWithLayout computes a deterministic Scene using explicit fallback LayoutOptions.
+func BuildSceneWithLayout(
+	spec *nodegraph.Spec,
+	reg *nodegraph.Registry,
+	sel Selection,
+	drag *WireDragPreview,
+	layoutOpts LayoutOptions,
 ) *Scene {
 	sc := &Scene{
 		NodeByID: make(map[string]int),
@@ -427,7 +491,7 @@ func BuildScene(
 	}
 
 	// Deterministic fallback coordinates when UI is nil.
-	fallbackPos := computeFallbackPositions(spec)
+	fallbackPos := computeLayeredPositions(spec, reg, layoutOpts)
 
 	nodeIDs := spec.SortedNodeIDs()
 	// Render selected nodes last so they sit cleanly on top of overlapping cards.
@@ -836,9 +900,10 @@ func (sc *Scene) HitTestScaled(wx, wy, portRadius, wireRadius float64) HitResult
 	}
 
 	// 4. Group headers (or collapsed group pills).
+	hdrHitH := max(GroupHeaderHeight, wireRadius*2)
 	for i := len(sc.Groups) - 1; i >= 0; i-- {
 		gb := sc.Groups[i]
-		headerRect := Rect{X: gb.Bounds.X, Y: gb.Bounds.Y, W: gb.Bounds.W, H: GroupHeaderHeight}
+		headerRect := Rect{X: gb.Bounds.X, Y: gb.Bounds.Y, W: gb.Bounds.W, H: hdrHitH}
 		if gb.Collapsed {
 			headerRect = gb.Bounds
 		}
@@ -857,12 +922,19 @@ func (sc *Scene) HitTestScaled(wx, wy, portRadius, wireRadius float64) HitResult
 }
 
 // AutoLayoutOps computes deterministic left-to-right topological column
-// MoveNode edits for all nodes in spec.
+// MoveNode edits for all nodes in spec using DefaultLayoutOptions.
 func AutoLayoutOps(spec *nodegraph.Spec) []nodegraph.EditOp {
+	return AutoLayoutOpsWith(spec, nil, DefaultLayoutOptions())
+}
+
+// AutoLayoutOpsWith computes deterministic Sugiyama/Kahn layered MoveNode edits
+// using card-height-aware spacing, port-aware barycentric crossing reduction,
+// and configurable LayoutOptions.
+func AutoLayoutOpsWith(spec *nodegraph.Spec, reg *nodegraph.Registry, opts LayoutOptions) []nodegraph.EditOp {
 	if spec == nil || len(spec.Nodes) == 0 {
 		return nil
 	}
-	positions := computeLayeredPositions(spec)
+	positions := computeLayeredPositions(spec, reg, opts)
 	ids := spec.SortedNodeIDs()
 	ops := make([]nodegraph.EditOp, 0, len(ids))
 	for _, id := range ids {
@@ -872,66 +944,116 @@ func AutoLayoutOps(spec *nodegraph.Spec) []nodegraph.EditOp {
 	return ops
 }
 
-func computeFallbackPositions(spec *nodegraph.Spec) map[string]Point {
-	return computeLayeredPositions(spec)
+func estimateNodeCardHeight(spec *nodegraph.Spec, reg *nodegraph.Registry, id string) float64 {
+	nspec, ok := spec.Nodes[id]
+	if !ok {
+		return 118.0
+	}
+	if nspec.UI != nil && nspec.UI.Collapsed {
+		return CollapsedNodeHeight
+	}
+	def, _ := lookupTypeDef(reg, nspec.Type, spec, id)
+	portRows := max(1, max(len(def.Inlets), len(def.Outlets)))
+	extraRows := 0
+	if len(nspec.Capabilities) > 0 {
+		extraRows++
+	}
+	extraRows += min(2, len(formatParamSummaries(nspec, def)))
+	return HeaderHeight + float64(portRows)*PortRowHeight + float64(extraRows)*SummaryRowHeight + CardBottomPad
 }
 
-func computeLayeredPositions(spec *nodegraph.Spec) map[string]Point {
+func outletPortIndex(spec *nodegraph.Spec, reg *nodegraph.Registry, nodeID, portName string) int {
+	nspec, ok := spec.Nodes[nodeID]
+	if !ok {
+		return 0
+	}
+	def, _ := lookupTypeDef(reg, nspec.Type, spec, nodeID)
+	for i, out := range def.Outlets {
+		if out.Name == portName {
+			return i
+		}
+	}
+	return 0
+}
+
+func computeLayeredPositions(spec *nodegraph.Spec, reg *nodegraph.Registry, opts LayoutOptions) map[string]Point {
+	opts = opts.normalized()
 	ids := spec.SortedNodeIDs()
 	out := make(map[string]Point, len(ids))
 	if len(ids) == 0 {
 		return out
 	}
 
+	// Pass 1: Cycle-safe Kahn longest-path rank assignment (ignoring feedback
+	// kind=="frame" back-edges first so feedback loops don't collapse ranks).
 	inDeg := make(map[string]int, len(ids))
 	adj := make(map[string][]string, len(ids))
 	for _, id := range ids {
 		inDeg[id] = 0
 	}
-	for _, e := range spec.Edges {
-		if e.From.Node == e.To.Node {
-			continue
+	addEdges := func(includeFrame bool) {
+		clear(adj)
+		for _, id := range ids {
+			inDeg[id] = 0
 		}
-		if _, ok1 := inDeg[e.From.Node]; !ok1 {
-			continue
-		}
-		if _, ok2 := inDeg[e.To.Node]; !ok2 {
-			continue
-		}
-		adj[e.From.Node] = append(adj[e.From.Node], e.To.Node)
-		inDeg[e.To.Node]++
-	}
-	for id := range adj {
-		slices.Sort(adj[id])
-	}
-
-	layer := make(map[string]int, len(ids))
-	var queue []string
-	for _, id := range ids {
-		if inDeg[id] == 0 {
-			queue = append(queue, id)
-		}
-	}
-
-	visited := make(map[string]bool, len(ids))
-	for len(queue) > 0 {
-		u := queue[0]
-		queue = queue[1:]
-		visited[u] = true
-		for _, v := range adj[u] {
-			if layer[u]+1 > layer[v] {
-				layer[v] = layer[u] + 1
+		for _, e := range spec.Edges {
+			if e.From.Node == e.To.Node {
+				continue
 			}
-			inDeg[v]--
-			if inDeg[v] == 0 {
-				queue = append(queue, v)
-				slices.Sort(queue)
+			if !includeFrame && e.Kind == "frame" {
+				continue
+			}
+			if _, ok1 := inDeg[e.From.Node]; !ok1 {
+				continue
+			}
+			if _, ok2 := inDeg[e.To.Node]; !ok2 {
+				continue
+			}
+			adj[e.From.Node] = append(adj[e.From.Node], e.To.Node)
+			inDeg[e.To.Node]++
+		}
+		for id := range adj {
+			slices.Sort(adj[id])
+		}
+	}
+	addEdges(true)
+
+	runKahn := func() (map[string]int, map[string]bool) {
+		layer := make(map[string]int, len(ids))
+		var queue []string
+		for _, id := range ids {
+			if inDeg[id] == 0 {
+				queue = append(queue, id)
 			}
 		}
+		visited := make(map[string]bool, len(ids))
+		for len(queue) > 0 {
+			u := queue[0]
+			queue = queue[1:]
+			visited[u] = true
+			for _, v := range adj[u] {
+				if layer[u]+1 > layer[v] {
+					layer[v] = layer[u] + 1
+				}
+				inDeg[v]--
+				if inDeg[v] == 0 {
+					queue = append(queue, v)
+					slices.Sort(queue)
+				}
+			}
+		}
+		return layer, visited
 	}
-	for _, id := range ids {
-		if !visited[id] {
-			layer[id] = 0
+
+	layer, visited := runKahn()
+	if len(visited) < len(ids) {
+		// Retry ignoring kind=="frame" cycle-breaking edges so feedback pipelines rank cleanly.
+		addEdges(false)
+		layer, visited = runKahn()
+		for _, id := range ids {
+			if !visited[id] {
+				layer[id] = 0
+			}
 		}
 	}
 
@@ -945,20 +1067,107 @@ func computeLayeredPositions(spec *nodegraph.Spec) map[string]Point {
 		}
 	}
 
-	const (
-		startX = 48.0
-		startY = 64.0
-		stepX  = 290.0
-		stepY  = 160.0
-	)
+	// Pass 2: Deterministic port-aware barycentric crossing reduction within each rank.
+	rankOrder := make(map[string]float64, len(ids))
+	slices.Sort(columns[0])
+	for i, id := range columns[0] {
+		rankOrder[id] = float64(i)
+	}
+	for col := 1; col <= maxLayer; col++ {
+		members := columns[col]
+		bary := make(map[string]float64, len(members))
+		for idx, id := range members {
+			var sum float64
+			var count int
+			for _, e := range spec.Edges {
+				if e.To.Node == id && layer[e.From.Node] < col {
+					pIdx := outletPortIndex(spec, reg, e.From.Node, e.From.Port)
+					sum += rankOrder[e.From.Node] + float64(pIdx)*0.18
+					count++
+				}
+			}
+			if count > 0 {
+				bary[id] = sum / float64(count)
+			} else {
+				bary[id] = float64(idx) + 1000.0
+			}
+		}
+		slices.SortFunc(members, func(a, b string) int {
+			if d := cmp.Compare(bary[a], bary[b]); d != 0 {
+				return d
+			}
+			return cmp.Compare(a, b)
+		})
+		for i, id := range members {
+			rankOrder[id] = float64(i)
+		}
+	}
+
+	// Pass 3: Card-height-aware stacking and rank centering.
+	if opts.Direction == LayoutTopToBottom {
+		rowPitchX := DefaultNodeWidth + opts.ColumnGap*0.65
+		maxSpanW := 0.0
+		spanByLayer := make([]float64, maxLayer+1)
+		for r := 0; r <= maxLayer; r++ {
+			n := len(columns[r])
+			if n > 0 {
+				span := float64(n)*DefaultNodeWidth + float64(n-1)*(opts.ColumnGap*0.65)
+				spanByLayer[r] = span
+				if span > maxSpanW {
+					maxSpanW = span
+				}
+			}
+		}
+		curY := opts.OriginY
+		for r := 0; r <= maxLayer; r++ {
+			members := columns[r]
+			offsetX := opts.OriginX
+			if !opts.DisableCenterY && maxSpanW > spanByLayer[r] {
+				offsetX += math.Round((maxSpanW - spanByLayer[r]) * 0.5)
+			}
+			tallest := 0.0
+			for i, id := range members {
+				out[id] = Point{
+					X: math.Round(offsetX + float64(i)*rowPitchX),
+					Y: math.Round(curY),
+				}
+				if h := estimateNodeCardHeight(spec, reg, id); h > tallest {
+					tallest = h
+				}
+			}
+			curY += tallest + opts.RowGap
+		}
+		return out
+	}
+
+	colStepX := DefaultNodeWidth + opts.ColumnGap
+	colHeights := make([]float64, maxLayer+1)
+	maxColH := 0.0
 	for col := 0; col <= maxLayer; col++ {
 		members := columns[col]
-		slices.Sort(members)
-		for row, id := range members {
-			out[id] = Point{
-				X: startX + float64(col)*stepX,
-				Y: startY + float64(row)*stepY,
+		var totalH float64
+		for i, id := range members {
+			if i > 0 {
+				totalH += opts.RowGap
 			}
+			totalH += estimateNodeCardHeight(spec, reg, id)
+		}
+		colHeights[col] = totalH
+		if totalH > maxColH {
+			maxColH = totalH
+		}
+	}
+
+	for col := 0; col <= maxLayer; col++ {
+		members := columns[col]
+		curY := opts.OriginY
+		if !opts.DisableCenterY && maxColH > colHeights[col] {
+			curY += math.Round((maxColH - colHeights[col]) * 0.5)
+		}
+		colX := math.Round(opts.OriginX + float64(col)*colStepX)
+		for _, id := range members {
+			out[id] = Point{X: colX, Y: math.Round(curY)}
+			curY += estimateNodeCardHeight(spec, reg, id) + opts.RowGap
 		}
 	}
 	return out

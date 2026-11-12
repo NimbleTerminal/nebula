@@ -207,7 +207,7 @@ func drawVectorGroup(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Da
 		return
 	}
 	radius := max(4.0, 10.0*cam.Zoom)
-	hdrH := min(br.Y-tl.Y, GroupHeaderHeight*cam.Zoom)
+	hdrH := min(br.Y-tl.Y, max(13.0, GroupHeaderHeight*cam.Zoom))
 
 	filler.SetColor(theme.GroupFill)
 	rasterx.AddRoundRect(tl.X, tl.Y, br.X, br.Y, radius, radius, 0, rasterx.RoundGap, filler)
@@ -243,9 +243,10 @@ func drawVectorGroup(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Da
 		glyph = "▸"
 	}
 	title := fmt.Sprintf("%s %s (%d)", glyph, gb.Label, len(gb.Members))
-	fontPx := int(math.Round(12.0 * cam.Zoom))
-	clip := rectClip(dst.Bounds(), tl.X+6, tl.Y+2, br.X-6, tl.Y+hdrH)
-	drawClippedText(dst, clip, int(tl.X+8*cam.Zoom), int(tl.Y+hdrH*0.72), title, fontPx, true, theme.TextPrimary)
+	fontPx := max(8, int(math.Round(12.0*cam.Zoom)))
+	padX := max(4.0, 6.0*cam.Zoom)
+	clip := rectClip(dst.Bounds(), tl.X+padX, tl.Y+1, br.X-padX, tl.Y+hdrH)
+	drawClippedText(dst, clip, int(math.Round(tl.X+max(5.0, 8.0*cam.Zoom))), int(math.Round(tl.Y+hdrH*0.74)), title, fontPx, true, theme.TextPrimary)
 }
 
 func drawVectorWire(filler *rasterx.Filler, dasher *rasterx.Dasher, wp WirePath, cam Camera, theme Theme) {
@@ -377,8 +378,8 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	filler.Draw()
 	filler.Clear()
 
-	// Namespace header bar.
-	hdrH := min(br.Y-tl.Y, HeaderHeight*cam.Zoom)
+	// Namespace header bar (at least 13px tall when card allows so header title is never clipped at low zoom).
+	hdrH := min(br.Y-tl.Y, max(13.0, HeaderHeight*cam.Zoom))
 	hdrCol := theme.NamespaceColor(nb.Namespace)
 	filler.SetColor(hdrCol)
 	rasterx.AddRoundRect(tl.X, tl.Y, br.X, tl.Y+hdrH, radius, radius, 0, rasterx.RoundGap, filler)
@@ -392,8 +393,8 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 		borderCol = theme.SelectGlow
 		borderW = max(2.2, 2.6*cam.Zoom)
 	} else if nb.Hovered {
-		borderCol = rgba(125, 211, 252, 215)
-		borderW = max(1.7, 2.0*cam.Zoom)
+		borderCol = rgba(148, 163, 184, 210)
+		borderW = max(1.5, 1.8*cam.Zoom)
 	}
 	dasher.SetColor(borderCol)
 	dasher.SetStroke(fixedFloat(borderW), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
@@ -401,52 +402,64 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	dasher.Draw()
 	dasher.Clear()
 
-	// Typography inside card when zoom is legible.
-	if cam.Zoom >= 0.40 {
-		titlePx := int(math.Round(12.0 * cam.Zoom))
-		subPx := int(math.Round(10.0 * cam.Zoom))
-		hdrClip := rectClip(imgB, tl.X+6*cam.Zoom, tl.Y+1, br.X-18*cam.Zoom, tl.Y+hdrH)
-		drawClippedText(dst, hdrClip, int(tl.X+9*cam.Zoom), int(tl.Y+hdrH*0.56), nb.Title, titlePx, true, theme.TextPrimary)
-		if cam.Zoom >= 0.65 && !nb.Collapsed {
-			drawClippedText(dst, hdrClip, int(tl.X+9*cam.Zoom), int(tl.Y+hdrH*0.90), nb.Subtitle, max(8, subPx-1), false, rgba(226, 232, 240, 210))
-		}
+	// Card header title renders at EVERY zoom level (MinZoom..MaxZoom) so cards are never blank.
+	titlePx := max(8, int(math.Round(13.0*cam.Zoom)))
+	subPx := max(8, int(math.Round(11.0*cam.Zoom)))
+	leftPad := max(4.0, 8.0*cam.Zoom)
+	rightToggleReserve := max(10.0, 18.0*cam.Zoom)
+	hdrClip := rectClip(imgB, tl.X+leftPad-1, tl.Y+1, br.X-rightToggleReserve, tl.Y+hdrH)
+	showSubtitle := cam.Zoom >= 0.62 && !nb.Collapsed && hdrH >= 20.0
+	titleBaselineY := int(math.Round(tl.Y + hdrH*0.74))
+	if showSubtitle {
+		titleBaselineY = int(math.Round(tl.Y + hdrH*0.52))
+	}
+	drawClippedText(dst, hdrClip, int(math.Round(tl.X+leftPad)), titleBaselineY, nb.Title, titlePx, true, theme.TextPrimary)
+	if showSubtitle {
+		drawClippedText(dst, hdrClip, int(math.Round(tl.X+leftPad)), int(math.Round(tl.Y+hdrH*0.88)), nb.Subtitle, max(8, subPx-1), false, rgba(226, 232, 240, 215))
+	}
+	if br.X-tl.X >= 42 {
 		collapseGlyph := "▾"
 		if nb.Collapsed {
 			collapseGlyph = "▸"
 		}
-		toggleClip := rectClip(imgB, br.X-20*cam.Zoom, tl.Y+1, br.X-3*cam.Zoom, tl.Y+hdrH)
-		drawClippedText(dst, toggleClip, int(br.X-16*cam.Zoom), int(tl.Y+hdrH*0.66), collapseGlyph, titlePx, true, theme.TextPrimary)
+		toggleClip := rectClip(imgB, br.X-rightToggleReserve, tl.Y+1, br.X-2, tl.Y+hdrH)
+		drawClippedText(dst, toggleClip, int(math.Round(br.X-max(9.0, 15.0*cam.Zoom))), int(math.Round(tl.Y+hdrH*0.70)), collapseGlyph, titlePx, true, theme.TextPrimary)
+	}
 
-		if !nb.Collapsed {
-			portRows := max(len(nb.Inlets), len(nb.Outlets))
-			for i, in := range nb.Inlets {
-				sp := cam.WorldToScreen(in.Center.X, in.Center.Y)
-				label := in.Name
-				if in.Required {
-					label += "*"
-				}
-				rowClip := rectClip(imgB, tl.X+10*cam.Zoom, sp.Y-10*cam.Zoom, (tl.X+br.X)*0.52, sp.Y+10*cam.Zoom)
-				drawClippedText(dst, rowClip, int(tl.X+11*cam.Zoom), int(sp.Y+4*cam.Zoom), label, subPx, false, theme.TextSecondary)
-				_ = i
+	if !nb.Collapsed && cam.Zoom >= 0.30 {
+		portRows := max(len(nb.Inlets), len(nb.Outlets))
+		rowHalfClipH := max(7.0, 10.0*cam.Zoom)
+		portPadX := max(5.0, 10.0*cam.Zoom)
+		portBaseOffY := max(3.5, 4.0*cam.Zoom)
+		for _, in := range nb.Inlets {
+			sp := cam.WorldToScreen(in.Center.X, in.Center.Y)
+			label := in.Name
+			if in.Required {
+				label += "*"
 			}
-			for _, out := range nb.Outlets {
-				sp := cam.WorldToScreen(out.Center.X, out.Center.Y)
-				rowClip := rectClip(imgB, (tl.X+br.X)*0.48, sp.Y-10*cam.Zoom, br.X-10*cam.Zoom, sp.Y+10*cam.Zoom)
-				textW := measureTextWidth(out.Name, subPx, false)
-				tx := max(int((tl.X+br.X)*0.50), int(br.X-11*cam.Zoom)-textW)
-				drawClippedText(dst, rowClip, tx, int(sp.Y+4*cam.Zoom), out.Name, subPx, false, theme.TextSecondary)
-			}
+			rowClip := rectClip(imgB, tl.X+portPadX, sp.Y-rowHalfClipH, (tl.X+br.X)*0.54, sp.Y+rowHalfClipH)
+			drawClippedText(dst, rowClip, int(math.Round(tl.X+portPadX+1)), int(math.Round(sp.Y+portBaseOffY)), label, subPx, false, theme.TextSecondary)
+		}
+		for _, out := range nb.Outlets {
+			sp := cam.WorldToScreen(out.Center.X, out.Center.Y)
+			rowClip := rectClip(imgB, (tl.X+br.X)*0.46, sp.Y-rowHalfClipH, br.X-portPadX, sp.Y+rowHalfClipH)
+			textW := measureTextWidth(out.Name, subPx, false)
+			tx := max(int((tl.X+br.X)*0.48), int(math.Round(br.X-portPadX-1))-textW)
+			drawClippedText(dst, rowClip, tx, int(math.Round(sp.Y+portBaseOffY)), out.Name, subPx, false, theme.TextSecondary)
+		}
 
-			// Summary pills (capabilities + top params).
+		// Summary pills (capabilities + top params).
+		if cam.Zoom >= 0.42 {
 			extraY := tl.Y + hdrH + float64(max(1, portRows))*PortRowHeight*cam.Zoom + 3*cam.Zoom
+			pillH := max(10.0, SummaryRowHeight*0.86*cam.Zoom)
 			if len(nb.CapBadges) > 0 {
 				badgeText := "cap: " + strings.Join(nb.CapBadges, ", ")
-				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, SummaryRowHeight*0.84*cam.Zoom, badgeText, max(8, subPx-1), theme)
-				extraY += SummaryRowHeight * cam.Zoom
+				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, badgeText, max(8, subPx-1), theme)
+				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
 			}
 			for i := 0; i < min(2, len(nb.ParamSummary)); i++ {
-				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, SummaryRowHeight*0.84*cam.Zoom, nb.ParamSummary[i], max(8, subPx-1), theme)
-				extraY += SummaryRowHeight * cam.Zoom
+				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, nb.ParamSummary[i], max(8, subPx-1), theme)
+				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
 			}
 		}
 	}
@@ -461,7 +474,7 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 }
 
 func drawSummaryPill(dst *image.RGBA, filler *rasterx.Filler, x0, y0, x1, h float64, text string, fontPx int, theme Theme) {
-	if x1-x0 < 24 || h < 8 {
+	if x1-x0 < 24 || h < 7 {
 		return
 	}
 	r := min(4.0, h*0.35)

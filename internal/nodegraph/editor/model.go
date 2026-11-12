@@ -49,6 +49,7 @@ type Options struct {
 	BackendProfile nodegraph.BackendProfile
 	Mode           RenderMode
 	Theme          *Theme
+	Layout         LayoutOptions
 	PictureSession *ntpicture.TerminalSession
 	Commit         CommitFunc
 	Width          int
@@ -119,17 +120,21 @@ type contextMenuState struct {
 	hoverIdx  int
 }
 
+type vectorRefreshTickMsg struct{}
+
 // Model is the reusable Bubble Tea v2 ntnodegraph visual editor component.
 type Model struct {
-	spec          *nodegraph.Spec
-	committedSpec *nodegraph.Spec
-	registry      *nodegraph.Registry
-	profile       nodegraph.BackendProfile
-	commitFn      CommitFunc
-	theme         Theme
-	mode          RenderMode
-	cam           Camera
-	scene         *Scene
+	spec            *nodegraph.Spec
+	committedSpec   *nodegraph.Spec
+	registry        *nodegraph.Registry
+	profile         nodegraph.BackendProfile
+	commitFn        CommitFunc
+	theme           Theme
+	layoutOpts      LayoutOptions
+	mode            RenderMode
+	cam             Camera
+	userMovedCamera bool
+	scene           *Scene
 
 	cols, rows    int
 	offsetX       int
@@ -138,10 +143,11 @@ type Model struct {
 	focus         focusArea
 	spaceHeld     bool
 
-	pic            *ntpicture.Picture
-	lastCanvasCols int
-	lastCanvasRows int
-	vectorDirty    bool
+	pic                 *ntpicture.Picture
+	lastCanvasCols      int
+	lastCanvasRows      int
+	vectorDirty         bool
+	vectorTickScheduled bool
 
 	sel  Selection
 	drag dragState
@@ -149,7 +155,6 @@ type Model struct {
 	// Mouse hover, double-click, toolbar, and context-menu state
 	hoverHit          HitResult
 	hoverText         string
-	hoverHeaderBtn    string
 	headerButtons     []uiButtonSpan
 	ctxMenu           *contextMenuState
 	pendingClickCol   int
@@ -235,6 +240,7 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 		profile:       opts.BackendProfile,
 		commitFn:      opts.Commit,
 		theme:         theme,
+		layoutOpts:    opts.Layout.normalized(),
 		mode:          opts.Mode,
 		cam:           DefaultCamera(),
 		cols:          cols,
@@ -373,6 +379,8 @@ func (m *Model) SetScreenOffset(col, row int) {
 }
 
 // SetSize resizes the editor viewport in terminal cells.
+// If the user has not manually panned or zoomed the camera yet, SetSize also
+// refits the initial camera framing to the newly reported terminal dimensions.
 func (m *Model) SetSize(cols, rows int) tea.Cmd {
 	cols = max(20, cols)
 	rows = max(8, rows)
@@ -381,6 +389,9 @@ func (m *Model) SetSize(cols, rows int) tea.Cmd {
 	}
 	m.cols = cols
 	m.rows = rows
+	if !m.userMovedCamera {
+		m.fitCameraInitial()
+	}
 	m.vectorDirty = true
 	cmd := m.syncPictureSize()
 	if m.mode == RenderVector {
@@ -607,9 +618,24 @@ func (m *Model) Redo() (tea.Cmd, error) {
 	return cmd, nil
 }
 
-// AutoLayout arranges all nodes left-to-right by topological rank.
+// LayoutOptions returns the active automatic graph arrangement parameters.
+func (m *Model) LayoutOptions() LayoutOptions {
+	return m.layoutOpts
+}
+
+// SetLayoutOptions updates the automatic graph arrangement parameters used by
+// AutoLayout and fallback positioning for nodes without explicit UI coordinates.
+func (m *Model) SetLayoutOptions(opts LayoutOptions) {
+	m.layoutOpts = opts.normalized()
+	m.rebuildScene()
+	m.vectorDirty = true
+}
+
+// AutoLayout arranges all nodes using the configured LayoutOptions (defaulting
+// to Sugiyama/Kahn left-to-right columns with card-height-aware spacing and
+// port-aware barycentric wire crossing reduction).
 func (m *Model) AutoLayout() (tea.Cmd, error) {
-	ops := AutoLayoutOps(m.spec)
+	ops := AutoLayoutOpsWith(m.spec, m.registry, m.layoutOpts)
 	if len(ops) == 0 {
 		return nil, nil
 	}
@@ -626,6 +652,7 @@ func (m *Model) AutoLayout() (tea.Cmd, error) {
 
 // FitToView frames all nodes and groups inside the current canvas viewport.
 func (m *Model) FitToView() {
+	m.userMovedCamera = false
 	m.fitCameraInitial()
 	m.vectorDirty = true
 }
@@ -865,12 +892,24 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 		cwAfter, chAfter := m.pic.CellPixelSize()
-		if (cwAfter != cwBefore || chAfter != chBefore || m.pic.KittySupported() != kittyBefore) && m.mode == RenderVector {
+		cellMetricsChanged := cwAfter != cwBefore || chAfter != chBefore
+		if cellMetricsChanged && !m.userMovedCamera {
+			m.fitCameraInitial()
+		}
+		if (cellMetricsChanged || m.pic.KittySupported() != kittyBefore) && m.mode == RenderVector {
 			m.vectorDirty = true
 		}
 	}
 
+	coalesceVector := false
 	switch ev := msg.(type) {
+	case vectorRefreshTickMsg:
+		m.vectorTickScheduled = false
+		if m.mode == RenderVector && m.vectorDirty {
+			cmds = append(cmds, m.refreshVectorPicture())
+		}
+		return m, tea.Batch(cmds...)
+
 	case tea.WindowSizeMsg:
 		cmds = append(cmds, m.SetSize(ev.Width, ev.Height))
 
@@ -890,6 +929,7 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 		}
 
 	case tea.MouseMotionMsg:
+		coalesceVector = true
 		if cmd := m.handleMouseMotion(ev.Mouse()); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -900,13 +940,20 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 		}
 
 	case tea.MouseWheelMsg:
+		coalesceVector = true
 		if cmd := m.handleMouseWheel(ev.Mouse()); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}
 
 	if m.mode == RenderVector && m.vectorDirty {
-		cmds = append(cmds, m.refreshVectorPicture())
+		if coalesceVector {
+			if cmd := m.scheduleVectorRefresh(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else {
+			cmds = append(cmds, m.refreshVectorPicture())
+		}
 	}
 
 	return m, tea.Batch(cmds...)
@@ -964,6 +1011,33 @@ func (m *Model) syncPictureSize() tea.Cmd {
 	return tea.Batch(visCmd, szCmd)
 }
 
+func (m *Model) scheduleVectorRefresh() tea.Cmd {
+	if m.pic == nil || m.mode != RenderVector || !m.vectorDirty || m.vectorTickScheduled {
+		return nil
+	}
+	m.vectorTickScheduled = true
+	return tea.Tick(16*time.Millisecond, func(time.Time) tea.Msg {
+		return vectorRefreshTickMsg{}
+	})
+}
+
+func (m *Model) canvasVectorPixelSize(canvasCols, bodyRows int) (pxW, pxH int) {
+	cw, ch := 10, 20
+	if m.pic != nil {
+		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
+			cw, ch = pw, ph
+		}
+	}
+	rawW := max(64, max(1, canvasCols)*cw)
+	rawH := max(64, max(1, bodyRows)*ch)
+	if maxEdge := max(rawW, rawH); maxEdge > MaxVectorEdgePx {
+		scale := float64(MaxVectorEdgePx) / float64(maxEdge)
+		rawW = max(64, int(math.Round(float64(rawW)*scale)))
+		rawH = max(64, int(math.Round(float64(rawH)*scale)))
+	}
+	return rawW, rawH
+}
+
 func (m *Model) refreshVectorPicture() tea.Cmd {
 	m.vectorDirty = false
 	if m.pic == nil || m.mode != RenderVector {
@@ -979,15 +1053,7 @@ func (m *Model) refreshVectorPicture() tea.Cmd {
 		szCmd = m.syncPictureSize()
 	}
 
-	cw, ch := m.pic.CellPixelSize()
-	if cw <= 0 {
-		cw = 10
-	}
-	if ch <= 0 {
-		ch = 20
-	}
-	pxW := min(MaxVectorEdgePx, max(64, canvasCols*cw))
-	pxH := min(MaxVectorEdgePx, max(64, bodyRows*ch))
+	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
 
 	backendTag := "GLYPH"
 	if m.pic.Mode() == ntpicture.PictureKitty {
@@ -1030,7 +1096,7 @@ func (m *Model) rebuildScene() {
 	if m.drag.kind == dragWire && m.drag.wire.Active {
 		preview = &m.drag.wire
 	}
-	m.scene = BuildScene(m.spec, m.registry, m.sel, preview)
+	m.scene = BuildSceneWithLayout(m.spec, m.registry, m.sel, preview, m.layoutOpts)
 	if m.drag.kind == dragMarquee {
 		r := NormalizedRect(m.drag.startWorld, m.drag.curWorld)
 		m.scene.Marquee = &r
@@ -1062,14 +1128,9 @@ func (m *Model) fitCameraInitial() {
 		canvasCols = m.cols
 	}
 	bodyRows := max(4, m.rows-2)
-	cw, ch := 10, 20
-	if m.pic != nil {
-		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
-			cw, ch = pw, ph
-		}
-	}
 	if m.scene != nil && m.scene.WorldBounds.W > 0 {
-		m.cam.FitBounds(m.scene.WorldBounds, canvasCols*cw, bodyRows*ch)
+		pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+		m.cam.FitBounds(m.scene.WorldBounds, pxW, pxH)
 	} else {
 		m.cam = DefaultCamera()
 	}
@@ -1084,13 +1145,8 @@ func (m *Model) viewportCenterWorld() Point {
 	if m.mode == RenderGrid {
 		return m.cam.GridToWorld(float64(canvasCols)*0.5, float64(bodyRows)*0.5)
 	}
-	cw, ch := 10, 20
-	if m.pic != nil {
-		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
-			cw, ch = pw, ph
-		}
-	}
-	return m.cam.CellToWorld(float64(canvasCols)*0.5, float64(bodyRows)*0.5, cw, ch)
+	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+	return m.cam.ScreenToWorld(float64(pxW)*0.5, float64(pxH)*0.5)
 }
 
 func (m *Model) pushUndo(snap *nodegraph.Spec) {
@@ -1145,14 +1201,9 @@ func (m *Model) mouseToCanvasWorld(ev tea.Mouse) (Point, Point, bool) {
 		worldPt := m.cam.GridToWorld(float64(localCol), float64(localRow))
 		return worldPt, screenPt, true
 	}
-	cw, ch := 10, 20
-	if m.pic != nil {
-		if pw, ph := m.pic.CellPixelSize(); pw > 0 && ph > 0 {
-			cw, ch = pw, ph
-		}
-	}
-	sx := (float64(localCol) + 0.5) * float64(cw)
-	sy := (float64(localRow) + 0.5) * float64(ch)
+	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+	sx := (float64(localCol) + 0.5) * (float64(pxW) / float64(canvasCols))
+	sy := (float64(localRow) + 0.5) * (float64(pxH) / float64(bodyRows))
 	return m.cam.ScreenToWorld(sx, sy), Point{X: sx, Y: sy}, true
 }
 
@@ -1170,6 +1221,8 @@ func (m *Model) hitTestAt(worldPt Point) HitResult {
 func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 	localCol := ev.X - m.offsetX
 	localRow := ev.Y - m.offsetY
+	m.hoverHit = HitResult{}
+	m.hoverText = ""
 
 	// 1. Header toolbar button clicks (row 0).
 	if localRow == 0 && localCol >= 0 && localCol < m.cols && ev.Button == tea.MouseLeft {
@@ -1527,52 +1580,14 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 	localCol := ev.X - m.offsetX
 	localRow := ev.Y - m.offsetY
 
-	// Passive hover tracking when no button drag is active.
+	// Passive hover tracking when no button drag is active (only sent if an
+	// embedding host explicitly enables AllMotion; Studio uses CellMotion so idle
+	// mouse movement produces zero terminal traffic or row cursor hijacking).
 	if m.drag.kind == dragNone {
-		// 1. Header bar button hover.
-		newHdrHover := ""
-		if localRow == 0 && localCol >= 0 && localCol < m.cols {
-			if len(m.headerButtons) == 0 {
-				_ = m.renderHeaderBar(m.cols)
-			}
-			for _, btn := range m.headerButtons {
-				if localCol >= btn.startCol && localCol < btn.endCol {
-					newHdrHover = btn.id
-					break
-				}
-			}
-		}
-		m.hoverHeaderBtn = newHdrHover
-
-		canvasCols, inspCols := m.splitColumns()
+		canvasCols, _ := m.splitColumns()
 		bodyRows := max(4, m.rows-2)
 
-		// 2. Side-panel hover cursor tracking.
-		if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 2 && localRow <= bodyRows {
-			lineIdx := localRow - 2
-			innerW := max(1, inspCols-2)
-			switch m.focus {
-			case focusPalette:
-				_ = m.renderPaletteLines(innerW)
-				if idx, ok := m.paletteLineItem[lineIdx]; ok {
-					m.paletteCursor = idx
-				}
-			case focusQuickConnect:
-				_ = m.renderQuickConnectLines(innerW)
-				if idx, ok := m.qcLineItem[lineIdx]; ok {
-					m.qcCursor = idx
-				}
-			case focusInspector:
-				if !m.editingField {
-					_ = m.renderInspectorLines(innerW)
-					if idx, ok := m.inspectorLineItem[lineIdx]; ok {
-						m.inspectorRow = idx
-					}
-				}
-			}
-		}
-
-		// 3. Context-menu hover tracking.
+		// Context-menu hover tracking.
 		if m.ctxMenu != nil && localCol >= 0 && localCol < canvasCols && localRow >= 1 && localRow <= bodyRows {
 			cm := ContextMenuOverlay{
 				Title:     m.ctxMenu.title,
@@ -1592,7 +1607,7 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 			return nil
 		}
 
-		// 4. Canvas element hover highlighting (ports, nodes, wires, groups).
+		// Canvas element hover highlighting (ports, nodes, wires, groups).
 		worldPt, _, inCanvas := m.mouseToCanvasWorld(ev)
 		var nextHit HitResult
 		var nextText string
@@ -1649,6 +1664,7 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		if m.drag.rightClickCandidate {
 			return nil
 		}
+		m.userMovedCamera = true
 		dx := (screenPt.X - m.drag.startScreenX) / m.cam.normalized().Zoom
 		dy := (screenPt.Y - m.drag.startScreenY) / m.cam.normalized().Zoom
 		m.cam.PanX = m.drag.startPanX - dx
@@ -1734,6 +1750,12 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		m.drag.moved = true
 		m.drag.wire.CursorPos = worldPt
 		m.rebuildScene()
+		if m.scene.DragPreview != nil && m.scene.DragPreview.SnapTarget != nil {
+			t := m.scene.DragPreview.SnapTarget
+			m.hoverText = fmt.Sprintf("Drop to connect -> %s.%s (%s · compatible)", t.NodeID, t.Name, t.Type)
+		} else {
+			m.hoverText = ""
+		}
 		m.vectorDirty = true
 	}
 	return nil
@@ -1753,6 +1775,8 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 	}
 	defer func() {
 		m.drag = dragState{}
+		m.hoverHit = HitResult{}
+		m.hoverText = ""
 		m.rebuildScene()
 		m.vectorDirty = true
 	}()
@@ -1885,9 +1909,11 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	if ev.Mod&tea.ModShift != 0 {
 		switch ev.Button {
 		case tea.MouseWheelUp:
+			m.userMovedCamera = true
 			m.cam.PanY -= 32 / m.cam.normalized().Zoom
 			m.vectorDirty = true
 		case tea.MouseWheelDown:
+			m.userMovedCamera = true
 			m.cam.PanY += 32 / m.cam.normalized().Zoom
 			m.vectorDirty = true
 		}
@@ -1895,15 +1921,19 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	}
 	switch ev.Button {
 	case tea.MouseWheelUp:
+		m.userMovedCamera = true
 		m.cam.ZoomAt(1.14, screenPt.X, screenPt.Y)
 		m.vectorDirty = true
 	case tea.MouseWheelDown:
+		m.userMovedCamera = true
 		m.cam.ZoomAt(1.0/1.14, screenPt.X, screenPt.Y)
 		m.vectorDirty = true
 	case tea.MouseWheelLeft:
+		m.userMovedCamera = true
 		m.cam.PanX -= 32 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 	case tea.MouseWheelRight:
+		m.userMovedCamera = true
 		m.cam.PanX += 32 / m.cam.normalized().Zoom
 		m.vectorDirty = true
 	}

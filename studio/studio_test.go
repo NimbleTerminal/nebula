@@ -186,10 +186,10 @@ edges:
 		t.Fatal("rogue node was not rolled back after capability rejection")
 	}
 
-	// 6. Studio mouse interactions: AllMotion mode, top-bar buttons, draggable split divider, and right-pane wheel scroll!
+	// 6. Studio mouse interactions: CellMotion mode (no passive motion spam), top-bar buttons, draggable split divider, and right-pane wheel scroll!
 	v := st.View()
-	if v.MouseMode != tea.MouseModeAllMotion {
-		t.Fatalf("expected View().MouseMode == tea.MouseModeAllMotion, got %v", v.MouseMode)
+	if v.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected View().MouseMode == tea.MouseModeCellMotion, got %v", v.MouseMode)
 	}
 
 	findTopBtn := func(id string) int {

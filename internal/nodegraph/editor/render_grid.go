@@ -191,7 +191,7 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 		bodyBG = theme.CardBGSelect
 		borderCol = theme.SelectGlow
 	} else if nb.Hovered {
-		borderCol = rgba(125, 211, 252, 225)
+		borderCol = rgba(148, 163, 184, 220)
 	}
 	borderStyle := ntcanvas.CellStyle{
 		Foreground: toCanvasColor(borderCol),
