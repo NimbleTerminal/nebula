@@ -587,6 +587,9 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	subPx := max(8, int(math.Round(11.0*cam.Zoom)))
 	leftPad := max(4.0, 8.0*cam.Zoom)
 	rightToggleReserve := max(10.0, 18.0*cam.Zoom)
+	if br.X-tl.X < 42 {
+		rightToggleReserve = 3.0
+	}
 	hdrClip := rectClip(imgB, tl.X+leftPad-1, tl.Y+1, br.X-rightToggleReserve, tl.Y+hdrH)
 	showSubtitle := cam.Zoom >= 0.62 && !nb.Collapsed && hdrH >= 20.0
 	titleBaselineY := int(math.Round(tl.Y + hdrH*0.74))

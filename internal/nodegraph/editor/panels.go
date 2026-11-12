@@ -124,19 +124,17 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 	}
 
 	// 3. Canvas & global editor shortcuts.
-	canvasCols, _ := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
-	var centerSX, centerSY float64
-	if m.mode == RenderGrid {
-		centerSX = float64(max(1, canvasCols)) * GridCellWorldW * 0.5
-		centerSY = float64(max(1, bodyRows)) * GridCellWorldH * 0.5
-	} else {
-		pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
-		centerSX = float64(pxW) * 0.5
-		centerSY = float64(pxH) * 0.5
+	key := ev.String()
+	txt := ev.Text
+
+	// Normalize Kitty keyboard protocol shifted/numpad/ctrl zoom keys across all terminals.
+	switch {
+	case key == "+" || key == "=" || key == "shift+=" || key == "ctrl+=" || key == "ctrl++" || key == "ctrl+shift+=" || key == "kp+" || txt == "+" || txt == "=":
+		return m.ZoomBy(1.20)
+	case key == "-" || key == "_" || key == "shift+-" || key == "ctrl+-" || key == "ctrl+_" || key == "ctrl+shift+-" || key == "kp-" || txt == "-" || txt == "_":
+		return m.ZoomBy(1.0 / 1.20)
 	}
 
-	key := ev.String()
 	switch key {
 	case "?":
 		m.focus = focusHelp
@@ -210,24 +208,18 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		cmd, _ := m.AutoLayout()
 		return cmd
 
-	case "0":
+	case "0", "ctrl+0":
 		m.FitToView()
 		if m.mode == RenderVector {
 			return m.refreshVectorPicture()
 		}
 		return nil
 
-	case "+", "=":
-		m.userMovedCamera = true
-		m.cam.ZoomAt(1.18, centerSX, centerSY)
-		m.vectorDirty = true
-		return nil
+	case "1", "ctrl+1":
+		return m.SetZoom(1.0)
 
-	case "-", "_":
-		m.userMovedCamera = true
-		m.cam.ZoomAt(1.0/1.18, centerSX, centerSY)
-		m.vectorDirty = true
-		return nil
+	case "f":
+		return m.FocusSelection()
 
 	case "h", "left":
 		m.userMovedCamera = true
@@ -910,27 +902,31 @@ func (m *Model) renderHeaderBar(width int) string {
 	title := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#F8FAFC")).
-		Render(fmt.Sprintf(" %s ", truncateASCII(m.spec.Name, 18)))
+		Render(fmt.Sprintf(" %s ", truncateASCII(m.spec.Name, 15)))
 
 	type btnSpec struct {
 		id    string
 		label string
 	}
-	modeLabel := "Vector"
+	modeLabel := "Vec"
 	if m.mode == RenderGrid {
 		modeLabel = "Grid"
 	}
+	zoomLabel := fmt.Sprintf("%d%%", int(math.Round(m.cam.normalized().Zoom*100)))
 	buttons := []btnSpec{
 		{id: "add", label: "+Add"},
 		{id: "connect", label: "Wire"},
-		{id: "mode", label: modeLabel},
+		{id: "zoom_out", label: "−"},
+		{id: "zoom_reset", label: zoomLabel},
+		{id: "zoom_in", label: "+"},
 		{id: "fit", label: "Fit"},
 		{id: "layout", label: "Layout"},
+		{id: "mode", label: modeLabel},
+		{id: "inspect", label: "Inspect"},
 		{id: "group", label: "Group"},
 		{id: "delete", label: "Del"},
 		{id: "undo", label: "Undo"},
 		{id: "redo", label: "Redo"},
-		{id: "inspect", label: "Inspect"},
 		{id: "help", label: "?"},
 	}
 
@@ -1131,16 +1127,21 @@ func (m *Model) renderQuickConnectLines(w int) []string {
 func (m *Model) renderHelpLines(w int) []string {
 	raw := []string{
 		"Mouse:",
+		"  Wheel / Ctrl+Whl: Zoom canvas at cursor",
+		"  Alt + Drag      : Scrub-zoom in / out",
+		"  Toolbar − % +   : Click zoom / 100% / Fit",
+		"  Space/Right Drag: Pan canvas",
 		"  Drag Node/Group : Move layout",
 		"  Drag Socket     : Wire / Rewire inlet",
 		"  Shift + Drag    : Box multi-select",
 		"  Double-Click    : Add / Inspect / Splice",
 		"  Right-Click     : Context menu",
-		"  Wheel / Space+Dr: Zoom / Pan",
-		"  Click Toolbar   : +Add, Wire, Fit, etc.",
-		"  Click Inspector : Toggle / [-][+] step",
 		"",
 		"Keyboard:",
+		"  + / -    Zoom in / out",
+		"  1 / 0    Zoom 100% / Fit all",
+		"  f        Focus selected node/group",
+		"  hjkl/Arr Pan canvas",
 		"  a or /   Open Node Palette",
 		"  c        Quick-Connect ports",
 		"  d        Duplicate selected node",
@@ -1148,11 +1149,8 @@ func (m *Model) renderHelpLines(w int) []string {
 		"  n / p    Next / Prev node",
 		"  e        Cycle edges",
 		"  x / Del  Delete selected",
-		"  G        Group selected nodes",
-		"  z        Collapse node/group",
-		"  v        Toggle Vector / Grid",
-		"  g        Toggle Kitty / Glyph",
-		"  + - 0    Zoom in / out / Fit",
+		"  G / z    Group / Collapse",
+		"  v / g    Vector↔Grid / Kitty↔Glyph",
 		"  L        Auto-layout graph",
 		"  u / U    Undo / Redo",
 	}
@@ -1273,6 +1271,22 @@ func (m *Model) executeHeaderButton(id string) tea.Cmd {
 
 	case "mode":
 		return m.ToggleMode()
+
+	case "zoom_in":
+		return m.ZoomBy(1.22)
+
+	case "zoom_out":
+		return m.ZoomBy(1.0 / 1.22)
+
+	case "zoom_reset":
+		if math.Abs(m.cam.normalized().Zoom-1.0) < 0.03 {
+			m.FitToView()
+			if m.mode == RenderVector {
+				return m.refreshVectorPicture()
+			}
+			return nil
+		}
+		return m.SetZoom(1.0)
 
 	case "fit":
 		m.FitToView()
@@ -1552,9 +1566,12 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 			worldPt:   worldPt,
 			actions: []contextMenuAction{
 				{id: "add_here", label: "Add Node Here..."},
-				{id: "layout", label: "Auto-Layout Graph"},
-				{id: "fit", label: "Fit Camera to Graph"},
-				{id: "mode", label: "Toggle Vector / Grid"},
+				{id: "zoom_in", label: "Zoom In (+)"},
+				{id: "zoom_out", label: "Zoom Out (-)"},
+				{id: "zoom_100", label: "Zoom to 100% (1)"},
+				{id: "fit", label: "Fit Camera to Graph (0)"},
+				{id: "layout", label: "Auto-Layout Graph (L)"},
+				{id: "mode", label: "Toggle Vector / Grid (v)"},
 			},
 			hoverIdx: 0,
 		}
@@ -1635,6 +1652,15 @@ func (m *Model) executeContextAction(actionID string, worldPt Point) tea.Cmd {
 			return m.refreshVectorPicture()
 		}
 		return nil
+
+	case "zoom_in":
+		return m.ZoomBy(1.25)
+
+	case "zoom_out":
+		return m.ZoomBy(1.0 / 1.25)
+
+	case "zoom_100":
+		return m.SetZoom(1.0)
 
 	case "mode":
 		return m.ToggleMode()

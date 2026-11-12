@@ -981,14 +981,15 @@ func TestVectorCardTypographyAndCameraRefitRegression(t *testing.T) {
 	sc := BuildSceneWithLayout(spec, reg, Selection{Nodes: []string{"hn"}}, nil, DefaultLayoutOptions())
 
 	// 1. Verify EVERY card header renders visible contrasting text glyphs at ALL zoom
-	// levels down to MinZoom (0.25), and port labels render cleanly at Zoom >= 0.34.
+	// levels down to MinZoom (0.15), and port labels render cleanly at Zoom >= 0.34.
 	zoomCases := []struct {
 		name      string
 		zoom      float64
 		pxW, pxH  int
 		wantPorts bool
 	}{
-		{name: "min_zoom_0.25", zoom: MinZoom, pxW: 520, pxH: 260, wantPorts: false},
+		{name: "min_zoom_0.15", zoom: MinZoom, pxW: 360, pxH: 200, wantPorts: false},
+		{name: "low_zoom_0.25", zoom: 0.25, pxW: 520, pxH: 260, wantPorts: false},
 		{name: "split_pane_0.34", zoom: 0.34, pxW: 680, pxH: 320, wantPorts: true},
 		{name: "mid_zoom_0.48", zoom: 0.48, pxW: 920, pxH: 420, wantPorts: true},
 		{name: "full_zoom_1.00", zoom: 1.00, pxW: 1800, pxH: 640, wantPorts: true},
@@ -1037,6 +1038,9 @@ func TestVectorCardTypographyAndCameraRefitRegression(t *testing.T) {
 
 				leftPad := max(4.0, 8.0*cam.Zoom)
 				rightReserve := max(10.0, 18.0*cam.Zoom)
+				if br.X-tl.X < 42 {
+					rightReserve = 3.0
+				}
 				hx0 := max(0, int(math.Ceil(tl.X+leftPad)))
 				hx1 := min(tc.pxW, int(math.Floor(br.X-rightReserve)))
 				hy0 := max(0, int(math.Ceil(tl.Y+2)))
@@ -1092,7 +1096,7 @@ func TestVectorCardTypographyAndCameraRefitRegression(t *testing.T) {
 	ed := New(spec, reg, Options{
 		BackendProfile: profile,
 		Mode:           RenderVector,
-		Width:          48, // pre-WindowSizeMsg split-pane startup fallback (like studio.New)
+		Width:          28, // narrow pre-WindowSizeMsg fallback clamping to MinZoom
 		Height:         24,
 		ShowInspector:  true,
 	})
@@ -1130,5 +1134,154 @@ func TestVectorCardTypographyAndCameraRefitRegression(t *testing.T) {
 	ed.Update(tea.WindowSizeMsg{Width: 260, Height: 60})
 	if ed.Camera().Zoom <= refitZoom {
 		t.Fatalf("expected FitToView ('0') to re-enable auto-refit on wider terminal: %.3f -> %.3f", refitZoom, ed.Camera().Zoom)
+	}
+}
+
+func TestEditorCanvasZoomControls(t *testing.T) {
+	spec, reg, profile := newFiveStageBranchingSpec(t)
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Mode:           RenderGrid,
+		Width:          140,
+		Height:         40,
+		ShowInspector:  true,
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	_ = ed.View() // populates headerButtons & panel geometry
+
+	findHeaderBtnX := func(id string) int {
+		t.Helper()
+		_ = ed.View()
+		for _, btn := range ed.headerButtons {
+			if btn.id == id {
+				return (btn.startCol + btn.endCol) / 2
+			}
+		}
+		t.Fatalf("header button %q not found in toolbar (%+v)", id, ed.headerButtons)
+		return 0
+	}
+	clickHeaderBtn := func(id string) {
+		t.Helper()
+		x := findHeaderBtnX(id)
+		ed.Update(tea.MouseClickMsg{X: x, Y: 0, Button: tea.MouseLeft})
+		ed.Update(tea.MouseReleaseMsg{X: x, Y: 0, Button: tea.MouseLeft})
+	}
+
+	// 1. Toolbar buttons: zoom_in (+), zoom_out (−), zoom_reset (<pct>% <-> 100%/Fit), and fit.
+	fitZoom := ed.Camera().Zoom
+	clickHeaderBtn("zoom_in")
+	if ed.Camera().Zoom <= fitZoom {
+		t.Fatalf("expected toolbar '+' button to zoom in above %.3f, got %.3f", fitZoom, ed.Camera().Zoom)
+	}
+	afterIn := ed.Camera().Zoom
+	clickHeaderBtn("zoom_out")
+	if ed.Camera().Zoom >= afterIn {
+		t.Fatalf("expected toolbar '−' button to zoom out below %.3f, got %.3f", afterIn, ed.Camera().Zoom)
+	}
+	clickHeaderBtn("zoom_reset")
+	if math.Abs(ed.Camera().Zoom-1.0) > 1e-6 {
+		t.Fatalf("expected toolbar zoom percentage pill to jump to 100%% (1.00), got %.3f", ed.Camera().Zoom)
+	}
+	// Clicking zoom_reset again when already at ~100% toggles back to FitToView!
+	clickHeaderBtn("zoom_reset")
+	if math.Abs(ed.Camera().Zoom-fitZoom) > 1e-4 {
+		t.Fatalf("expected second click on zoom percentage pill at 100%% to FitToView (%.3f), got %.3f", fitZoom, ed.Camera().Zoom)
+	}
+
+	// 2. Plain mouse wheel over canvas zooms smoothly around the cursor's world anchor.
+	cursorCol, cursorRow := 24, 12
+	anchorBefore, _, ok := ed.mouseToCanvasWorld(tea.Mouse{X: cursorCol, Y: cursorRow})
+	if !ok {
+		t.Fatalf("expected (%d, %d) to be inside canvas", cursorCol, cursorRow)
+	}
+	zBefore := ed.Camera().Zoom
+	ed.Update(tea.MouseWheelMsg{X: cursorCol, Y: cursorRow, Button: tea.MouseWheelUp})
+	if ed.Camera().Zoom <= zBefore {
+		t.Fatalf("expected MouseWheelUp over canvas to increase zoom (%.3f -> %.3f)", zBefore, ed.Camera().Zoom)
+	}
+	anchorAfterUp, _, _ := ed.mouseToCanvasWorld(tea.Mouse{X: cursorCol, Y: cursorRow})
+	if math.Hypot(anchorAfterUp.X-anchorBefore.X, anchorAfterUp.Y-anchorBefore.Y) > 1e-4 {
+		t.Fatalf("expected cursor world point to stay anchored during wheel zoom: before=%+v after=%+v", anchorBefore, anchorAfterUp)
+	}
+	zUp := ed.Camera().Zoom
+	ed.Update(tea.MouseWheelMsg{X: cursorCol, Y: cursorRow, Button: tea.MouseWheelDown})
+	if ed.Camera().Zoom >= zUp {
+		t.Fatalf("expected MouseWheelDown over canvas to decrease zoom (%.3f -> %.3f)", zUp, ed.Camera().Zoom)
+	}
+
+	// 3. Ctrl/Alt + MouseWheel over the docked Inspector zooms the canvas instead of scrolling Inspector!
+	ed.SelectNode("hn")
+	ed.focus = focusInspector
+	_ = ed.View()
+	canvasCols, _ := ed.splitColumns()
+	inspRowBefore := ed.inspectorRow
+	zBeforeCtrlWheel := ed.Camera().Zoom
+	ed.Update(tea.MouseWheelMsg{X: canvasCols + 4, Y: 8, Button: tea.MouseWheelUp, Mod: tea.ModCtrl})
+	if ed.Camera().Zoom <= zBeforeCtrlWheel {
+		t.Fatalf("expected Ctrl+MouseWheelUp over Inspector to zoom canvas (%.3f -> %.3f)", zBeforeCtrlWheel, ed.Camera().Zoom)
+	}
+	if ed.inspectorRow != inspRowBefore {
+		t.Fatalf("expected Ctrl+MouseWheelUp over Inspector not to scroll inspectorRow (%d -> %d)", inspRowBefore, ed.inspectorRow)
+	}
+
+	// 4. Alt/Option + Left-Drag scrub-zoom: dragging upward zooms in, dragging downward zooms out.
+	zScrubStart := ed.Camera().Zoom
+	ed.Update(tea.MouseClickMsg{X: 20, Y: 18, Button: tea.MouseLeft, Mod: tea.ModAlt})
+	ed.Update(tea.MouseMotionMsg{X: 20, Y: 8, Button: tea.MouseLeft, Mod: tea.ModAlt})
+	zScrubUp := ed.Camera().Zoom
+	if zScrubUp <= zScrubStart {
+		t.Fatalf("expected Alt+Drag upward to zoom in (%.3f -> %.3f)", zScrubStart, zScrubUp)
+	}
+	ed.Update(tea.MouseMotionMsg{X: 20, Y: 26, Button: tea.MouseLeft, Mod: tea.ModAlt})
+	zScrubDown := ed.Camera().Zoom
+	if zScrubDown >= zScrubStart {
+		t.Fatalf("expected Alt+Drag downward to zoom out below start (%.3f -> %.3f)", zScrubStart, zScrubDown)
+	}
+	ed.Update(tea.MouseReleaseMsg{X: 20, Y: 26, Button: tea.MouseLeft, Mod: tea.ModAlt})
+
+	// 5. Kitty-protocol shifted '+' ('shift+=' with Text "+"), '-', '1' (100%), 'f' (FocusSelection), '0' (FitToView).
+	ed.focus = focusCanvas
+	zBeforeKey := ed.Camera().Zoom
+	ed.Update(tea.KeyPressMsg{Code: '=', Mod: tea.ModShift, Text: "+"})
+	if ed.Camera().Zoom <= zBeforeKey {
+		t.Fatalf("expected Kitty shifted '+' (shift+= / Text='+') to zoom in (%.3f -> %.3f)", zBeforeKey, ed.Camera().Zoom)
+	}
+	zAfterPlus := ed.Camera().Zoom
+	ed.Update(tea.KeyPressMsg{Code: '-', Mod: tea.ModShift, Text: "_"})
+	if ed.Camera().Zoom >= zAfterPlus {
+		t.Fatalf("expected shifted '_' (shift+-) to zoom out (%.3f -> %.3f)", zAfterPlus, ed.Camera().Zoom)
+	}
+	ed.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	if math.Abs(ed.Camera().Zoom-1.0) > 1e-6 {
+		t.Fatalf("expected '1' key to set 100%% zoom (1.00), got %.3f", ed.Camera().Zoom)
+	}
+	ed.SelectNode("hn")
+	ed.Update(tea.KeyPressMsg{Code: '0', Text: "0"})
+	wholeFit := ed.Camera().Zoom
+	ed.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	if ed.Camera().Zoom <= wholeFit {
+		t.Fatalf("expected 'f' (FocusSelection on single node) to zoom tighter than whole-graph fit (%.3f -> %.3f)", wholeFit, ed.Camera().Zoom)
+	}
+
+	// 6. Right-click empty canvas opens Context Menu with "Zoom In (+)" and clicking it zooms in!
+	ed.Update(tea.KeyPressMsg{Code: '0', Text: "0"})
+	zCtxBefore := ed.Camera().Zoom
+	// Top-left corner (X=2, Y=2) is empty canvas background outside node cards.
+	ed.Update(tea.MouseClickMsg{X: 2, Y: 2, Button: tea.MouseRight})
+	ed.Update(tea.MouseReleaseMsg{X: 2, Y: 2, Button: tea.MouseRight})
+	if ed.Scene().ContextMenu == nil {
+		t.Fatal("expected right-click on empty canvas to open ContextMenu")
+	}
+	c0, r0, _, _ := ed.Scene().ContextMenu.CellBounds(canvasCols, max(4, ed.rows-2))
+	// Item index 1 in Canvas context menu is "Zoom In (+)" -> canvasRow = r0 + 2 + 1, editor Y = canvasRow + 1.
+	ed.Update(tea.MouseClickMsg{X: c0 + 3, Y: r0 + 2 + 1 + 1, Button: tea.MouseLeft})
+	ed.Update(tea.MouseReleaseMsg{X: c0 + 3, Y: r0 + 2 + 1 + 1, Button: tea.MouseLeft})
+	if ed.Camera().Zoom <= zCtxBefore {
+		t.Fatalf("expected clicking 'Zoom In (+)' in canvas context menu to increase zoom (%.3f -> %.3f)", zCtxBefore, ed.Camera().Zoom)
 	}
 }

@@ -74,6 +74,7 @@ type activeDragKind uint8
 const (
 	dragNone activeDragKind = iota
 	dragPan
+	dragZoom
 	dragNodes
 	dragGroup
 	dragWire
@@ -88,6 +89,7 @@ type dragState struct {
 	startScreenY        float64
 	startPanX           float64
 	startPanY           float64
+	startZoom           float64
 	moved               bool
 	rightClickCandidate bool
 	rightClickCol       int
@@ -669,6 +671,120 @@ func (m *Model) FitToView() {
 	m.userMovedCamera = false
 	m.fitCameraInitial()
 	m.vectorDirty = true
+}
+
+func (m *Model) viewportCenterScreen() (sx, sy float64) {
+	canvasCols, _ := m.splitColumns()
+	if canvasCols <= 0 {
+		canvasCols = m.cols
+	}
+	bodyRows := max(4, m.rows-2)
+	if m.mode == RenderGrid {
+		return float64(max(1, canvasCols)) * GridCellWorldW * 0.5, float64(max(1, bodyRows)) * GridCellWorldH * 0.5
+	}
+	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+	return float64(pxW) * 0.5, float64(pxH) * 0.5
+}
+
+// ZoomBy multiplies the camera zoom around the center of the active canvas
+// viewport and schedules a canvas refresh.
+func (m *Model) ZoomBy(factor float64) tea.Cmd {
+	m.userMovedCamera = true
+	cx, cy := m.viewportCenterScreen()
+	m.cam.ZoomAt(factor, cx, cy)
+	m.vectorDirty = true
+	if m.mode == RenderVector {
+		return m.refreshVectorPicture()
+	}
+	return nil
+}
+
+// SetZoom sets an exact camera zoom level (clamped to [MinZoom, MaxZoom]),
+// centering on the primary selected node/group when one is selected, or keeping
+// the current viewport center anchored otherwise.
+func (m *Model) SetZoom(targetZoom float64) tea.Cmd {
+	m.userMovedCamera = true
+	z := min(MaxZoom, max(MinZoom, targetZoom))
+	anchorWorld := m.viewportCenterWorld()
+	if m.scene != nil {
+		if id := m.sel.PrimaryNode(); id != "" {
+			if idx, ok := m.scene.NodeByID[id]; ok {
+				b := m.scene.Nodes[idx].Bounds
+				anchorWorld = Point{X: b.X + b.W*0.5, Y: b.Y + b.H*0.5}
+			}
+		} else if m.sel.Group != "" {
+			for _, gb := range m.scene.Groups {
+				if gb.ID == m.sel.Group {
+					anchorWorld = Point{X: gb.Bounds.X + gb.Bounds.W*0.5, Y: gb.Bounds.Y + gb.Bounds.H*0.5}
+					break
+				}
+			}
+		}
+	}
+	cx, cy := m.viewportCenterScreen()
+	m.cam.Zoom = z
+	m.cam.PanX = anchorWorld.X - cx/z
+	m.cam.PanY = anchorWorld.Y - cy/z
+	m.vectorDirty = true
+	if m.mode == RenderVector {
+		return m.refreshVectorPicture()
+	}
+	return nil
+}
+
+// FocusSelection frames the currently selected node(s) or group snugly inside
+// the canvas viewport (or fits the entire graph if nothing is selected).
+func (m *Model) FocusSelection() tea.Cmd {
+	if m.scene == nil {
+		m.FitToView()
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+	}
+	var bounds Rect
+	if len(m.sel.Nodes) > 0 {
+		for _, id := range m.sel.Nodes {
+			if idx, ok := m.scene.NodeByID[id]; ok {
+				bounds = bounds.Union(m.scene.Nodes[idx].Bounds)
+			}
+		}
+	} else if m.sel.Group != "" {
+		for _, gb := range m.scene.Groups {
+			if gb.ID == m.sel.Group {
+				bounds = gb.Bounds
+				break
+			}
+		}
+	}
+	if bounds.W <= 0 || bounds.H <= 0 {
+		m.FitToView()
+		if m.mode == RenderVector {
+			return m.refreshVectorPicture()
+		}
+		return nil
+	}
+	m.userMovedCamera = true
+	canvasCols, _ := m.splitColumns()
+	if canvasCols <= 0 {
+		canvasCols = m.cols
+	}
+	bodyRows := max(4, m.rows-2)
+	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+	m.cam.FitBounds(bounds.Expand(32, 24), pxW, pxH)
+	if m.cam.Zoom > 1.35 {
+		m.cam.Zoom = 1.35
+		cx, cy := m.viewportCenterScreen()
+		centerX := bounds.X + bounds.W*0.5
+		centerY := bounds.Y + bounds.H*0.5
+		m.cam.PanX = centerX - cx/m.cam.Zoom
+		m.cam.PanY = centerY - cy/m.cam.Zoom
+	}
+	m.vectorDirty = true
+	if m.mode == RenderVector {
+		return m.refreshVectorPicture()
+	}
+	return nil
 }
 
 // AddNodeFromType instantiates a node of typeID at the center of the current
@@ -1425,7 +1541,21 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 	}
 	m.editingField = false
 
-	// 4. Middle mouse or Space+left mouse pans immediately; Right mouse pans on drag or opens Context Menu on stationary click!
+	// 4a. Alt/Option + Left-drag smoothly scrub-zooms around the clicked world point!
+	if ev.Button == tea.MouseLeft && ev.Mod&tea.ModAlt != 0 {
+		m.pendingPureClick = false
+		m.drag = dragState{
+			kind:         dragZoom,
+			startWorld:   worldPt,
+			startScreenX: screenPt.X,
+			startScreenY: screenPt.Y,
+			startZoom:    m.cam.normalized().Zoom,
+		}
+		m.statusMsg = "Drag up/right to zoom in · down/left to zoom out"
+		return modalCloseCmd
+	}
+
+	// 4b. Middle mouse or Space+left mouse pans immediately; Right mouse pans on drag or opens Context Menu on stationary click!
 	if ev.Button == tea.MouseMiddle || (ev.Button == tea.MouseLeft && m.spaceHeld) {
 		m.pendingPureClick = false
 		m.drag = dragState{
@@ -1778,11 +1908,42 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 	}
 
 	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
-	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragMarquee {
+	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragZoom && m.drag.kind != dragMarquee {
 		return nil
 	}
 
 	switch m.drag.kind {
+	case dragZoom:
+		// Compute continuous screen-space delta even if cursor drags past canvas edge.
+		localCol := ev.X - m.offsetX
+		localRow := ev.Y - m.offsetY - 1
+		canvasCols, _ := m.splitColumns()
+		bodyRows := max(4, m.rows-2)
+		var curSX, curSY float64
+		if m.mode == RenderGrid {
+			curSX = float64(localCol) * GridCellWorldW
+			curSY = float64(localRow) * GridCellWorldH
+		} else {
+			pxW, pxH := m.canvasVectorPixelSize(max(1, canvasCols), bodyRows)
+			curSX = (float64(localCol) + 0.5) * (float64(pxW) / float64(max(1, canvasCols)))
+			curSY = (float64(localRow) + 0.5) * (float64(pxH) / float64(bodyRows))
+		}
+		// Dragging up (-dy) or right (+dx) zooms in smoothly around startScreen/startWorld.
+		delta := (m.drag.startScreenY - curSY) + (curSX-m.drag.startScreenX)*0.65
+		m.drag.moved = true
+		m.userMovedCamera = true
+		nextZoom := min(MaxZoom, max(MinZoom, m.drag.startZoom*math.Pow(1.0055, delta)))
+		m.cam.Zoom = nextZoom
+		m.cam.PanX = m.drag.startWorld.X - m.drag.startScreenX/nextZoom
+		m.cam.PanY = m.drag.startWorld.Y - m.drag.startScreenY/nextZoom
+		m.perf.DragMoves++
+		m.emitPerfEvent(PerfEvent{
+			Kind:      "drag_move",
+			Timestamp: time.Now(),
+			DragKind:  m.drag.kind.String(),
+		})
+		m.vectorDirty = true
+
 	case dragPan:
 		distPx := math.Hypot(screenPt.X-m.drag.startScreenX, screenPt.Y-m.drag.startScreenY)
 		if distPx >= 5.0 {
@@ -2051,9 +2212,10 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	localRow := ev.Y - m.offsetY
 	canvasCols, inspCols := m.splitColumns()
 	bodyRows := max(4, m.rows-2)
+	forceZoomMod := ev.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModSuper) != 0
 
-	// Scroll side panel lists when wheeling over the docked panel!
-	if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 1 && localRow <= bodyRows {
+	// Scroll side panel lists when wheeling over the docked panel (unless Ctrl/Alt/Cmd is held to zoom!).
+	if !forceZoomMod && inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 1 && localRow <= bodyRows {
 		delta := 0
 		switch ev.Button {
 		case tea.MouseWheelUp:
@@ -2083,10 +2245,15 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 
 	_, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
 	if !inCanvas {
-		return nil
+		if forceZoomMod && localCol >= 0 && localCol < m.cols && localRow >= 0 && localRow < m.rows {
+			cx, cy := m.viewportCenterScreen()
+			screenPt = Point{X: cx, Y: cy}
+		} else {
+			return nil
+		}
 	}
-	// Shift+Wheel pans vertically; Ctrl/Alt+Wheel or plain Wheel zooms smoothly!
-	if ev.Mod&tea.ModShift != 0 {
+	// Shift+Wheel pans vertically; Ctrl/Alt/Cmd+Wheel or plain Wheel zooms smoothly!
+	if ev.Mod&tea.ModShift != 0 && !forceZoomMod {
 		switch ev.Button {
 		case tea.MouseWheelUp:
 			m.userMovedCamera = true
@@ -2102,11 +2269,11 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	switch ev.Button {
 	case tea.MouseWheelUp:
 		m.userMovedCamera = true
-		m.cam.ZoomAt(1.14, screenPt.X, screenPt.Y)
+		m.cam.ZoomAt(1.16, screenPt.X, screenPt.Y)
 		m.vectorDirty = true
 	case tea.MouseWheelDown:
 		m.userMovedCamera = true
-		m.cam.ZoomAt(1.0/1.14, screenPt.X, screenPt.Y)
+		m.cam.ZoomAt(1.0/1.16, screenPt.X, screenPt.Y)
 		m.vectorDirty = true
 	case tea.MouseWheelLeft:
 		m.userMovedCamera = true

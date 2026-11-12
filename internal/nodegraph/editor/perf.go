@@ -59,6 +59,8 @@ func (k activeDragKind) String() string {
 	switch k {
 	case dragPan:
 		return "pan"
+	case dragZoom:
+		return "zoom"
 	case dragNodes:
 		return "nodes"
 	case dragGroup:

@@ -544,7 +544,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "Triggered live event sources"
 				return m, nil
 			}
-			if m.focusRightPane || m.layout == LayoutOutputFull {
+			if m.layout == LayoutOutputFull {
 				switch key {
 				case "j", "down":
 					m.scrollY++
@@ -553,6 +553,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.scrollY = max(0, m.scrollY-1)
 					return m, nil
 				case "0", "home":
+					m.scrollY = 0
+					return m, nil
+				}
+			} else if m.focusRightPane {
+				switch key {
+				case "j", "down":
+					m.scrollY++
+					return m, nil
+				case "k", "up":
+					m.scrollY = max(0, m.scrollY-1)
+					return m, nil
+				case "home":
 					m.scrollY = 0
 					return m, nil
 				}
@@ -631,6 +643,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.scrollY += 3
 			}
 			return m, nil
+		}
+		if m.layout == LayoutSplit && mev.X < leftW {
+			m.focusRightPane = false
 		}
 	}
 

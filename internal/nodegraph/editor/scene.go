@@ -29,8 +29,8 @@ const (
 	GroupPadBottom      = 20.0
 	GroupHeaderHeight   = 26.0
 
-	MinZoom = 0.25
-	MaxZoom = 3.00
+	MinZoom = 0.15
+	MaxZoom = 4.00
 
 	GridCellWorldW = 10.0
 	GridCellWorldH = 20.0
