@@ -5,6 +5,7 @@ go 1.26.8
 toolchain go1.27.4
 
 require (
+	charm.land/bubbles/v2 v2.2.1
 	charm.land/bubbletea/v2 v2.1.1
 	charm.land/lipgloss/v2 v2.1.0
 	github.com/charmbracelet/x/ansi v0.11.9
@@ -18,6 +19,7 @@ require (
 	github.com/tetratelabs/wazero v1.12.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/image v0.48.0
+	nimbleterminal.dev/booba v0.13.0
 	nimbleterminal.dev/nt3d v0.9.0
 	nimbleterminal.dev/ntcanvas v0.1.4
 	nimbleterminal.dev/ntfonts v0.3.1
@@ -28,7 +30,6 @@ require (
 )
 
 require (
-	charm.land/bubbles/v2 v2.2.1 // indirect
 	github.com/NimbleMarkets/oksvg v0.1.6 // indirect
 	github.com/alecthomas/chroma/v2 v2.27.0 // indirect
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
@@ -59,7 +60,7 @@ require (
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	google.golang.org/protobuf v1.34.2 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
 	nimbleterminal.dev/ntconfine v0.2.0 // indirect
 	nimbleterminal.dev/ntconfine/pkg/confine v0.2.0 // indirect
 	nimbleterminal.dev/ntmediabox v0.2.0 // indirect
@@ -72,3 +73,5 @@ replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-2026
 
 // Vector rendering fork used by nttypeset and ntsvg (same as nthtml).
 replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.0
+
+tool nimbleterminal.dev/booba/cmd/booba-assets

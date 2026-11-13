@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -389,20 +390,27 @@ edges:
 		t.Fatalf("mcp.NewServer(Studio): %v", err)
 	}
 
-	ln, err := mcp.ListenLoopback(ctx, "127.0.0.1:0", liveSrv)
-	if err != nil {
-		t.Fatalf("ListenLoopback: %v", err)
-	}
-	defer func() { _ = ln.Close() }()
-
-	// Bridge stdio pipes through ConnectStdio (exercising `nebula mcp --connect <addr>`).
 	c2bR, c2bW := io.Pipe()
 	b2cR, b2cW := io.Pipe()
 	bridgeDone := make(chan error, 1)
-	go func() {
-		bridgeDone <- mcp.ConnectStdio(ctx, ln.Addr(), c2bR, b2cW)
-		_ = b2cW.Close()
-	}()
+	if runtime.GOOS == "js" {
+		go func() {
+			bridgeDone <- liveSrv.ServeStdio(ctx, c2bR, b2cW)
+			_ = b2cW.Close()
+		}()
+	} else {
+		ln, err := mcp.ListenLoopback(ctx, "127.0.0.1:0", liveSrv)
+		if err != nil {
+			t.Fatalf("ListenLoopback: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		// Bridge stdio pipes through ConnectStdio (exercising `nebula mcp --connect <addr>`).
+		go func() {
+			bridgeDone <- mcp.ConnectStdio(ctx, ln.Addr(), c2bR, b2cW)
+			_ = b2cW.Close()
+		}()
+	}
 
 	client := ngmcp.NewClient(b2cR, c2bW)
 	defer func() {

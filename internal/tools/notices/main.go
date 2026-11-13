@@ -39,6 +39,7 @@ func run() error {
 		"-f",
 		`{{with .Module}}{{.Path}}	{{if .Replace}}{{with .Replace}}{{.Path}}	{{.Version}}	{{.Dir}}{{end}}{{else}}{{.Path}}	{{.Version}}	{{.Dir}}{{end}}{{end}}`,
 		"./cmd/nebula",
+		"./examples/m9-browser",
 	)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

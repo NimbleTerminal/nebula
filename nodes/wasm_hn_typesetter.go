@@ -14,7 +14,8 @@ var WASMHNTypesetterID = nodegraph.MustParseTypeID("wasm/neomantra.hn-typesetter
 
 // WASMHNTypesetterDescriptor returns the NodeDescriptor for
 // wasm/neomantra.hn-typesetter@1, backed by a Go-compiled WASI preview 1
-// reactor module running under Nebula's Extism/wazero NodeHost.
+// reactor module running under Nebula's NodeHost (Extism/wazero on native
+// targets and globalThis.WebAssembly on js/wasm).
 func WASMHNTypesetterDescriptor() nebula.NodeDescriptor {
 	td := hnTypesetterTypeDef(
 		WASMHNTypesetterID,

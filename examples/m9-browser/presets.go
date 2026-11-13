@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Neomantra Corp. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
+
+package main
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+
+	"nimbleterminal.dev/nebula"
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+)
+
+//go:embed gpu-3d-studio.yaml
+var gpu3DStudioYAML []byte
+
+//go:embed wasm-hn-studio.yaml
+var wasmHNStudioYAML []byte
+
+//go:embed live-hn-studio.yaml
+var liveHNStudioYAML []byte
+
+// Preset describes a self-contained browser/native Nebula Studio patch.
+type Preset struct {
+	ID             string
+	Title          string
+	Description    string
+	SpecYAML       []byte
+	Grants         []string
+	OfflineFixture bool
+}
+
+var presets = []Preset{
+	{
+		ID:          "gpu-3d",
+		Title:       "WebGPU Compute & 3D Diorama Studio",
+		Description: "Zero-readback WGSL plasma compute -> nt3d 3D diorama -> bloom -> surface/nt3d (WebGPU or CPU fallback).",
+		SpecYAML:    gpu3DStudioYAML,
+		Grants:      []string{"gpu"},
+	},
+	{
+		ID:             "wasm-hn",
+		Title:          "Nested WASI Hacker News & Dual-Surface Studio",
+		Description:    "Browser-in-browser WASI hn-typesetter + transform/filter + nthtml & Kitty raster preview (offline fixture).",
+		SpecYAML:       wasmHNStudioYAML,
+		Grants:         []string{"net:hn.nebula.local"},
+		OfflineFixture: true,
+	},
+	{
+		ID:          "live-hn",
+		Title:       "Live Browser Fetch + WASI Hacker News",
+		Description: "Live HTTPS browser fetch() from hn.algolia.com under fail-closed net:hn.algolia.com capability.",
+		SpecYAML:    liveHNStudioYAML,
+		Grants:      []string{"net:hn.algolia.com"},
+	},
+}
+
+func lookupPreset(id string) (Preset, error) {
+	for _, p := range presets {
+		if p.ID == id {
+			return p, nil
+		}
+	}
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, wasm-hn, or live-hn)", id)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func buildPresetPolicy(p Preset, gpuBackend nebula.GPUBackendMode) (nebula.Policy, error) {
+	grants := make([]nodegraph.Capability, 0, len(p.Grants))
+	for _, raw := range p.Grants {
+		capVal, err := nodegraph.ParseCapability(raw)
+		if err != nil {
+			return nebula.Policy{}, err
+		}
+		grants = append(grants, capVal)
+	}
+
+	var transport http.RoundTripper
+	if p.OfflineFixture {
+		payload := buildOfflineHNFixture()
+		transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() != "hn.nebula.local" {
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader([]byte("not found"))),
+					Request:    req,
+				}, nil
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json; charset=utf-8")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Request:    req,
+			}, nil
+		})
+	}
+
+	return nebula.Policy{
+		Grants:        grants,
+		GPUBackend:    gpuBackend,
+		HTTPTransport: transport,
+	}, nil
+}
+
+func buildOfflineHNFixture() []byte {
+	type story struct {
+		ID          int64  `json:"id"`
+		Title       string `json:"title"`
+		URL         string `json:"url"`
+		By          string `json:"by"`
+		Score       int64  `json:"score"`
+		Descendants int64  `json:"descendants"`
+	}
+	items := []story{
+		{
+			ID:          43990001,
+			Title:       "Nebula M9: Realtime Media Dataflow & Visual Editor Running Locally in the Browser",
+			URL:         "https://nimbleterminal.dev/nebula",
+			By:          "neomantra",
+			Score:       542,
+			Descendants: 164,
+		},
+		{
+			ID:          43990002,
+			Title:       "Nested WebAssembly Sandboxes: Hosting WASI Preview 1 Nodes Inside Go js/wasm",
+			URL:         "https://nimbleterminal.dev/blog/wasm-in-wasm",
+			By:          "evan",
+			Score:       389,
+			Descendants: 112,
+		},
+		{
+			ID:          43990003,
+			Title:       "Zero-Readback WebGPU Compute & 3D Diorama Pipelines with ntgpuimage and nt3d",
+			URL:         "https://nimbleterminal.dev/nt3d",
+			By:          "gpu_alchemist",
+			Score:       318,
+			Descendants: 87,
+		},
+		{
+			ID:          43990004,
+			Title:       "Booba + ntwebterm: Ghostty VT100 & Kitty Pixel Graphics in Any Web Browser",
+			URL:         "https://nimbleterminal.dev/booba",
+			By:          "vt_hacker",
+			Score:       294,
+			Descendants: 76,
+		},
+		{
+			ID:          43990005,
+			Title:       "Why Declarative Dataflow Specs Should Never Become Turing-Complete Languages",
+			URL:         "https://nimbleterminal.dev/ntnodegraph",
+			By:          "patchcord",
+			Score:       261,
+			Descendants: 93,
+		},
+		{
+			ID:          43990006,
+			Title:       "Hot-Reloading Stateful Audio/Visual Graphs Without Restarting Live Nodes",
+			URL:         "https://cycling74.com/",
+			By:          "dsp_artisan",
+			Score:       229,
+			Descendants: 54,
+		},
+		{
+			ID:          43990007,
+			Title:       "Fail-Closed Capabilities for Agentic MCP Co-Editing of Live Pipelines",
+			URL:         "https://modelcontextprotocol.io/",
+			By:          "sec_architect",
+			Score:       198,
+			Descendants: 61,
+		},
+		{
+			ID:          43990008,
+			Title:       "Constrained HTML/CSS Typesetting to Terminal Cells and RGBA8 Surfaces with nthtml",
+			URL:         "https://nimbleterminal.dev/nthtml",
+			By:          "typesetter",
+			Score:       175,
+			Descendants: 42,
+		},
+	}
+	raw, _ := json.Marshal(map[string]any{"stories": items})
+	return raw
+}

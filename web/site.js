@@ -1,0 +1,99 @@
+import { BoobaTerminal, installActionBar, installRendererHud, parseRendererFromURL } from './booba/booba.js';
+
+const presets = {
+  'gpu-3d': 'WebGPU Compute & 3D Diorama',
+  'wasm-hn': 'Nested WASI Hacker News Studio',
+  'live-hn': 'Live Browser Fetch + WASI',
+};
+
+const help = {
+  'gpu-3d': 'Drag nodes or divider · F: layout (Split/Graph/Output) · v: vector/grid · i: inspector (tune shader/3D params live) · a: add node · Ctrl+S: export YAML · q: quit.',
+  'wasm-hn': 'Nested WASI hn-typesetter running inside js/wasm · i: select filter & set keyword · b: re-trigger wave · F: layout · u/U: undo/redo · Ctrl+S: export YAML · q: quit.',
+  'live-hn': 'Fetches live front-page stories from hn.algolia.com via browser fetch() under net:hn.algolia.com · b: refresh · i: filter stories · F: layout · q: quit.',
+};
+
+const params = new URLSearchParams(location.search);
+const requested = params.get('preset');
+const preset = Object.hasOwn(presets, requested) ? requested : 'gpu-3d';
+const gpuBackend = params.get('gpu') || 'auto';
+
+const status = document.querySelector('#status');
+document.querySelector('#title').textContent = presets[preset];
+document.title = `${presets[preset]} · Nebula Studio`;
+
+const restart = new URL(location.href);
+restart.searchParams.set('preset', preset);
+document.querySelector('#restart').href = restart.href;
+
+for (const link of document.querySelectorAll('[data-preset]')) {
+  if (link.dataset.preset === preset) {
+    link.setAttribute('aria-current', 'page');
+  }
+}
+document.querySelector('#help').textContent = help[preset];
+
+function failed(error) {
+  status.dataset.error = '';
+  status.textContent = `Could not run Nebula Studio: ${error.message}. Try Restart.`;
+  console.error(error);
+}
+
+async function main() {
+  const go = new Go();
+  go.argv = ['nebula-studio', '--preset', preset, '--gpu-backend', gpuBackend];
+
+  const response = await fetch('demos/nebula-studio.wasm');
+  if (!response.ok) {
+    throw new Error(`Download failed (${response.status})`);
+  }
+
+  let instance;
+  if (typeof WebAssembly.instantiateStreaming === 'function') {
+    try {
+      ({ instance } = await WebAssembly.instantiateStreaming(response.clone(), go.importObject));
+    } catch {
+      const bytes = await response.arrayBuffer();
+      ({ instance } = await WebAssembly.instantiate(bytes, go.importObject));
+    }
+  } else {
+    const bytes = await response.arrayBuffer();
+    ({ instance } = await WebAssembly.instantiate(bytes, go.importObject));
+  }
+
+  const running = go.run(instance);
+  running.then(() => {
+    status.textContent = 'Session ended. Choose Restart or another preset above to run again.';
+  }, failed);
+
+  const terminal = new BoobaTerminal('terminal', {
+    renderer: parseRendererFromURL(),
+    allowOSC7501Actions: true,
+    theme: { background: '#0b0f19', foreground: '#e2e8f0' },
+  });
+  await terminal.init();
+
+  terminal.setActionKeyEncoder({
+    canEncode: gesture => terminal.encodeKey(gesture) !== null,
+    encode: gesture => terminal.encodeKey(gesture),
+  });
+  installActionBar(terminal.actions, {
+    parent: document.querySelector('#controls'),
+    openKeyboard: () => terminal.focus(),
+    onLayout: () => terminal.fitAddon?.fit(),
+  });
+  terminal.onActionError = failed;
+  window.addEventListener('pagehide', () => terminal.dispose(), { once: true });
+
+  terminal.connectWasm();
+  terminal.focus();
+
+  installRendererHud(terminal.term, {
+    parent: document.querySelector('.terminal-frame'),
+    position: 'absolute',
+    bindToggleHotkey: false,
+  });
+
+  status.textContent = 'Running 100% locally in your browser (Go js/wasm + nested WASI + WebGPU/CPU). No backend server required.';
+}
+
+main().catch(failed);

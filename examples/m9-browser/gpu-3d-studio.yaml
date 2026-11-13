@@ -1,0 +1,82 @@
+version: 1
+name: m9-gpu-3d-studio
+description: Browser WebGPU & CPU-fallback 3D dataflow studio (WGSL plasma compute -> nt3d 3D diorama -> bloom -> surface/nt3d).
+groups:
+  gpu_pipeline:
+    label: Browser WebGPU Pipeline
+    nodes: [bloom, diorama, plasma]
+nodes:
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.7
+      threshold: 0.52
+    ui:
+      x: 860
+      y: 120
+      label: WGSL Bloom Pass
+  clock:
+    type: source/timer@1
+    params:
+      interval: 120ms
+    ui:
+      x: 40
+      y: 120
+      label: Frame Pulse
+  diorama:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#0b1020'
+      distance: 3.4
+      fov: 45
+      grid: true
+      height: 180
+      mesh: diorama
+      pitch: 22
+      spin: 14
+      width: 288
+      yaw: 32
+    ui:
+      x: 580
+      y: 120
+      label: 3D Diorama Scene
+  plasma:
+    type: gpu/compute@1
+    capabilities: [gpu]
+    params:
+      height: 180
+      kernel: plasma
+      palette: nebula
+      scale: 4.5
+      speed: 1.4
+      width: 288
+    ui:
+      x: 300
+      y: 120
+      label: WGSL Plasma Albedo
+  viewport:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 52
+      max_rows: 18
+      mesh: quad
+      mode: auto
+      renderer: auto
+      title: Nebula Browser · GPU Compute -> 3D Diorama -> Bloom
+    ui:
+      x: 1140
+      y: 120
+      label: NT3D Viewport
+edges:
+  - from: bloom.texture
+    to: viewport.texture
+  - from: clock.tick
+    to: plasma.trigger
+  - from: diorama.texture
+    to: bloom.texture
+  - from: plasma.texture
+    to: diorama.albedo

@@ -1,0 +1,87 @@
+version: 1
+name: m9-wasm-hn-studio
+description: Browser-in-Browser WASI Hacker News studio (source/http -> transform/filter -> nested WASI hn-typesetter -> nthtml + raster preview).
+groups:
+  wasm_transform:
+    label: Nested WASI Sandbox + Filter
+    nodes: [filter, typeset]
+nodes:
+  bang:
+    type: source/timer@1
+    params:
+      interval: 60s
+    ui:
+      x: 40
+      y: 60
+      label: Manual Trigger
+  filter:
+    type: transform/filter@1
+    params:
+      field: title
+      keyword: ""
+    ui:
+      x: 340
+      y: 140
+      label: Story Filter
+  hn:
+    type: source/http@1
+    capabilities: ['net:hn.nebula.local']
+    params:
+      poll: 0s
+      url: https://hn.nebula.local/v0/topstories.json
+    ui:
+      x: 40
+      y: 200
+      label: HN Fixture Source
+  preview:
+    type: surface/image@1
+    params:
+      columns: 52
+      max_rows: 16
+      mode: auto
+      title: Browser Kitty / Glyph Raster Preview
+    ui:
+      x: 1220
+      y: 220
+      label: Kitty Raster Surface
+  raster:
+    type: surface/nthtml@1
+    params:
+      mode: raster
+      width: 520
+    ui:
+      x: 920
+      y: 220
+      label: NTHTML Rasterizer
+  typeset:
+    type: wasm/neomantra.hn-typesetter@1
+    params:
+      limit: 8
+      title: Hacker News — Nested WASI in Browser
+    ui:
+      x: 630
+      y: 140
+      label: WASI HN Typesetter
+  view:
+    type: surface/nthtml@1
+    params:
+      columns: 72
+      mode: tty
+    ui:
+      x: 920
+      y: 60
+      label: NTHTML Document Surface
+edges:
+  - from: bang.tick
+    to: hn.trigger
+  - from: filter.out
+    to: typeset.json
+  - from: hn.body
+    to: filter.in
+  - from: raster.frame
+    to: preview.frame
+    kind: frame
+  - from: typeset.document
+    to: raster.document
+  - from: typeset.document
+    to: view.document

@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d
+  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -114,6 +114,7 @@ tasks:
       - go build -mod=readonly -o bin/m6-editor{{.EXE}} ./examples/m6-editor
       - go build -mod=readonly -o bin/m7-mcp{{.EXE}} ./examples/m7-mcp
       - go build -mod=readonly -o bin/m8-gpu-3d{{.EXE}} ./examples/m8-gpu-3d
+      - go build -mod=readonly -o bin/m9-browser{{.EXE}} ./examples/m9-browser
 
   test:
     desc: Run the test suite under the race detector
@@ -126,12 +127,57 @@ tasks:
       - go vet -mod=readonly ./...
 
   wasm:
-    desc: Compile packages for js/wasm (browser gate from Milestone 1)
+    desc: Compile and vet packages for js/wasm (browser gate from Milestone 1)
     env:
       GOOS: js
       GOARCH: wasm
     cmds:
+      - go vet -mod=readonly {{.WASM_PKGS}}
       - go build {{.WASM_PKGS}}
+
+  test-wasm:
+    desc: Run Nebula, editor, Studio, MCP, and nested WASI guest tests under Node js/wasm
+    env:
+      GOOS: js
+      GOARCH: wasm
+    cmds:
+      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser'
+
+  build-wasm:
+    desc: Build the browser Nebula Studio WebAssembly binary
+    env:
+      GOOS: js
+      GOARCH: wasm
+    cmds:
+      - mkdir -p web/demos
+      - go build -mod=readonly -o web/demos/nebula-studio.wasm ./examples/m9-browser
+
+  build-wasm-site:
+    desc: Build browser Nebula Studio WASM, export booba/ntwebterm assets, and run site smoke checks
+    cmds:
+      - task: build-wasm
+      - go tool booba-assets --no-index web/
+      - cp LICENSE LICENSE-COMMERCIAL.md THIRD_PARTY_NOTICES.md web/
+      - task: check-site
+
+  check-site:
+    desc: Validate browser JavaScript syntax, required site assets, and headless WASM Studio sessions
+    cmds:
+      - node --check web/site.js
+      - node scripts/check-site.mjs
+      - node scripts/smoke-wasm.mjs gpu-3d
+      - node scripts/smoke-wasm.mjs wasm-hn
+
+  serve-wasm-site:
+    desc: Build and serve browser Nebula Studio at http://127.0.0.1:8000/web/
+    cmds:
+      - task: build-wasm-site
+      - python3 -m http.server 8000 --bind 127.0.0.1
+
+  clean:
+    desc: Remove generated binaries, dist artifacts, and exported browser runtime assets
+    cmds:
+      - rm -rf bin dist web/demos web/booba web/ghostty-web web/ntwebterm web/wasm_exec.js web/LICENSE web/LICENSE-COMMERCIAL.md web/THIRD_PARTY_NOTICES.md
 
   wasm-guests:
     desc: Rebuild embedded WASI preview 1 guest modules (.wasm.gz)
@@ -156,11 +202,13 @@ tasks:
       - cmp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
   check:
-    desc: Vet, race tests, WASM compile gate, WASI guest reproducibility, and dependency notices
+    desc: Vet, race tests, WASM compile & Node execution gates, WASI guest reproducibility, and dependency notices
     cmds:
       - task: vet
       - task: test
       - task: wasm
+      - task: test-wasm
+      - task: build-wasm-site
       - task: wasm-guests-check
       - task: notices-check
 
@@ -203,6 +251,11 @@ tasks:
     desc: Run the Milestone 8 zero-copy WebGPU compute, 3D nt3d diorama, WGSL post-FX, and surface/nt3d walkthrough
     cmds:
       - go run ./examples/m8-gpu-3d
+
+  example-m9:
+    desc: Run the Milestone 9 browser Studio & nested WASI verification walkthrough
+    cmds:
+      - go run ./examples/m9-browser --demo
 
   studio:
     desc: Launch the interactive Split-Pane Nebula Studio TUI

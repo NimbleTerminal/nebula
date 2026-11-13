@@ -1,0 +1,58 @@
+version: 1
+name: m9-live-hn-studio
+description: Live HTTPS browser fetch() from hn.algolia.com under fail-closed net capability into nested WASI hn-typesetter and surface/nthtml.
+nodes:
+  bang:
+    type: source/timer@1
+    params:
+      interval: 60s
+    ui:
+      x: 40
+      y: 60
+      label: Manual Refresh
+  filter:
+    type: transform/filter@1
+    params:
+      field: title
+      keyword: ""
+    ui:
+      x: 340
+      y: 140
+      label: Live Story Filter
+  hn:
+    type: source/http@1
+    capabilities: ['net:hn.algolia.com']
+    params:
+      poll: 60s
+      url: https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=15
+    ui:
+      x: 40
+      y: 200
+      label: Algolia HN HTTPS
+  typeset:
+    type: wasm/neomantra.hn-typesetter@1
+    params:
+      limit: 10
+      title: Hacker News — Live Browser Fetch + WASI
+    ui:
+      x: 640
+      y: 140
+      label: WASI HN Typesetter
+  view:
+    type: surface/nthtml@1
+    params:
+      columns: 76
+      mode: tty
+    ui:
+      x: 940
+      y: 140
+      label: Live NTHTML Surface
+edges:
+  - from: bang.tick
+    to: hn.trigger
+  - from: filter.out
+    to: typeset.json
+  - from: hn.body
+    to: filter.in
+  - from: typeset.document
+    to: view.document

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Nebula Studio · Realtime Media Dataflow in the Browser</title>
+  <link rel="stylesheet" href="site.css?v=1">
+</head>
+<body>
+  <header>
+    <a class="brand" href="./">Nebula Studio<span>Declarative media dataflow, WebGPU 3D, and nested WASI running locally in NT Browser.</span></a>
+    <a id="source" href="https://github.com/NimbleTerminal/nebula">Source ↗</a>
+  </header>
+  <main>
+    <nav aria-label="Studio Presets">
+      <a href="?preset=gpu-3d" data-preset="gpu-3d">
+        <strong>WebGPU Compute &amp; 3D Diorama</strong>
+        <span>Zero-readback WGSL plasma compute &rarr; nt3d 3D diorama &rarr; bloom &rarr; surface/nt3d with Kitty pixel graphics.</span>
+      </a>
+      <a href="?preset=wasm-hn" data-preset="wasm-hn">
+        <strong>Nested WASI Hacker News Studio</strong>
+        <span>Browser-in-browser WASI hn-typesetter + transform/filter + dual nthtml &amp; Kitty raster preview (offline fixture).</span>
+      </a>
+      <a href="?preset=live-hn" data-preset="live-hn">
+        <strong>Live Browser Fetch + WASI</strong>
+        <span>Live HTTPS browser fetch() from hn.algolia.com under fail-closed net:hn.algolia.com capability into WASI typesetter.</span>
+      </a>
+    </nav>
+    <section class="demo" aria-label="Live Nebula Studio terminal">
+      <div class="toolbar">
+        <h1 id="title">WebGPU Compute &amp; 3D Diorama</h1>
+        <a id="restart" href="?preset=gpu-3d">Restart ↻</a>
+      </div>
+      <div id="controls" role="group" aria-label="Terminal controls"></div>
+      <div class="terminal-frame"><div id="terminal"></div></div>
+      <p id="status" role="status">Starting Nebula Studio in WebAssembly…</p>
+      <p id="help">Click the terminal to focus. Drag nodes/wires · F: layout · v: vector/grid · i: inspector · a: add node · Ctrl+S: export YAML · q: quit.</p>
+    </section>
+  </main>
+  <footer>
+    <span>Powered by <a href="https://nimbleterminal.dev/booba">booba</a> &amp; <a href="https://github.com/NimbleTerminal/ntwebterm">ntwebterm</a> · <a href="LICENSE">License</a> · <a href="THIRD_PARTY_NOTICES.md">Third-party notices</a></span>
+    <span class="credit">Made with ❤️🤖🔥 by <a href="https://nimble.markets">Nimble.Markets</a></span>
+  </footer>
+  <script src="wasm_exec.js"></script>
+  <script type="module" src="site.js"></script>
+</body>
+</html>

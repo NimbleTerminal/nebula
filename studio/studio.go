@@ -59,6 +59,7 @@ func (l LayoutMode) String() string {
 type Config struct {
 	InitialSpec         *nodegraph.Spec
 	SpecPath            string
+	OnSave              func(spec *nodegraph.Spec, canonicalYAML []byte) (string, error)
 	Catalog             *nebula.Catalog
 	Policy              nebula.Policy
 	Clock               nebula.Clock
@@ -422,12 +423,25 @@ func (m *Model) TriggerSources() {
 // SaveSpec writes the canonical diff-stable YAML representation of the current
 // editor Spec to SpecPath via atomic temp-file rename.
 func (m *Model) SaveSpec() error {
-	if m.cfg.SpecPath == "" {
+	if m.cfg.OnSave == nil && m.cfg.SpecPath == "" {
 		return fmt.Errorf("studio: no spec file path configured")
 	}
 	data, err := nodegraph.MarshalYAML(m.editor.Spec())
 	if err != nil {
 		return err
+	}
+	if m.cfg.OnSave != nil {
+		banner, saveErr := m.cfg.OnSave(m.editor.Spec(), data)
+		if saveErr != nil {
+			return saveErr
+		}
+		m.dirtyDisk = false
+		if banner != "" {
+			m.statusBanner = banner
+		} else {
+			m.statusBanner = "Saved canonical YAML"
+		}
+		return nil
 	}
 	dir := filepath.Dir(m.cfg.SpecPath)
 	tmp := filepath.Join(dir, "."+filepath.Base(m.cfg.SpecPath)+".nebula.tmp")

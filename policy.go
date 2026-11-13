@@ -243,6 +243,13 @@ func (f *scopedHTTPFetcher) authorizeURL(u *url.URL) error {
 	return nil
 }
 
+type syncWASMCallCtxKey struct{}
+
+func isSyncWASMCall(ctx context.Context) bool {
+	v, _ := ctx.Value(syncWASMCallCtxKey{}).(bool)
+	return v
+}
+
 func (f *scopedHTTPFetcher) Fetch(ctx context.Context, method, rawURL string) (HTTPResponse, error) {
 	if method == "" {
 		method = http.MethodGet
@@ -256,6 +263,9 @@ func (f *scopedHTTPFetcher) Fetch(ctx context.Context, method, rawURL string) (H
 	}
 	if err := f.authorizeURL(parsed); err != nil {
 		return HTTPResponse{}, err
+	}
+	if isSyncWASMCall(ctx) && f.policy.HTTPTransport == nil {
+		return HTTPResponse{}, errors.New("nebula: synchronous WASM guest fetch_http unavailable over async browser fetch; wire source/http@1 upstream")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, f.timeout)
