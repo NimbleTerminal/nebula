@@ -106,6 +106,11 @@ func EmitJSON(outlet string, raw []byte) error {
 	return WriteOutlet(outlet, wasmabi.WireValue{Tag: wasmabi.TagJSON, Bytes: raw})
 }
 
+// EmitTable emits a typed columnar "table" value onto outlet.
+func EmitTable(outlet string, tbl *wasmabi.WireTable) error {
+	return WriteOutlet(outlet, wasmabi.WireValue{Tag: wasmabi.TagTable, Table: tbl})
+}
+
 // EmitDocument emits a constrained HTML/CSS "document" value onto outlet.
 func EmitDocument(outlet, title string, html []byte) error {
 	return WriteOutlet(outlet, wasmabi.WireValue{

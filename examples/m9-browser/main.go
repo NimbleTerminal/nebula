@@ -73,7 +73,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("m9-browser", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, wasm-hn, or live-hn")
+	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, wasm-hn, live-hn, or charts")
 	gpuBackendRaw := fs.String("gpu-backend", "auto", "GPU backend: auto, wgpu, or software")
 	modeRaw := fs.String("mode", "vector", "Initial editor render mode: vector or grid")
 	layoutRaw := fs.String("layout", "split", "Initial Studio layout: split, graph, or output")
@@ -184,7 +184,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out io.Writer) error {
 	fmt.Fprintln(out, "=== Nebula Milestone 9: Browser Build & Nested WASI Studio Walkthrough ===")
 
-	for _, presetID := range []string{"gpu-3d", "wasm-hn"} {
+	for _, presetID := range []string{"gpu-3d", "wasm-hn", "charts"} {
 		p, err := lookupPreset(presetID)
 		if err != nil {
 			return err
@@ -215,17 +215,22 @@ func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out
 			return fmt.Errorf("studio.New(%s): %w", p.ID, err)
 		}
 
-		// Trigger live sources and drive two deterministic ticks to verify live output + YAML export.
+		// Trigger live sources and drive deterministic ticks to verify live surface output + YAML export.
 		st.TriggerSources()
-		for range 2 {
+		renderDeadline := time.Now().Add(2 * time.Second)
+		for range 20 {
 			if _, err := clk.Advance(ctx, 120*time.Millisecond); err != nil {
 				_ = st.Shutdown()
 				return err
 			}
-		}
-		if err := st.Engine().Barrier(ctx); err != nil {
-			_ = st.Shutdown()
-			return err
+			if err := st.Engine().Barrier(ctx); err != nil {
+				_ = st.Shutdown()
+				return err
+			}
+			if st.Engine().Stats().SurfaceRenders > 0 || time.Now().After(renderDeadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		_ = st.DrainEngineEvents()
 
@@ -243,6 +248,9 @@ func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out
 
 		if stats.Errors != 0 || stats.FaultedNodes != 0 {
 			return fmt.Errorf("preset %s reported errors=%d faults=%d", p.ID, stats.Errors, stats.FaultedNodes)
+		}
+		if stats.SurfaceRenders == 0 {
+			return fmt.Errorf("preset %s produced 0 surface renders", p.ID)
 		}
 		if view.Content == "" {
 			return fmt.Errorf("preset %s rendered empty Studio view", p.ID)

@@ -40,6 +40,7 @@ func run() error {
 		`{{with .Module}}{{.Path}}	{{if .Replace}}{{with .Replace}}{{.Path}}	{{.Version}}	{{.Dir}}{{end}}{{else}}{{.Path}}	{{.Version}}	{{.Dir}}{{end}}{{end}}`,
 		"./cmd/nebula",
 		"./examples/m9-browser",
+		"./examples/m10-charts",
 	)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

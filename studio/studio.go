@@ -188,6 +188,8 @@ type Model struct {
 
 	lastTTY           string
 	lastTTYFromRaster bool
+	lastTTYNodeID     string
+	lastRasterNodeID  string
 	lastSurfaceID     string
 	hasRasterFrame    bool
 	logHistory        []string
@@ -340,10 +342,13 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 		m.lastSurfaceID = ev.NodeID
 		if ev.Frame != nil {
 			m.hasRasterFrame = true
-			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") {
+			m.lastRasterNodeID = ev.NodeID
+			dedicatedOtherTTY := m.lastTTY != "" && !m.lastTTYFromRaster && m.lastTTYNodeID != "" && m.lastTTYNodeID != ev.NodeID
+			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") && !dedicatedOtherTTY {
 				m.lastTTY = ev.TTY
+				m.lastTTYNodeID = ev.NodeID
 				m.lastTTYFromRaster = ev.Document == nil
-			} else if ev.TTY == "" {
+			} else if ev.TTY == "" && !dedicatedOtherTTY {
 				m.lastTTYFromRaster = ev.Document == nil
 			}
 			if !prevRaster || prevRasterOnly != m.lastTTYFromRaster {
@@ -358,17 +363,28 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			continue
 		}
 		if ev.TTY != "" {
-			if ev.Document == nil {
+			if ev.NodeID == m.lastRasterNodeID {
 				m.hasRasterFrame = false
+				m.lastRasterNodeID = ""
 			}
 			if !strings.Contains(ev.TTY, "\x1b_G") {
 				m.lastTTY = ev.TTY
+				m.lastTTYNodeID = ev.NodeID
 				m.lastTTYFromRaster = false
 			}
 			if prevRaster != m.hasRasterFrame || prevRasterOnly != m.lastTTYFromRaster {
 				cmds = append(cmds, m.applyPaneGeometry())
 				prevRaster = m.hasRasterFrame
 				prevRasterOnly = m.lastTTYFromRaster
+			}
+		}
+	}
+	if m.lastRasterNodeID != "" && m.engine != nil {
+		if spec := m.engine.Spec(); spec != nil {
+			if _, ok := spec.Nodes[m.lastRasterNodeID]; !ok {
+				m.hasRasterFrame = false
+				m.lastRasterNodeID = ""
+				cmds = append(cmds, m.applyPaneGeometry())
 			}
 		}
 	}

@@ -1,0 +1,127 @@
+version: 1
+name: charts-studio
+description: Live tabular OHLCV candlesticks, story aggregation bar charts, and Kitty raster chart preview in Nebula Studio.
+groups:
+  market_charts:
+    label: Tabular & NTCharts Pipeline
+    nodes: [author_bars, author_scores, market_http, ohlc_raster, ohlc_table, preview, stories_http, stories_table]
+nodes:
+  author_bars:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 56
+      mode: tty
+      orientation: horizontal
+      palette: emerald
+      rows: 11
+      title: Top Story Scores by Author
+    ui:
+      x: 880
+      y: 280
+      label: Author Bar Chart
+  author_scores:
+    type: transform/aggregate@1
+    params:
+      as: total_score
+      group_by: by
+      limit: 5
+      op: sum
+      sort_desc: true
+      value: score
+    ui:
+      x: 600
+      y: 280
+      label: Aggregate Authors
+  bang:
+    type: source/timer@1
+    params:
+      interval: 60s
+    ui:
+      x: 40
+      y: 170
+      label: Manual Trigger
+  market_http:
+    type: source/http@1
+    capabilities: ['net:market.nebula.local']
+    params:
+      poll: 0s
+      url: https://market.nebula.local/v1/neb-usd.csv
+    ui:
+      x: 300
+      y: 60
+      label: Market OHLCV CSV
+  ohlc_raster:
+    type: surface/ntcharts@1
+    params:
+      candle_style: block
+      chart: ohlc
+      columns: 56
+      mode: raster
+      palette: nebula
+      rows: 15
+      title: NEB/USD 1D Candlesticks & Volume
+      volume: true
+    ui:
+      x: 880
+      y: 60
+      label: OHLCV Rasterizer
+  ohlc_table:
+    type: transform/table@1
+    params:
+      format: csv
+      name: NEB/USD
+    ui:
+      x: 600
+      y: 60
+      label: Parse OHLCV Table
+  preview:
+    type: surface/image@1
+    params:
+      columns: 52
+      max_rows: 15
+      mode: auto
+      title: NEB/USD Kitty Chart Preview
+    ui:
+      x: 1160
+      y: 60
+      label: Kitty Chart Surface
+  stories_http:
+    type: source/http@1
+    capabilities: ['net:hn.nebula.local']
+    params:
+      poll: 0s
+      url: https://hn.nebula.local/v0/stories.json
+    ui:
+      x: 300
+      y: 280
+      label: Stories Feed
+  stories_table:
+    type: transform/table@1
+    params:
+      columns: by,score,descendants
+      field: stories
+      format: json
+      name: stories
+    ui:
+      x: 300
+      y: 420
+      label: Parse Stories Table
+edges:
+  - from: author_scores.table
+    to: author_bars.data
+  - from: bang.tick
+    to: market_http.trigger
+  - from: bang.tick
+    to: stories_http.trigger
+  - from: market_http.body
+    to: ohlc_table.in
+  - from: ohlc_raster.frame
+    to: preview.frame
+    kind: frame
+  - from: ohlc_table.table
+    to: ohlc_raster.data
+  - from: stories_http.body
+    to: stories_table.in
+  - from: stories_table.table
+    to: author_scores.table

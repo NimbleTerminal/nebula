@@ -252,3 +252,92 @@ func FuzzScene3DJSON(f *testing.F) {
 		}
 	})
 }
+
+func FuzzTableIngest(f *testing.F) {
+	f.Add([]byte("time,open,high,low,close,volume\n2026-11-12T00:00:00Z,100,110,95,105,1200\n"), "auto", "")
+	f.Add([]byte("author\tscore\tactive\nalice\t42\ttrue\nbob\tNA\tfalse\n"), "tsv", "")
+	f.Add([]byte(`[{"k":"a","v":1.5},{"k":"b","v":2.5}]`), "json", "")
+	f.Add([]byte(`{"stories":[{"title":"Nebula","score":99}]}`), "auto", "stories")
+	f.Add([]byte(`{"columns":[{"name":"x","kind":"number","values":[1,null,3]}]}`), "json", "")
+
+	f.Fuzz(func(t *testing.T, data []byte, format, field string) {
+		if len(data) > 64<<10 || len(field) > 64 || !utf8.Valid(data) || !utf8.ValidString(field) {
+			return
+		}
+		switch format {
+		case "auto", "csv", "tsv", "json":
+		default:
+			format = "auto"
+		}
+
+		tbl1, err := parseBytesAsTable("fuzz", data, format, field)
+		if err != nil {
+			return
+		}
+		j1, err := tbl1.MarshalRowsJSON()
+		if err != nil {
+			t.Fatalf("MarshalRowsJSON failed on valid Table: %v", err)
+		}
+		if !utf8.Valid(j1) || !json.Valid(j1) {
+			t.Fatalf("MarshalRowsJSON produced invalid UTF-8 JSON: %q", j1)
+		}
+
+		// Verify byte-for-byte deterministic parsing and JSON serialization.
+		tbl2, err := parseBytesAsTable("fuzz", data, format, field)
+		if err != nil {
+			t.Fatalf("second parseBytesAsTable failed: %v", err)
+		}
+		j2, err := tbl2.MarshalRowsJSON()
+		if err != nil {
+			t.Fatalf("second MarshalRowsJSON failed: %v", err)
+		}
+		if !bytes.Equal(j1, j2) {
+			t.Fatalf("non-deterministic table parse/marshal:\n1: %s\n2: %s", j1, j2)
+		}
+	})
+}
+
+func FuzzNTChartsSurface(f *testing.F) {
+	f.Add([]byte("cat,val,val2\nA,10,5\nB,25,15\nC,18,9\n"), uint8(0))
+	f.Add([]byte("time,open,high,low,close,volume\n2026-11-10T00:00:00Z,10,12,9,11,500\n2026-11-11T00:00:00Z,11,14,10,13,800\n"), uint8(3))
+	f.Add([]byte(`[{"x":0,"y":0,"z":1.5},{"x":1,"y":1,"z":3.2}]`), uint8(4))
+	f.Add([]byte(`{"type":"sparkline","width":40,"height":8,"data":{"series":[{"name":"s","values":[{"y":1},{"y":4},{"y":2}]}]}}`), uint8(6))
+
+	charts := []string{"auto", "bar", "line", "timeseries", "ohlc", "heatmap", "scatter", "sparkline", "streamline"}
+
+	f.Fuzz(func(t *testing.T, data []byte, chartIdx uint8) {
+		if len(data) > 32<<10 || !utf8.Valid(data) {
+			return
+		}
+		chart := charts[int(chartIdx)%len(charts)]
+		rawNode, err := newNTChartsSurfaceNode(nebula.NodeInit{
+			ID:   "fuzz-chart",
+			Type: NTChartsSurfaceID,
+			Params: nebula.NewParams(map[string]any{
+				"chart":   chart,
+				"volume":  true,
+				"columns": 48,
+				"rows":    12,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("newNTChartsSurfaceNode: %v", err)
+		}
+		surf := rawNode.(*NTChartsSurface)
+		sv, err := nebula.StringValue(string(data))
+		if err != nil {
+			return
+		}
+		view1, _, err := surf.renderChartANSI(sv, 48, 12, "Fuzz")
+		if err != nil {
+			return
+		}
+		if !utf8.ValidString(view1) {
+			t.Fatalf("renderChartANSI emitted invalid UTF-8")
+		}
+		view2, _, err := surf.renderChartANSI(sv, 48, 12, "Fuzz")
+		if err != nil || view1 != view2 {
+			t.Fatalf("non-deterministic chart output (err=%v)", err)
+		}
+	})
+}

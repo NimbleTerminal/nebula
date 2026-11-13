@@ -44,6 +44,7 @@ func TestM9BrowserPresetsCanonicalAndWalkthrough(t *testing.T) {
 	for _, want := range []string{
 		"[gpu-3d] WebGPU Compute & 3D Diorama Studio",
 		"[wasm-hn] Nested WASI Hacker News & Dual-Surface Studio",
+		"[charts] Tabular Dataflow & NTCharts Studio",
 		"task build-wasm-site",
 	} {
 		if !strings.Contains(out, want) {

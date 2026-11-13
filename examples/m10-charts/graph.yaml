@@ -1,0 +1,182 @@
+version: 1
+name: m10-charts
+description: Tabular CSV/JSON ingestion, aggregation, live ntcharts terminal & raster surfaces, and 3D market chart projection.
+groups:
+  hn_analytics:
+    label: Story Aggregation & Bar Chart
+    nodes: [author_bars, author_scores, stories_http, stories_table]
+  market_pipeline:
+    label: OHLCV Candlesticks & 3D Chart Cube
+    nodes: [cube_view, market_cube, market_http, ohlc_raster, ohlc_table, ohlc_terminal]
+nodes:
+  author_bars:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 74
+      mode: tty
+      orientation: horizontal
+      palette: emerald
+      rows: 13
+      title: Top Authors by Total Score
+    ui:
+      x: 920
+      y: 340
+      label: Author Bar Chart
+  author_scores:
+    type: transform/aggregate@1
+    params:
+      as: total_score
+      group_by: by
+      limit: 5
+      op: sum
+      sort_desc: true
+      value: score
+    ui:
+      x: 620
+      y: 340
+      label: Sum Scores by Author
+  cube_view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 44
+      max_rows: 14
+      mesh: quad
+      mode: halfblock
+      renderer: auto
+      title: 3D Candlestick Cube
+    ui:
+      x: 1200
+      y: 150
+      label: 3D Cube Viewport
+  live_stream:
+    type: surface/ntcharts@1
+    params:
+      chart: streamline
+      columns: 74
+      mode: tty
+      palette: amber
+      rows: 10
+      title: Frame Clock Telemetry Stream
+      window: 48
+    ui:
+      x: 340
+      y: 520
+      label: Live Streamline
+  market_cube:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#0b1020'
+      distance: 2.9
+      fov: 45
+      grid: true
+      height: 180
+      mesh: cube
+      pitch: 20
+      spin: 18
+      width: 260
+      yaw: 35
+    ui:
+      x: 920
+      y: 150
+      label: 3D Market Cube
+  market_http:
+    type: source/http@1
+    capabilities: ['net:market.nebula.local']
+    params:
+      poll: 0s
+      url: https://market.nebula.local/v1/neb-usd.csv
+    ui:
+      x: 40
+      y: 80
+      label: OHLCV CSV Feed
+  ohlc_raster:
+    type: surface/ntcharts@1
+    params:
+      candle_style: block
+      chart: ohlc
+      columns: 52
+      mode: raster
+      palette: nebula
+      rows: 14
+      title: NEB/USD 1D
+      volume: true
+    ui:
+      x: 620
+      y: 150
+      label: Raster OHLC Albedo
+  ohlc_table:
+    type: transform/table@1
+    params:
+      format: csv
+      name: NEB/USD
+    ui:
+      x: 340
+      y: 80
+      label: Parse OHLCV Table
+  ohlc_terminal:
+    type: surface/ntcharts@1
+    params:
+      candle_style: block
+      chart: ohlc
+      columns: 74
+      mode: tty
+      palette: nebula
+      rows: 18
+      title: NEB/USD Daily Candlesticks & Volume
+      volume: true
+    ui:
+      x: 620
+      y: 20
+      label: TTY OHLC Chart
+  pulse:
+    type: source/timer@1
+    params:
+      interval: 100ms
+    ui:
+      x: 40
+      y: 520
+      label: Telemetry Timer
+  stories_http:
+    type: source/http@1
+    capabilities: ['net:hn.nebula.local']
+    params:
+      poll: 0s
+      url: https://hn.nebula.local/v0/stories.json
+    ui:
+      x: 40
+      y: 340
+      label: HN JSON Feed
+  stories_table:
+    type: transform/table@1
+    params:
+      columns: by,score,descendants
+      field: stories
+      format: json
+      name: stories
+    ui:
+      x: 340
+      y: 340
+      label: Stories Table
+edges:
+  - from: author_scores.table
+    to: author_bars.data
+  - from: market_cube.texture
+    to: cube_view.texture
+  - from: market_http.body
+    to: ohlc_table.in
+  - from: ohlc_raster.frame
+    to: market_cube.albedo
+    kind: frame
+  - from: ohlc_table.table
+    to: ohlc_raster.data
+  - from: ohlc_table.table
+    to: ohlc_terminal.data
+  - from: pulse.count
+    to: live_stream.data
+  - from: stories_http.body
+    to: stories_table.in
+  - from: stories_table.table
+    to: author_scores.table

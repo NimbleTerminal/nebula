@@ -184,6 +184,7 @@ type Value struct {
 	str string
 	num float64
 	b   bool
+	tbl *Table
 	doc *Document
 	frm *Frame
 	tex TextureHandle
@@ -238,6 +239,22 @@ func JSONValue(raw []byte) (Value, error) {
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	return Value{typ: nodegraph.TypeJSON, buf: cp}, nil
+}
+
+// TableValue wraps a non-nil *Table as a "table" (or parameterized "table<format>") Value.
+func TableValue(tbl *Table) (Value, error) {
+	if tbl == nil {
+		return Value{}, fmt.Errorf("%w: nil table", ErrInvalidValue)
+	}
+	dt := nodegraph.TypeTable
+	if tbl.format != "" {
+		parsed, err := nodegraph.ParseDataType("table<" + tbl.format + ">")
+		if err != nil {
+			return Value{}, fmt.Errorf("%w: %v", ErrInvalidValue, err)
+		}
+		dt = parsed
+	}
+	return Value{typ: dt, tbl: tbl}, nil
 }
 
 // DocumentValue wraps a non-nil *Document as a "document" Value.
@@ -304,6 +321,8 @@ func (v Value) Valid() bool {
 	switch v.typ.Base {
 	case nodegraph.BaseNumber:
 		return !math.IsNaN(v.num) && !math.IsInf(v.num, 0)
+	case nodegraph.BaseTable:
+		return v.tbl != nil
 	case nodegraph.BaseDocument:
 		return v.doc != nil
 	case nodegraph.BaseFrame:
@@ -359,6 +378,14 @@ func (v Value) JSON() ([]byte, bool) {
 	return cp, true
 }
 
+// Table returns v's *Table (for "table") or false.
+func (v Value) Table() (*Table, bool) {
+	if v.typ.Base != nodegraph.BaseTable || v.tbl == nil {
+		return nil, false
+	}
+	return v.tbl, true
+}
+
 // Document returns v's *Document (for "document") or false.
 func (v Value) Document() (*Document, bool) {
 	if v.typ.Base != nodegraph.BaseDocument || v.doc == nil {
@@ -404,6 +431,14 @@ func (v Value) Summary() string {
 		return fmt.Sprintf("bool(%t)", v.b)
 	case nodegraph.BaseJSON:
 		return fmt.Sprintf("json(%dB)", len(v.buf))
+	case nodegraph.BaseTable:
+		if v.tbl == nil {
+			return "table(nil)"
+		}
+		if v.tbl.name != "" {
+			return fmt.Sprintf("%s(name=%q, %dcx%dr)", v.typ, v.tbl.name, v.tbl.NumCols(), v.tbl.NumRows())
+		}
+		return fmt.Sprintf("%s(%dcx%dr)", v.typ, v.tbl.NumCols(), v.tbl.NumRows())
 	case nodegraph.BaseDocument:
 		if v.doc == nil {
 			return "document(nil)"

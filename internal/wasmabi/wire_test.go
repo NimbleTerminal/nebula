@@ -33,6 +33,36 @@ func TestWireValueRoundTripAndRejections(t *testing.T) {
 				EventPayload: &WireValue{Tag: TagString, Str: "trigger"},
 			},
 		},
+		{
+			name: "table_mixed_with_nulls",
+			val: WireValue{
+				Tag: TagTable,
+				Table: &WireTable{
+					Name:     "ohlc_demo",
+					Format:   "ohlc",
+					RowCount: 3,
+					Columns: []WireTableColumn{
+						{Name: "symbol", Kind: WireColumnString, Strings: []string{"NEB", "", "NT"}, Nulls: []bool{false, true, false}},
+						{Name: "close", Kind: WireColumnNumber, Numbers: []float64{102.5, 104.25, 0}, Nulls: []bool{false, false, true}},
+						{Name: "up", Kind: WireColumnBool, Bools: []bool{true, false, true}},
+						{Name: "ts", Kind: WireColumnTime, Times: []int64{1762905600000, 1762992000000, 1763078400000}},
+					},
+				},
+			},
+		},
+		{
+			name: "table_zero_rows",
+			val: WireValue{
+				Tag: TagTable,
+				Table: &WireTable{
+					Name:     "empty",
+					RowCount: 0,
+					Columns: []WireTableColumn{
+						{Name: "col", Kind: WireColumnNumber, Numbers: []float64{}},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -62,6 +92,12 @@ func TestWireValueRoundTripAndRejections(t *testing.T) {
 		{Tag: TagJSON, Bytes: []byte("{bad")},
 		{Tag: TagString, Str: string([]byte{0xff, 0xfe})},
 		{Tag: TagTexture, TexID: 0, TexWidth: 10, TexHeight: 10},
+		{Tag: TagTable, Table: nil},
+		{Tag: TagTable, Table: &WireTable{Name: "bad_fmt", Format: "UPPER", RowCount: 0, Columns: []WireTableColumn{{Name: "a", Kind: WireColumnNumber}}}},
+		{Tag: TagTable, Table: &WireTable{Name: "dup", RowCount: 1, Columns: []WireTableColumn{
+			{Name: "x", Kind: WireColumnNumber, Numbers: []float64{1}},
+			{Name: "x", Kind: WireColumnNumber, Numbers: []float64{2}},
+		}}},
 	} {
 		if _, err := EncodeWireValue(bad); !errors.Is(err, ErrInvalidWire) {
 			t.Fatalf("expected ErrInvalidWire for %+v, got %v", bad, err)
@@ -107,6 +143,15 @@ func FuzzDecodeWireValue(f *testing.F) {
 		{Tag: TagDocument, DocTitle: "Title", DocHTML: []byte("<p>hi</p>")},
 		{Tag: TagTexture, TexID: 1, TexWidth: 16, TexHeight: 16, TexFormat: "rgba8"},
 		{Tag: TagEvent, EventPayload: &WireValue{Tag: TagBool, Bool: false}},
+		{Tag: TagTable, Table: &WireTable{
+			Name:     "seed",
+			Format:   "ohlc",
+			RowCount: 2,
+			Columns: []WireTableColumn{
+				{Name: "k", Kind: WireColumnString, Strings: []string{"a", ""}, Nulls: []bool{false, true}},
+				{Name: "v", Kind: WireColumnNumber, Numbers: []float64{1.5, 2.5}},
+			},
+		}},
 	} {
 		if raw, err := EncodeWireValue(seed); err == nil {
 			f.Add(raw)

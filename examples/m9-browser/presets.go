@@ -24,6 +24,9 @@ var wasmHNStudioYAML []byte
 //go:embed live-hn-studio.yaml
 var liveHNStudioYAML []byte
 
+//go:embed charts-studio.yaml
+var chartsStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -57,6 +60,14 @@ var presets = []Preset{
 		SpecYAML:    liveHNStudioYAML,
 		Grants:      []string{"net:hn.algolia.com"},
 	},
+	{
+		ID:             "charts",
+		Title:          "Tabular Dataflow & NTCharts Studio",
+		Description:    "CSV/JSON -> table -> aggregate -> live OHLCV candlestick & horizontal bar charts via surface/ntcharts@1.",
+		SpecYAML:       chartsStudioYAML,
+		Grants:         []string{"net:market.nebula.local", "net:hn.nebula.local"},
+		OfflineFixture: true,
+	},
 }
 
 func lookupPreset(id string) (Preset, error) {
@@ -65,7 +76,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, wasm-hn, or live-hn)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -86,31 +97,43 @@ func buildPresetPolicy(p Preset, gpuBackend nebula.GPUBackendMode) (nebula.Polic
 
 	var transport http.RoundTripper
 	if p.OfflineFixture {
-		payload := buildOfflineHNFixture()
+		hnPayload := buildOfflineHNFixture()
+		marketCSV := buildOfflineMarketCSV()
 		transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Hostname() != "hn.nebula.local" {
+			hdr := make(http.Header)
+			switch req.URL.Hostname() {
+			case "hn.nebula.local":
+				hdr.Set("Content-Type", "application/json; charset=utf-8")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(bytes.NewReader(hnPayload)),
+					Request:    req,
+				}, nil
+			case "market.nebula.local":
+				hdr.Set("Content-Type", "text/csv; charset=utf-8")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(bytes.NewReader(marketCSV)),
+					Request:    req,
+				}, nil
+			default:
 				return &http.Response{
 					StatusCode: http.StatusNotFound,
-					Header:     make(http.Header),
+					Header:     hdr,
 					Body:       io.NopCloser(bytes.NewReader([]byte("not found"))),
 					Request:    req,
 				}, nil
 			}
-			hdr := make(http.Header)
-			hdr.Set("Content-Type", "application/json; charset=utf-8")
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     hdr,
-				Body:       io.NopCloser(bytes.NewReader(payload)),
-				Request:    req,
-			}, nil
 		})
 	}
 
 	return nebula.Policy{
-		Grants:        grants,
-		GPUBackend:    gpuBackend,
-		HTTPTransport: transport,
+		Grants:          grants,
+		AllowPrivateNet: p.OfflineFixture,
+		GPUBackend:      gpuBackend,
+		HTTPTransport:   transport,
 	}, nil
 }
 
@@ -191,4 +214,17 @@ func buildOfflineHNFixture() []byte {
 	}
 	raw, _ := json.Marshal(map[string]any{"stories": items})
 	return raw
+}
+
+func buildOfflineMarketCSV() []byte {
+	return []byte(`time,open,high,low,close,volume
+2026-11-03T00:00:00Z,108.4,114.2,107.1,113.5,18400
+2026-11-04T00:00:00Z,113.5,117.9,111.8,116.2,22100
+2026-11-05T00:00:00Z,116.2,118.0,110.5,112.4,19300
+2026-11-06T00:00:00Z,112.4,121.6,112.0,120.8,28700
+2026-11-07T00:00:00Z,120.8,125.4,119.2,124.7,31900
+2026-11-08T00:00:00Z,124.7,126.9,121.0,122.5,20400
+2026-11-09T00:00:00Z,122.5,130.8,122.1,129.9,35600
+2026-11-10T00:00:00Z,129.9,135.2,128.6,134.1,39800
+`)
 }

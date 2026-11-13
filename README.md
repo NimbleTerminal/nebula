@@ -7,7 +7,7 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 ## Architecture Layers
 
 1. **`internal/nodegraph` (`ntnodegraph`), `internal/nodegraph/editor`, & `internal/nodegraph/ngmcp`** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, headless editing API, interactive Bubble Tea v2 visual node editor (`RenderVector` Kitty/half-block canvas + `RenderGrid` `ntcanvas.GraphemeGrid` mode), and zero-dependency Model Context Protocol (`MCP`) authoring core (`list`, `read`, `validate`, `edit`). Contains zero scheduling, timing, or host I/O logic.
-2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go, sandboxed WASI WebAssembly (`Extism` / `wazero` on native targets and `JSNodeHost` / `globalThis.WebAssembly` on `js/wasm` behind `NodeHost`), and WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` with deterministic CPU fallback) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, zero-readback GPU `texture<rgba8>` chains, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `--mcp-listen`, and client-side browser Studio via `booba` + `ntwebterm`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntpicture` / `nt3d` surface rendering.
+2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go, sandboxed WASI WebAssembly (`Extism` / `wazero` on native targets and `JSNodeHost` / `globalThis.WebAssembly` on `js/wasm` behind `NodeHost`), and WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` with deterministic CPU fallback) nodes under a fail-closed capability model, with first-class columnar `nebula.Table` dataflow (`transform/table@1`, `transform/aggregate@1`, WASM `TagTable` wire ABI), Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, zero-readback GPU `texture<rgba8>` chains, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `--mcp-listen`, and client-side browser Studio via `booba` + `ntwebterm`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntcharts` / `ntpicture` / `nt3d` surface rendering.
 
 ## Quick Start
 
@@ -17,7 +17,7 @@ Requires Go 1.26.8+ (`go.mod` pins `toolchain go1.27.4` for builds and `govulnch
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1–9 examples (or launch interactive Nebula Studio via task studio)
+# Run the Milestone 1–10 examples (or launch interactive Nebula Studio via task studio)
 task example-m1
 task example-m2
 task example-m3
@@ -27,6 +27,7 @@ task example-m6
 task example-m7
 task example-m8
 task example-m9
+task example-m10
 task studio
 
 # Build, smoke-test, and serve client-side Browser Nebula Studio (booba + ntwebterm + nested WASI)
@@ -95,6 +96,7 @@ edges:
 - [x] **Milestone 7 — MCP server:** MIT-licensed `ntnodegraph` authoring MCP core (`internal/nodegraph/ngmcp`: `list`, `read`, `validate`, `edit`) + Nebula runtime & live Studio co-editing MCP server (`mcp`, `nebula mcp`, `nebula edit --mcp-listen`, `examples/m7-mcp`: adds fail-closed `run` and undoable live Studio patching, [design note](docs/design/2026-11-12-m7-mcp-server.md)).
 - [x] **Milestone 8 — GPU and 3D:** Pure-Go WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` + deterministic CPU fallback) `GPURuntime` & `TextureBridge`, zero-readback `texture<rgba8>` rings, `gpu/compute@1`, `gpu/scene3d@1`, `gpu/filter@1`, and `surface/nt3d@1` (`examples/m8-gpu-3d`, [design note](docs/design/2026-11-12-m8-gpu-and-3d.md)).
 - [x] **Milestone 9 — Browser build:** Nebula, `ntnodegraph` editor, WebGPU/3D surfaces, and nested WASI preview 1 guest hosting (`JSNodeHost`) compiled to `js/wasm` running client-side inside NT Browser (`booba` + `ntwebterm`, `examples/m9-browser`, `web/`, [design note](docs/design/2026-11-12-m9-browser-build.md)).
+- [x] **Milestone 10 — Tabular dataflow & `ntcharts`:** First-class immutable columnar `nebula.Table` (`ColumnString`, `ColumnNumber`, `ColumnBool`, `ColumnTime`), WASM `TagTable` binary wire ABI & PDK, declarative `transform/table@1` & `transform/aggregate@1` nodes, and multi-family terminal + RGBA8 raster charting via `surface/ntcharts@1` (`examples/m10-charts`, Browser Studio `charts` preset, [design note](docs/design/2026-11-12-m10-tabular-and-ntcharts.md)).
 
 ## License
 

@@ -163,6 +163,13 @@ func ValueToWire(val Value) (wasmabi.WireValue, error) {
 		cp, _ := val.JSON()
 		return wasmabi.WireValue{Tag: wasmabi.TagJSON, Bytes: cp}, nil
 
+	case nodegraph.BaseTable:
+		wt, err := tableToWire(val.tbl)
+		if err != nil {
+			return wasmabi.WireValue{}, err
+		}
+		return wasmabi.WireValue{Tag: wasmabi.TagTable, Table: wt}, nil
+
 	case nodegraph.BaseDocument:
 		return wasmabi.WireValue{
 			Tag:      wasmabi.TagDocument,
@@ -214,6 +221,12 @@ func WireToValue(wv wasmabi.WireValue) (Value, error) {
 		return BoolValue(wv.Bool), nil
 	case wasmabi.TagJSON:
 		return JSONValue(wv.Bytes)
+	case wasmabi.TagTable:
+		tbl, err := wireToTable(wv.Table)
+		if err != nil {
+			return Value{}, err
+		}
+		return TableValue(tbl)
 	case wasmabi.TagDocument:
 		doc, err := NewDocument(wv.DocTitle, wv.DocHTML)
 		if err != nil {
@@ -239,6 +252,74 @@ func WireToValue(wv wasmabi.WireValue) (Value, error) {
 	default:
 		return Value{}, fmt.Errorf("%w: unknown wire tag %d", ErrInvalidValue, wv.Tag)
 	}
+}
+
+func tableToWire(tbl *Table) (*wasmabi.WireTable, error) {
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: nil table", ErrInvalidValue)
+	}
+	cols := tbl.Columns()
+	wcols := make([]wasmabi.WireTableColumn, len(cols))
+	for i, c := range cols {
+		wc := wasmabi.WireTableColumn{
+			Name:  c.Name,
+			Nulls: c.Nulls,
+		}
+		switch c.Kind {
+		case ColumnString:
+			wc.Kind = wasmabi.WireColumnString
+			wc.Strings = c.Strings
+		case ColumnNumber:
+			wc.Kind = wasmabi.WireColumnNumber
+			wc.Numbers = c.Numbers
+		case ColumnBool:
+			wc.Kind = wasmabi.WireColumnBool
+			wc.Bools = c.Bools
+		case ColumnTime:
+			wc.Kind = wasmabi.WireColumnTime
+			wc.Times = c.Times
+		default:
+			return nil, fmt.Errorf("%w: unsupported column kind %q", ErrInvalidValue, c.Kind)
+		}
+		wcols[i] = wc
+	}
+	return &wasmabi.WireTable{
+		Name:     tbl.Name(),
+		Format:   tbl.Format(),
+		RowCount: tbl.NumRows(),
+		Columns:  wcols,
+	}, nil
+}
+
+func wireToTable(wt *wasmabi.WireTable) (*Table, error) {
+	if wt == nil {
+		return nil, fmt.Errorf("%w: nil wire table", ErrInvalidValue)
+	}
+	cols := make([]Column, len(wt.Columns))
+	for i, wc := range wt.Columns {
+		c := Column{
+			Name:  wc.Name,
+			Nulls: wc.Nulls,
+		}
+		switch wc.Kind {
+		case wasmabi.WireColumnString:
+			c.Kind = ColumnString
+			c.Strings = wc.Strings
+		case wasmabi.WireColumnNumber:
+			c.Kind = ColumnNumber
+			c.Numbers = wc.Numbers
+		case wasmabi.WireColumnBool:
+			c.Kind = ColumnBool
+			c.Bools = wc.Bools
+		case wasmabi.WireColumnTime:
+			c.Kind = ColumnTime
+			c.Times = wc.Times
+		default:
+			return nil, fmt.Errorf("%w: unknown wire column kind %d", ErrInvalidValue, wc.Kind)
+		}
+		cols[i] = c
+	}
+	return NewTable(wt.Name, wt.Format, cols)
 }
 
 // WASMNodeOption customizes execution attributes on NewWASMNodeDescriptor.

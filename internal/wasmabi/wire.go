@@ -6,9 +6,9 @@
 // Go-compiled WASI guest modules.
 //
 // Wire payloads are copy-serialized across Extism memory handles for
-// message-rate values (bytes, string, number, bool, json, document, event) and
-// handle-only for GPU textures (texture<format>). Raw CPU frames (frame<format>)
-// never cross the WASM boundary by copy.
+// message-rate values (bytes, string, number, bool, json, table, document, event)
+// and handle-only for GPU textures (texture<format>). Raw CPU frames
+// (frame<format>) never cross the WASM boundary by copy.
 package wasmabi
 
 import (
@@ -91,11 +91,14 @@ const (
 
 // WireVersion and safety bounds for untrusted WASM linear memory transfers.
 const (
-	WireVersion      byte = 1
-	MaxWireBytes          = 16 << 20 // 16 MiB
-	MaxHTTPReqBytes       = 16 << 10 // 16 KiB
-	maxEventDepth         = 8
-	frameTickByteLen      = 24
+	WireVersion       byte = 1
+	MaxWireBytes           = 16 << 20 // 16 MiB
+	MaxHTTPReqBytes        = 16 << 10 // 16 KiB
+	MaxWireTableCols       = 256
+	MaxWireTableRows       = 100_000
+	MaxWireTableCells      = 1_000_000
+	maxEventDepth          = 8
+	frameTickByteLen       = 24
 )
 
 // WireTag identifies the runtime Value kind encoded in a WireValue envelope.
@@ -110,7 +113,37 @@ const (
 	TagDocument WireTag = 6
 	TagTexture  WireTag = 7
 	TagEvent    WireTag = 8
+	TagTable    WireTag = 9
 )
+
+// WireColumnKind identifies the column storage type in a WireTable.
+type WireColumnKind byte
+
+const (
+	WireColumnString WireColumnKind = 1
+	WireColumnNumber WireColumnKind = 2
+	WireColumnBool   WireColumnKind = 3
+	WireColumnTime   WireColumnKind = 4
+)
+
+// WireTableColumn holds one typed column in a WireTable.
+type WireTableColumn struct {
+	Name    string
+	Kind    WireColumnKind
+	Strings []string
+	Numbers []float64
+	Bools   []bool
+	Times   []int64
+	Nulls   []bool
+}
+
+// WireTable is the portable binary-serializable representation of a Nebula Table.
+type WireTable struct {
+	Name     string
+	Format   string
+	RowCount int
+	Columns  []WireTableColumn
+}
 
 // Sentinel errors returned by wasmabi codecs.
 var (
@@ -135,6 +168,8 @@ type WireValue struct {
 	TexWidth  uint32
 	TexHeight uint32
 	TexFormat string
+
+	Table *WireTable
 
 	EventPayload *WireValue
 }
@@ -257,6 +292,9 @@ func encodeWireDepth(v WireValue, depth int) ([]byte, error) {
 		out[2] = 1
 		copy(out[3:], nested)
 		return out, nil
+
+	case TagTable:
+		return encodeWireTable(v.Table)
 
 	default:
 		return nil, fmt.Errorf("%w: unknown wire tag %d", ErrInvalidWire, v.Tag)
@@ -389,9 +427,428 @@ func decodeWireDepth(raw []byte, depth int) (WireValue, error) {
 			return WireValue{}, fmt.Errorf("%w: invalid event presence flag %d", ErrInvalidWire, body[0])
 		}
 
+	case TagTable:
+		tbl, err := decodeWireTable(body)
+		if err != nil {
+			return WireValue{}, err
+		}
+		return WireValue{Tag: TagTable, Table: tbl}, nil
+
 	default:
 		return WireValue{}, fmt.Errorf("%w: unknown wire tag %d", ErrInvalidWire, tag)
 	}
+}
+
+func isValidWireTypeParam(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLowerNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(s)-1 {
+			if !isLowerNum {
+				return false
+			}
+			continue
+		}
+		if !isLowerNum && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeWireTable(tbl *WireTable) ([]byte, error) {
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: nil table", ErrInvalidWire)
+	}
+	if len(tbl.Name) > 256 || !utf8.ValidString(tbl.Name) {
+		return nil, fmt.Errorf("%w: invalid table name", ErrInvalidWire)
+	}
+	if tbl.Format != "" && !isValidWireTypeParam(tbl.Format) {
+		return nil, fmt.Errorf("%w: invalid table format %q", ErrInvalidWire, tbl.Format)
+	}
+	if tbl.RowCount < 0 || tbl.RowCount > MaxWireTableRows {
+		return nil, fmt.Errorf("%w: table row count %d out of bounds", ErrInvalidWire, tbl.RowCount)
+	}
+	if len(tbl.Columns) == 0 || len(tbl.Columns) > MaxWireTableCols {
+		return nil, fmt.Errorf("%w: table column count %d out of bounds", ErrInvalidWire, len(tbl.Columns))
+	}
+	if int64(tbl.RowCount)*int64(len(tbl.Columns)) > MaxWireTableCells {
+		return nil, fmt.Errorf("%w: table cell count exceeds %d", ErrInvalidWire, MaxWireTableCells)
+	}
+
+	out := make([]byte, 0, 16+len(tbl.Name)+len(tbl.Format)+len(tbl.Columns)*16)
+	out = append(out, WireVersion, byte(TagTable))
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(tbl.Name)))
+	out = append(out, tbl.Name...)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(tbl.Format)))
+	out = append(out, tbl.Format...)
+	out = binary.LittleEndian.AppendUint32(out, uint32(tbl.RowCount))
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(tbl.Columns)))
+
+	seenCols := make(map[string]struct{}, len(tbl.Columns))
+	for _, col := range tbl.Columns {
+		if col.Name == "" || len(col.Name) > 256 || !utf8.ValidString(col.Name) {
+			return nil, fmt.Errorf("%w: invalid table column name %q", ErrInvalidWire, col.Name)
+		}
+		if _, dup := seenCols[col.Name]; dup {
+			return nil, fmt.Errorf("%w: duplicate table column name %q", ErrInvalidWire, col.Name)
+		}
+		seenCols[col.Name] = struct{}{}
+
+		if len(col.Nulls) != 0 && len(col.Nulls) != tbl.RowCount {
+			return nil, fmt.Errorf("%w: column %q nulls length mismatch", ErrInvalidWire, col.Name)
+		}
+
+		switch col.Kind {
+		case WireColumnString:
+			if len(col.Strings) != tbl.RowCount {
+				return nil, fmt.Errorf("%w: column %q string length mismatch", ErrInvalidWire, col.Name)
+			}
+		case WireColumnNumber:
+			if len(col.Numbers) != tbl.RowCount {
+				return nil, fmt.Errorf("%w: column %q number length mismatch", ErrInvalidWire, col.Name)
+			}
+		case WireColumnBool:
+			if len(col.Bools) != tbl.RowCount {
+				return nil, fmt.Errorf("%w: column %q bool length mismatch", ErrInvalidWire, col.Name)
+			}
+		case WireColumnTime:
+			if len(col.Times) != tbl.RowCount {
+				return nil, fmt.Errorf("%w: column %q time length mismatch", ErrInvalidWire, col.Name)
+			}
+		default:
+			return nil, fmt.Errorf("%w: column %q unknown kind %d", ErrInvalidWire, col.Name, col.Kind)
+		}
+
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(col.Name)))
+		out = append(out, col.Name...)
+		out = append(out, byte(col.Kind))
+
+		nullCount := 0
+		for r := range tbl.RowCount {
+			if r < len(col.Nulls) && col.Nulls[r] {
+				nullCount++
+			}
+		}
+		if nullCount > 0 {
+			out = append(out, 1)
+			bmapLen := (tbl.RowCount + 7) / 8
+			start := len(out)
+			out = append(out, make([]byte, bmapLen)...)
+			for r := range tbl.RowCount {
+				if col.Nulls[r] {
+					out[start+r/8] |= 1 << (uint(r) % 8)
+				}
+			}
+		} else {
+			out = append(out, 0)
+		}
+
+		nonNullCount := tbl.RowCount - nullCount
+		switch col.Kind {
+		case WireColumnString:
+			for r := range tbl.RowCount {
+				if nullCount > 0 && col.Nulls[r] {
+					continue
+				}
+				s := col.Strings[r]
+				if !utf8.ValidString(s) {
+					return nil, fmt.Errorf("%w: column %q invalid UTF-8 string", ErrInvalidWire, col.Name)
+				}
+				out = binary.LittleEndian.AppendUint32(out, uint32(len(s)))
+				out = append(out, s...)
+				if len(out) > MaxWireBytes {
+					return nil, ErrWireTooBig
+				}
+			}
+
+		case WireColumnNumber:
+			for r := range tbl.RowCount {
+				if nullCount > 0 && col.Nulls[r] {
+					continue
+				}
+				n := col.Numbers[r]
+				if math.IsNaN(n) || math.IsInf(n, 0) {
+					return nil, fmt.Errorf("%w: column %q non-finite number", ErrInvalidWire, col.Name)
+				}
+				if n == 0 {
+					n = 0
+				}
+				out = binary.LittleEndian.AppendUint64(out, math.Float64bits(n))
+			}
+
+		case WireColumnBool:
+			bLen := (nonNullCount + 7) / 8
+			start := len(out)
+			out = append(out, make([]byte, bLen)...)
+			idx := 0
+			for r := range tbl.RowCount {
+				if nullCount > 0 && col.Nulls[r] {
+					continue
+				}
+				if col.Bools[r] {
+					out[start+idx/8] |= 1 << (uint(idx) % 8)
+				}
+				idx++
+			}
+
+		case WireColumnTime:
+			for r := range tbl.RowCount {
+				if nullCount > 0 && col.Nulls[r] {
+					continue
+				}
+				out = binary.LittleEndian.AppendUint64(out, uint64(col.Times[r]))
+			}
+		}
+
+		if len(out) > MaxWireBytes {
+			return nil, ErrWireTooBig
+		}
+	}
+
+	return out, nil
+}
+
+func decodeWireTable(body []byte) (*WireTable, error) {
+	off := 0
+	readU16 := func() (int, bool) {
+		if off+2 > len(body) {
+			return 0, false
+		}
+		v := int(binary.LittleEndian.Uint16(body[off : off+2]))
+		off += 2
+		return v, true
+	}
+	readU32 := func() (uint32, bool) {
+		if off+4 > len(body) {
+			return 0, false
+		}
+		v := binary.LittleEndian.Uint32(body[off : off+4])
+		off += 4
+		return v, true
+	}
+	readBytes := func(n int) ([]byte, bool) {
+		if n < 0 || off+n > len(body) {
+			return nil, false
+		}
+		b := body[off : off+n]
+		off += n
+		return b, true
+	}
+
+	nameLen, ok := readU16()
+	if !ok || nameLen > 256 {
+		return nil, fmt.Errorf("%w: invalid table name length", ErrInvalidWire)
+	}
+	nameBytes, ok := readBytes(nameLen)
+	if !ok || !utf8.Valid(nameBytes) {
+		return nil, fmt.Errorf("%w: invalid table name UTF-8", ErrInvalidWire)
+	}
+
+	fmtLen, ok := readU16()
+	if !ok || fmtLen > 64 {
+		return nil, fmt.Errorf("%w: invalid table format length", ErrInvalidWire)
+	}
+	fmtBytes, ok := readBytes(fmtLen)
+	if !ok || !utf8.Valid(fmtBytes) {
+		return nil, fmt.Errorf("%w: invalid table format UTF-8", ErrInvalidWire)
+	}
+	fmtStr := string(fmtBytes)
+	if fmtStr != "" && !isValidWireTypeParam(fmtStr) {
+		return nil, fmt.Errorf("%w: invalid table format %q", ErrInvalidWire, fmtStr)
+	}
+
+	rowCountU32, ok := readU32()
+	if !ok || rowCountU32 > MaxWireTableRows {
+		return nil, fmt.Errorf("%w: table row count out of bounds", ErrInvalidWire)
+	}
+	rowCount := int(rowCountU32)
+
+	colCount, ok := readU16()
+	if !ok || colCount == 0 || colCount > MaxWireTableCols {
+		return nil, fmt.Errorf("%w: table column count out of bounds", ErrInvalidWire)
+	}
+	if int64(rowCount)*int64(colCount) > MaxWireTableCells {
+		return nil, fmt.Errorf("%w: table cell count exceeds %d", ErrInvalidWire, MaxWireTableCells)
+	}
+
+	approxMem := int64(nameLen + fmtLen)
+	cols := make([]WireTableColumn, colCount)
+	seenCols := make(map[string]struct{}, colCount)
+
+	for c := range colCount {
+		cNameLen, ok := readU16()
+		if !ok || cNameLen == 0 || cNameLen > 256 {
+			return nil, fmt.Errorf("%w: invalid column name length", ErrInvalidWire)
+		}
+		cNameBytes, ok := readBytes(cNameLen)
+		if !ok || !utf8.Valid(cNameBytes) {
+			return nil, fmt.Errorf("%w: invalid column name UTF-8", ErrInvalidWire)
+		}
+		cName := string(cNameBytes)
+		if _, dup := seenCols[cName]; dup {
+			return nil, fmt.Errorf("%w: duplicate column name %q", ErrInvalidWire, cName)
+		}
+		seenCols[cName] = struct{}{}
+
+		hdr, ok := readBytes(2)
+		if !ok {
+			return nil, fmt.Errorf("%w: truncated column header", ErrInvalidWire)
+		}
+		kind := WireColumnKind(hdr[0])
+		hasNulls := hdr[1]
+		if hasNulls != 0 && hasNulls != 1 {
+			return nil, fmt.Errorf("%w: invalid column null flag %d", ErrInvalidWire, hasNulls)
+		}
+		if hasNulls == 1 && rowCount == 0 {
+			return nil, fmt.Errorf("%w: non-canonical null bitmap on 0-row table", ErrInvalidWire)
+		}
+
+		var nulls []bool
+		nullCount := 0
+		if hasNulls == 1 {
+			bmapLen := (rowCount + 7) / 8
+			bmap, ok := readBytes(bmapLen)
+			if !ok {
+				return nil, fmt.Errorf("%w: truncated column null bitmap", ErrInvalidWire)
+			}
+			if rem := rowCount % 8; rem != 0 && (bmap[bmapLen-1]>>uint(rem)) != 0 {
+				return nil, fmt.Errorf("%w: non-zero padding bits in null bitmap", ErrInvalidWire)
+			}
+			nulls = make([]bool, rowCount)
+			for r := range rowCount {
+				if (bmap[r/8] & (1 << (uint(r) % 8))) != 0 {
+					nulls[r] = true
+					nullCount++
+				}
+			}
+			if nullCount == 0 {
+				return nil, fmt.Errorf("%w: non-canonical empty null bitmap", ErrInvalidWire)
+			}
+			approxMem += int64(rowCount)
+		}
+
+		nonNullCount := rowCount - nullCount
+		col := WireTableColumn{
+			Name:  cName,
+			Kind:  kind,
+			Nulls: nulls,
+		}
+
+		switch kind {
+		case WireColumnString:
+			approxMem += int64(rowCount * 16)
+			if approxMem > MaxWireBytes {
+				return nil, ErrWireTooBig
+			}
+			col.Strings = make([]string, rowCount)
+			for r := range rowCount {
+				if nullCount > 0 && nulls[r] {
+					continue
+				}
+				sLenU32, ok := readU32()
+				if !ok || int64(sLenU32) > int64(len(body)-off) {
+					return nil, fmt.Errorf("%w: truncated string cell", ErrInvalidWire)
+				}
+				sb, ok := readBytes(int(sLenU32))
+				if !ok || !utf8.Valid(sb) {
+					return nil, fmt.Errorf("%w: invalid UTF-8 string cell", ErrInvalidWire)
+				}
+				approxMem += int64(len(sb))
+				if approxMem > MaxWireBytes {
+					return nil, ErrWireTooBig
+				}
+				col.Strings[r] = string(sb)
+			}
+
+		case WireColumnNumber:
+			approxMem += int64(rowCount * 8)
+			if approxMem > MaxWireBytes {
+				return nil, ErrWireTooBig
+			}
+			rawNums, ok := readBytes(nonNullCount * 8)
+			if !ok {
+				return nil, fmt.Errorf("%w: truncated number column", ErrInvalidWire)
+			}
+			col.Numbers = make([]float64, rowCount)
+			idx := 0
+			for r := range rowCount {
+				if nullCount > 0 && nulls[r] {
+					continue
+				}
+				n := math.Float64frombits(binary.LittleEndian.Uint64(rawNums[idx*8 : (idx+1)*8]))
+				if math.IsNaN(n) || math.IsInf(n, 0) {
+					return nil, fmt.Errorf("%w: non-finite number in table column", ErrInvalidWire)
+				}
+				if n == 0 {
+					n = 0
+				}
+				col.Numbers[r] = n
+				idx++
+			}
+
+		case WireColumnBool:
+			approxMem += int64(rowCount)
+			if approxMem > MaxWireBytes {
+				return nil, ErrWireTooBig
+			}
+			bLen := (nonNullCount + 7) / 8
+			rawBools, ok := readBytes(bLen)
+			if !ok {
+				return nil, fmt.Errorf("%w: truncated bool column", ErrInvalidWire)
+			}
+			if rem := nonNullCount % 8; rem != 0 && (rawBools[bLen-1]>>uint(rem)) != 0 {
+				return nil, fmt.Errorf("%w: non-zero padding bits in bool column", ErrInvalidWire)
+			}
+			col.Bools = make([]bool, rowCount)
+			idx := 0
+			for r := range rowCount {
+				if nullCount > 0 && nulls[r] {
+					continue
+				}
+				col.Bools[r] = (rawBools[idx/8] & (1 << (uint(idx) % 8))) != 0
+				idx++
+			}
+
+		case WireColumnTime:
+			approxMem += int64(rowCount * 8)
+			if approxMem > MaxWireBytes {
+				return nil, ErrWireTooBig
+			}
+			rawTimes, ok := readBytes(nonNullCount * 8)
+			if !ok {
+				return nil, fmt.Errorf("%w: truncated time column", ErrInvalidWire)
+			}
+			col.Times = make([]int64, rowCount)
+			idx := 0
+			for r := range rowCount {
+				if nullCount > 0 && nulls[r] {
+					continue
+				}
+				col.Times[r] = int64(binary.LittleEndian.Uint64(rawTimes[idx*8 : (idx+1)*8]))
+				idx++
+			}
+
+		default:
+			return nil, fmt.Errorf("%w: unknown table column kind %d", ErrInvalidWire, kind)
+		}
+
+		cols[c] = col
+	}
+
+	if off != len(body) {
+		return nil, fmt.Errorf("%w: %d trailing bytes after table payload", ErrInvalidWire, len(body)-off)
+	}
+
+	return &WireTable{
+		Name:     string(nameBytes),
+		Format:   fmtStr,
+		RowCount: rowCount,
+		Columns:  cols,
+	}, nil
 }
 
 // HTTPRequestWire is the JSON request payload passed to HostFuncFetchHTTP.

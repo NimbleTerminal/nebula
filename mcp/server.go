@@ -660,6 +660,27 @@ func buildInjectedValue(explicitKind string, declared nodegraph.DataType, raw js
 		}
 		return nebula.JSONValue(trimmed)
 
+	case "table":
+		if len(trimmed) == 0 {
+			return nebula.Value{}, errors.New("expected CSV string or JSON array/object for table port")
+		}
+		if trimmed[0] == '"' {
+			var csvStr string
+			if err := json.Unmarshal(trimmed, &csvStr); err != nil {
+				return nebula.Value{}, err
+			}
+			tbl, err := nebula.ParseTableCSV("", []byte(csvStr), ',')
+			if err != nil {
+				return nebula.Value{}, err
+			}
+			return nebula.TableValue(tbl)
+		}
+		tbl, err := nebula.ParseTableJSON("", trimmed, "")
+		if err != nil {
+			return nebula.Value{}, err
+		}
+		return nebula.TableValue(tbl)
+
 	default:
 		// Fallback inference from JSON token shape (e.g. BaseAny inlet on surface/log@1).
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

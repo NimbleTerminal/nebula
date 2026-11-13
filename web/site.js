@@ -4,12 +4,14 @@ const presets = {
   'gpu-3d': 'WebGPU Compute & 3D Diorama',
   'wasm-hn': 'Nested WASI Hacker News Studio',
   'live-hn': 'Live Browser Fetch + WASI',
+  'charts': 'Tabular Dataflow & NTCharts',
 };
 
 const help = {
   'gpu-3d': 'Drag nodes or divider · F: layout (Split/Graph/Output) · v: vector/grid · i: inspector (tune shader/3D params live) · a: add node · Ctrl+S: export YAML · q: quit.',
   'wasm-hn': 'Nested WASI hn-typesetter running inside js/wasm · i: select filter & set keyword · b: re-trigger wave · F: layout · u/U: undo/redo · Ctrl+S: export YAML · q: quit.',
   'live-hn': 'Fetches live front-page stories from hn.algolia.com via browser fetch() under net:hn.algolia.com · b: refresh · i: filter stories · F: layout · q: quit.',
+  'charts': 'Live tabular CSV/JSON -> table -> aggregate -> ntcharts OHLCV candlesticks & horizontal bars · i: tune chart/palette/orientation · b: refresh · F: layout · q: quit.',
 };
 
 const params = new URLSearchParams(location.search);

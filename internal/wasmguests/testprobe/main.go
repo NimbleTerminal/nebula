@@ -99,6 +99,16 @@ func probeOnInput() int32 {
 		}
 		return pdk.SetError(pdk.EmitTexture("tex", v.TexID, v.TexWidth, v.TexHeight, v.TexFormat))
 
+	case "table_passthrough":
+		v, ok, err := pdk.ReadInlet(inlet)
+		if err != nil {
+			return pdk.SetError(err)
+		}
+		if !ok || v.Tag != wasmabi.TagTable || v.Table == nil {
+			return pdk.SetError(errors.New("expected table payload"))
+		}
+		return pdk.SetError(pdk.EmitTable("tbl", v.Table))
+
 	case "panic":
 		panic("simulated wasm guest panic")
 
