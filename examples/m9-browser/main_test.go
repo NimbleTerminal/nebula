@@ -43,6 +43,7 @@ func TestM9BrowserPresetsCanonicalAndWalkthrough(t *testing.T) {
 	out := stdout.String()
 	for _, want := range []string{
 		"[gpu-3d] WebGPU Compute & 3D Diorama Studio",
+		"[video-fx] GPU Video Compositor & Cinema FX Studio",
 		"[wasm-hn] Nested WASI Hacker News & Dual-Surface Studio",
 		"[charts] Tabular Dataflow & NTCharts Studio",
 		"task build-wasm-site",

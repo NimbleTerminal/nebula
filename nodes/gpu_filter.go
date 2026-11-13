@@ -16,6 +16,25 @@ import (
 // GPUFilterID is the node type identifier for the GPU post-processing filter node.
 var GPUFilterID = nodegraph.MustParseTypeID("gpu/filter@1")
 
+// GPUFilterEffects lists the 14 curated WGSL + CPU-fallback post-processing
+// shader presets supported by gpu/filter@1.
+var GPUFilterEffects = []string{
+	"bloom",
+	"sobel",
+	"crt",
+	"tonemap",
+	"vignette",
+	"invert",
+	"blend",
+	"chromatic",
+	"pixelate",
+	"grade",
+	"sharpen",
+	"kaleidoscope",
+	"chroma_key",
+	"glitch",
+}
+
 // GPUFilterDescriptor returns the NodeDescriptor for gpu/filter@1.
 func GPUFilterDescriptor() nebula.NodeDescriptor {
 	return nebula.NodeDescriptor{
@@ -24,8 +43,9 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 			Description: "Applies curated WGSL post-processing shaders across GPU-resident RGBA8 textures without CPU readback.",
 			Inlets: []nodegraph.PortDef{
 				{Name: "texture", Type: textureRGBA8Type, Required: true, Description: "Primary GPU-resident RGBA8 texture (hot)."},
-				{Name: "aux", Type: textureRGBA8Type, Description: "Optional secondary GPU texture for blend / frame-feedback compositing (cold)."},
+				{Name: "aux", Type: textureRGBA8Type, Description: "Optional secondary GPU texture for blend, chroma_key, or temporal feedback compositing (cold)."},
 				{Name: "strength", Type: nodegraph.TypeNumber, Description: "Dynamic effect strength override 0..2 (cold)."},
+				{Name: "phase", Type: nodegraph.TypeNumber, Description: "Optional animation phase override for kaleidoscope and glitch (cold; defaults to elapsed seconds)."},
 			},
 			Outlets: []nodegraph.PortDef{
 				{Name: "texture", Type: textureRGBA8Type, Description: "Post-processed GPU-resident RGBA8 texture."},
@@ -35,7 +55,7 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 					Name:        "effect",
 					Type:        nodegraph.ParamString,
 					Default:     "bloom",
-					Enum:        []string{"bloom", "sobel", "crt", "tonemap", "vignette", "invert", "blend"},
+					Enum:        append([]string(nil), GPUFilterEffects...),
 					Description: "Curated GPU post-processing shader preset.",
 				},
 				{
@@ -44,7 +64,7 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 					Default:     0.65,
 					Min:         nodegraph.FloatBound(0.0),
 					Max:         nodegraph.FloatBound(2.0),
-					Description: "Effect intensity or blend weight.",
+					Description: "Effect intensity, mosaic scale, or composite weight.",
 				},
 				{
 					Name:        "threshold",
@@ -52,7 +72,7 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 					Default:     0.55,
 					Min:         nodegraph.FloatBound(0.0),
 					Max:         nodegraph.FloatBound(1.0),
-					Description: "Luminance / gradient threshold used by bloom and sobel.",
+					Description: "Luminance / gradient / coring / chroma-key threshold.",
 				},
 			},
 			Capabilities: []nodegraph.CapabilityRule{
@@ -67,6 +87,7 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 			"texture":  true,
 			"aux":      false,
 			"strength": false,
+			"phase":    false,
 		},
 		FrameBound: true,
 		Factory:    newGPUFilterNode,
@@ -90,9 +111,14 @@ func newGPUFilterNode(init nebula.NodeInit) (nebula.Node, error) {
 		return nil, err
 	}
 	effect := init.Params.String("effect", "bloom")
-	switch effect {
-	case "bloom", "sobel", "crt", "tonemap", "vignette", "invert", "blend":
-	default:
+	validEffect := false
+	for _, allowed := range GPUFilterEffects {
+		if effect == allowed {
+			validEffect = true
+			break
+		}
+	}
+	if !validEffect {
 		return nil, fmt.Errorf("%w: unsupported effect %q", nodegraph.ErrInvalidParam, effect)
 	}
 	strength := init.Params.Float("strength", 0.65)
@@ -115,7 +141,7 @@ func newGPUFilterNode(init nebula.NodeInit) (nebula.Node, error) {
 // OnFrame implements nebula.FrameNode.
 func (n *GPUFilterNode) OnFrame(
 	ctx context.Context,
-	_ nebula.FrameTick,
+	tick nebula.FrameTick,
 	state nebula.InletState,
 	out nebula.Emitter,
 ) error {
@@ -145,12 +171,20 @@ func (n *GPUFilterNode) OnFrame(
 		}
 	}
 
+	phase := float64(tick.Seq) / nebula.DefaultFPS
+	if pv, ok := state.Get("phase"); ok {
+		if num, ok := pv.Number(); ok && !math.IsNaN(num) && !math.IsInf(num, 0) {
+			phase = math.Mod(num, 10000.0)
+		}
+	}
+
 	outTex, err := n.host.GPU().RunFilter(ctx, "texture", nebula.GPUFilterSpec{
 		Effect:    n.effect,
 		Input:     inTex,
 		Aux:       auxTex,
 		Strength:  float32(strength),
 		Threshold: float32(n.threshold),
+		Phase:     float32(phase),
 	})
 	if err != nil {
 		return err

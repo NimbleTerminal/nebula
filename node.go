@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -253,10 +254,19 @@ type FrameRenderEvent struct {
 	Frame    *Frame
 }
 
+// FileHost exposes capability-scoped read-only host filesystem access to a
+// single instantiated node. Nodes without matching "fs:<scope>" declarations
+// and Policy grants fail closed with ErrCapabilityDenied.
+type FileHost interface {
+	AuthorizeRead(rawPath string) (string, error)
+	OpenRead(rawPath string) (*os.File, string, error)
+}
+
 // HostServices exposes capability-scoped I/O and diagnostic hooks to a single
 // instantiated node. A node never receives authority granted to sibling nodes.
 type HostServices interface {
 	FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error)
+	FS() FileHost
 	GPU() GPUHost
 	Output() io.Writer
 	NotifyRender(ev FrameRenderEvent)

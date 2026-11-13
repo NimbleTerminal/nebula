@@ -29,6 +29,7 @@ const (
 	DefaultProducerRingDepth = 4
 	DefaultBridgeRingDepth   = 16
 	DefaultMaxGPUTextures    = 256
+	defaultMaxPooledTextures = 32
 )
 
 // GPUStats reports live adapter telemetry, texture residency, and CPU<->GPU
@@ -39,6 +40,7 @@ type GPUStats struct {
 	LiveTextures    int            `json:"live_textures"`
 	CreatedTextures uint64         `json:"created_textures"`
 	RetiredTextures uint64         `json:"retired_textures"`
+	ReusedTextures  uint64         `json:"reused_textures"`
 	ComputePasses   uint64         `json:"compute_passes"`
 	RenderPasses    uint64         `json:"render_passes"`
 	Uploads         uint64         `json:"uploads"`
@@ -67,6 +69,7 @@ type GPUFilterSpec struct {
 	Aux       TextureHandle
 	Strength  float32
 	Threshold float32
+	Phase     float32
 }
 
 // GPUScene3DSpec configures an offscreen 3D scene pass via nt3d into a
@@ -116,10 +119,18 @@ func ValidateGPUTextureDims(width, height int) error {
 }
 
 type gpuTextureEntry struct {
-	handle   TextureHandle
-	producer string
-	gpuTex   *ntgpuimage.Texture
-	softImg  *image.NRGBA
+	handle       TextureHandle
+	producer     string
+	renderTarget bool
+	gpuTex       *ntgpuimage.Texture
+	softImg      *image.NRGBA
+}
+
+type pooledGPUTexture struct {
+	width        int
+	height       int
+	renderTarget bool
+	gpuTex       *ntgpuimage.Texture
 }
 
 type wgpuComputeState struct {
@@ -182,10 +193,13 @@ type GPURuntime struct {
 	producerRings map[string][]uint64
 	globalOrder   []uint64
 	maxTextures   int
+	texPool       []pooledGPUTexture
+	softPool      []*image.NRGBA
 
 	nextID          atomic.Uint64
 	createdTextures atomic.Uint64
 	retiredTextures atomic.Uint64
+	reusedTextures  atomic.Uint64
 	computePasses   atomic.Uint64
 	renderPasses    atomic.Uint64
 	uploads         atomic.Uint64
@@ -264,6 +278,7 @@ func (g *GPURuntime) Stats() GPUStats {
 		LiveTextures:    live,
 		CreatedTextures: g.createdTextures.Load(),
 		RetiredTextures: g.retiredTextures.Load(),
+		ReusedTextures:  g.reusedTextures.Load(),
 		ComputePasses:   g.computePasses.Load(),
 		RenderPasses:    g.renderPasses.Load(),
 		Uploads:         g.uploads.Load(),
@@ -297,6 +312,14 @@ func (g *GPURuntime) Close() error {
 	clear(g.textures)
 	clear(g.producerRings)
 	g.globalOrder = nil
+	for i := range g.texPool {
+		if g.texPool[i].gpuTex != nil {
+			_ = g.texPool[i].gpuTex.Close()
+			g.texPool[i].gpuTex = nil
+		}
+	}
+	g.texPool = nil
+	g.softPool = nil
 
 	if g.uvCompState.litScratch != nil {
 		_ = g.uvCompState.litScratch.Close()
@@ -420,7 +443,15 @@ func releaseCompositeState(s *wgpuCompositeState) {
 	*s = wgpuCompositeState{}
 }
 
-func (g *GPURuntime) registerTextureLocked(producer string, ringDepth int, width, height int, format string, gpuTex *ntgpuimage.Texture, softImg *image.NRGBA) TextureHandle {
+func (g *GPURuntime) registerTextureLocked(
+	producer string,
+	ringDepth int,
+	width, height int,
+	format string,
+	renderTarget bool,
+	gpuTex *ntgpuimage.Texture,
+	softImg *image.NRGBA,
+) TextureHandle {
 	if format == "" {
 		format = "rgba8"
 	}
@@ -436,10 +467,11 @@ func (g *GPURuntime) registerTextureLocked(producer string, ringDepth int, width
 		Format: format,
 	}
 	entry := &gpuTextureEntry{
-		handle:   h,
-		producer: producer,
-		gpuTex:   gpuTex,
-		softImg:  softImg,
+		handle:       h,
+		producer:     producer,
+		renderTarget: renderTarget,
+		gpuTex:       gpuTex,
+		softImg:      softImg,
 	}
 	g.textures[id] = entry
 	g.globalOrder = append(g.globalOrder, id)
@@ -482,11 +514,62 @@ func (g *GPURuntime) retireTextureLocked(id uint64) {
 		}
 	}
 	if entry.gpuTex != nil {
-		_ = entry.gpuTex.Close()
+		if !g.closed && len(g.texPool) < defaultMaxPooledTextures {
+			g.texPool = append(g.texPool, pooledGPUTexture{
+				width:        entry.handle.Width,
+				height:       entry.handle.Height,
+				renderTarget: entry.renderTarget,
+				gpuTex:       entry.gpuTex,
+			})
+		} else {
+			_ = entry.gpuTex.Close()
+		}
 		entry.gpuTex = nil
 	}
-	entry.softImg = nil
+	if entry.softImg != nil {
+		if !g.closed && len(g.softPool) < defaultMaxPooledTextures {
+			g.softPool = append(g.softPool, entry.softImg)
+		}
+		entry.softImg = nil
+	}
 	g.retiredTextures.Add(1)
+}
+
+func (g *GPURuntime) popPooledGPUTextureLocked(width, height int, renderTarget bool) *ntgpuimage.Texture {
+	for i := len(g.texPool) - 1; i >= 0; i-- {
+		p := g.texPool[i]
+		if p.width == width && p.height == height && p.renderTarget == renderTarget {
+			g.texPool = slices.Delete(g.texPool, i, i+1)
+			return p.gpuTex
+		}
+	}
+	return nil
+}
+
+func (g *GPURuntime) acquireRenderTargetLocked(width, height int, label string) (*ntgpuimage.Texture, error) {
+	if pooled := g.popPooledGPUTextureLocked(width, height, true); pooled != nil {
+		g.reusedTextures.Add(1)
+		return pooled, nil
+	}
+	tex, err := g.renderer.NewTexture(width, height, ntgpuimage.TextureOptions{
+		RenderTarget: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("nebula: allocate %s target: %w", label, err)
+	}
+	return tex, nil
+}
+
+func (g *GPURuntime) acquireSoftNRGBALocked(width, height int) *image.NRGBA {
+	for i := len(g.softPool) - 1; i >= 0; i-- {
+		img := g.softPool[i]
+		if img != nil && img.Rect.Min == (image.Point{}) && img.Rect.Dx() == width && img.Rect.Dy() == height && img.Stride == width*4 {
+			g.softPool = slices.Delete(g.softPool, i, i+1)
+			g.reusedTextures.Add(1)
+			return img
+		}
+	}
+	return image.NewNRGBA(image.Rect(0, 0, width, height))
 }
 
 func (g *GPURuntime) lookupLocked(h TextureHandle) (*gpuTextureEntry, error) {
@@ -520,7 +603,7 @@ func (g *GPURuntime) UploadFrame(frm *Frame, targetFormat string) (TextureHandle
 	}
 
 	rgba := frm.RGBA()
-	nrgba := rgbaToNRGBA(rgba)
+	w, h := frm.Width(), frm.Height()
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -530,14 +613,36 @@ func (g *GPURuntime) UploadFrame(frm *Frame, targetFormat string) (TextureHandle
 
 	g.uploads.Add(1)
 	if g.activeMode == GPUBackendSoftware {
-		return g.registerTextureLocked("bridge:upload", DefaultBridgeRingDepth, frm.Width(), frm.Height(), "rgba8", nil, nrgba), nil
+		nrgba := g.acquireSoftNRGBALocked(w, h)
+		rgbaToNRGBAInto(nrgba, rgba)
+		return g.registerTextureLocked("bridge:upload", DefaultBridgeRingDepth, w, h, "rgba8", false, nil, nrgba), nil
 	}
 
-	tex, err := g.renderer.UploadTexture(nrgba, ntgpuimage.TextureOptions{})
+	var uploadSrc image.Image
+	if rgba.Opaque() && rgba.Stride == w*4 && rgba.Rect.Min == (image.Point{}) {
+		uploadSrc = &image.NRGBA{
+			Pix:    rgba.Pix,
+			Stride: rgba.Stride,
+			Rect:   rgba.Rect,
+		}
+	} else {
+		uploadSrc = rgbaToNRGBA(rgba)
+	}
+
+	if pooled := g.popPooledGPUTextureLocked(w, h, false); pooled != nil {
+		if err := pooled.Update(uploadSrc); err != nil {
+			_ = pooled.Close()
+			return TextureHandle{}, fmt.Errorf("nebula: GPU texture update failed: %w", err)
+		}
+		g.reusedTextures.Add(1)
+		return g.registerTextureLocked("bridge:upload", DefaultBridgeRingDepth, w, h, "rgba8", false, pooled, nil), nil
+	}
+
+	tex, err := g.renderer.UploadTexture(uploadSrc, ntgpuimage.TextureOptions{})
 	if err != nil {
 		return TextureHandle{}, fmt.Errorf("nebula: GPU texture upload failed: %w", err)
 	}
-	return g.registerTextureLocked("bridge:upload", DefaultBridgeRingDepth, frm.Width(), frm.Height(), "rgba8", tex, nil), nil
+	return g.registerTextureLocked("bridge:upload", DefaultBridgeRingDepth, w, h, "rgba8", false, tex, nil), nil
 }
 
 // DownloadTexture implements TextureBridge, reading back a GPU-resident
@@ -612,16 +717,15 @@ func (g *GPURuntime) RunCompute(ctx context.Context, producer string, spec GPUCo
 	}
 
 	if g.activeMode == GPUBackendSoftware {
-		img := evalComputeSoftware(spec, kernelID, paletteID)
+		dst := g.acquireSoftNRGBALocked(spec.Width, spec.Height)
+		img := evalComputeSoftwareInto(dst, spec, kernelID, paletteID)
 		g.computePasses.Add(1)
-		return g.registerTextureLocked(producer, DefaultProducerRingDepth, spec.Width, spec.Height, "rgba8", nil, img), nil
+		return g.registerTextureLocked(producer, DefaultProducerRingDepth, spec.Width, spec.Height, "rgba8", true, nil, img), nil
 	}
 
-	outTex, err := g.renderer.NewTexture(spec.Width, spec.Height, ntgpuimage.TextureOptions{
-		RenderTarget: true,
-	})
+	outTex, err := g.acquireRenderTargetLocked(spec.Width, spec.Height, "compute")
 	if err != nil {
-		return TextureHandle{}, fmt.Errorf("nebula: allocate compute target: %w", err)
+		return TextureHandle{}, err
 	}
 
 	uniformBytes := encodeComputeUniforms(spec, kernelID, paletteID)
@@ -670,7 +774,7 @@ func (g *GPURuntime) RunCompute(ctx context.Context, producer string, spec GPUCo
 	}
 
 	g.computePasses.Add(1)
-	return g.registerTextureLocked(producer, DefaultProducerRingDepth, spec.Width, spec.Height, "rgba8", outTex, nil), nil
+	return g.registerTextureLocked(producer, DefaultProducerRingDepth, spec.Width, spec.Height, "rgba8", true, outTex, nil), nil
 }
 
 // RunFilter executes a WGSL fragment post-processing shader over spec.Input
@@ -710,16 +814,15 @@ func (g *GPURuntime) RunFilter(ctx context.Context, producer string, spec GPUFil
 		if auxEntry != nil {
 			auxImg = auxEntry.softImg
 		}
-		outImg := evalFilterSoftware(srcEntry.softImg, auxImg, effectID, spec.Strength, spec.Threshold)
+		dst := g.acquireSoftNRGBALocked(w, h)
+		outImg := evalFilterSoftwareInto(dst, srcEntry.softImg, auxImg, effectID, spec.Strength, spec.Threshold, spec.Phase)
 		g.renderPasses.Add(1)
-		return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", nil, outImg), nil
+		return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", true, nil, outImg), nil
 	}
 
-	outTex, err := g.renderer.NewTexture(w, h, ntgpuimage.TextureOptions{
-		RenderTarget: true,
-	})
+	outTex, err := g.acquireRenderTargetLocked(w, h, "filter")
 	if err != nil {
-		return TextureHandle{}, fmt.Errorf("nebula: allocate filter target: %w", err)
+		return TextureHandle{}, err
 	}
 
 	srcTex := srcEntry.gpuTex
@@ -729,7 +832,7 @@ func (g *GPURuntime) RunFilter(ctx context.Context, producer string, spec GPUFil
 		auxTex = auxEntry.gpuTex
 		hasAux = 1.0
 	}
-	uniformBytes := encodeFilterUniforms(w, h, effectID, spec.Strength, spec.Threshold, hasAux)
+	uniformBytes := encodeFilterUniforms(w, h, effectID, spec.Strength, spec.Threshold, hasAux, spec.Phase)
 
 	_, err = g.renderer.RenderToTexture(ctx, func(f *ntgpuimage.Frame) error {
 		return f.RenderTo(outTex, func(sub *ntgpuimage.Frame) error {
@@ -764,7 +867,7 @@ func (g *GPURuntime) RunFilter(ctx context.Context, producer string, spec GPUFil
 	}
 
 	g.renderPasses.Add(1)
-	return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", outTex, nil), nil
+	return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", true, outTex, nil), nil
 }
 
 // RenderScene3D renders an nt3d 3D scene into a GPU-resident TextureHandle,
@@ -807,16 +910,15 @@ func (g *GPURuntime) RenderScene3D(ctx context.Context, producer string, spec GP
 		if err != nil {
 			return TextureHandle{}, fmt.Errorf("nebula: software 3D render failed: %w", err)
 		}
-		nrgba := imageToNRGBA(rendered)
+		dst := g.acquireSoftNRGBALocked(w, h)
+		imageToNRGBAInto(dst, rendered)
 		g.renderPasses.Add(1)
-		return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", nil, nrgba), nil
+		return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", true, nil, dst), nil
 	}
 
-	outTex, err := g.renderer.NewTexture(w, h, ntgpuimage.TextureOptions{
-		RenderTarget: true,
-	})
+	outTex, err := g.acquireRenderTargetLocked(w, h, "scene3d")
 	if err != nil {
-		return TextureHandle{}, fmt.Errorf("nebula: allocate scene3d target: %w", err)
+		return TextureHandle{}, err
 	}
 
 	useAlbedo := albedoEntry != nil && albedoEntry.gpuTex != nil && spec.UVFrame != nil
@@ -931,7 +1033,7 @@ func (g *GPURuntime) RenderScene3D(ctx context.Context, producer string, spec GP
 	}
 
 	g.renderPasses.Add(1)
-	return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", outTex, nil), nil
+	return g.registerTextureLocked(producer, DefaultProducerRingDepth, w, h, "rgba8", true, outTex, nil), nil
 }
 
 // scopedGPUHost binds a single node's declared capabilities and the Engine's
@@ -1219,6 +1321,7 @@ const filterWGSL = `
 struct FilterUniforms {
 	texel: vec4<f32>,
 	params: vec4<f32>,
+	extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
@@ -1267,6 +1370,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 	let effect = u32(round(u.params.x));
 	let strength = u.params.y;
 	let threshold = u.params.z;
+	let hasAux = u.params.w;
+	let phase = u.extra.x;
 	let base = sampleSrc(uv);
 
 	if effect == 0u {
@@ -1335,12 +1440,109 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 		return vec4<f32>(mix(base.rgb, inv, clamp(strength, 0.0, 1.0)), base.a);
 	}
 
-	// blend with aux texture
-	if u.params.w > 0.5 {
-		let aux = sampleAux(uv);
-		return vec4<f32>(mix(base.rgb, aux.rgb, clamp(strength, 0.0, 1.0)), base.a);
+	if effect == 6u {
+		// blend with aux texture
+		if hasAux > 0.5 {
+			let aux = sampleAux(uv);
+			return vec4<f32>(mix(base.rgb, aux.rgb, clamp(strength, 0.0, 1.0)), base.a);
+		}
+		return base;
 	}
-	return base;
+
+	if effect == 7u {
+		// chromatic radial lens dispersion
+		let delta = uv - vec2<f32>(0.5, 0.5);
+		let r2 = dot(delta, delta);
+		let off = delta * (0.045 * strength * (0.35 + 2.2 * r2));
+		let r = sampleSrc(uv + off).r;
+		let g = base.g;
+		let b = sampleSrc(uv - off).b;
+		return vec4<f32>(r, g, b, base.a);
+	}
+
+	if effect == 8u {
+		// pixelate mosaic block quantizer
+		let blockPx = max(1.0, round(1.0 + strength * 14.0));
+		let grid = max(vec2<f32>(1.0, 1.0), u.texel.zw / blockPx);
+		let qUV = (floor(uv * grid) + vec2<f32>(0.5, 0.5)) / grid;
+		return sampleSrc(qUV);
+	}
+
+	if effect == 9u {
+		// cinema teal/orange color grade + S-curve contrast
+		let lum = luma(base.rgb);
+		let mid = clamp(threshold, 0.15, 0.85);
+		let contrasted = clamp((base.rgb - vec3<f32>(mid)) * (1.0 + 0.55 * strength) + vec3<f32>(mid), vec3<f32>(0.0), vec3<f32>(1.0));
+		let teal = vec3<f32>(-0.08, 0.05, 0.12) * (1.0 - lum);
+		let warm = vec3<f32>(0.14, 0.05, -0.09) * lum;
+		let graded = clamp(contrasted + (teal + warm) * strength, vec3<f32>(0.0), vec3<f32>(1.0));
+		return vec4<f32>(mix(base.rgb, graded, clamp(strength, 0.0, 1.0)), base.a);
+	}
+
+	if effect == 10u {
+		// 5-tap unsharp mask with threshold coring
+		let n = sampleSrc(uv + vec2<f32>(0.0, -tx.y)).rgb;
+		let s = sampleSrc(uv + vec2<f32>(0.0, tx.y)).rgb;
+		let e = sampleSrc(uv + vec2<f32>(tx.x, 0.0)).rgb;
+		let w = sampleSrc(uv + vec2<f32>(-tx.x, 0.0)).rgb;
+		let blur = 0.25 * (n + s + e + w);
+		var detail = base.rgb - blur;
+		if length(detail) < threshold * 0.15 {
+			detail = vec3<f32>(0.0);
+		}
+		return vec4<f32>(clamp(base.rgb + detail * (2.2 * strength), vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
+	}
+
+	if effect == 11u {
+		// polar N-fold kaleidoscope symmetry
+		let aspect = u.texel.z / max(1.0, u.texel.w);
+		let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
+		let rad = length(p);
+		let segments = max(2.0, round(2.0 + strength * 5.0));
+		let segAngle = 6.2831853 / segments;
+		let ang = atan2(p.y, p.x) + phase * 0.25;
+		let angMod = ang - segAngle * floor(ang / segAngle);
+		let folded = abs(angMod - 0.5 * segAngle);
+		let kuv = vec2<f32>(0.5 + (rad * cos(folded)) / aspect, 0.5 + rad * sin(folded));
+		let ksamp = sampleSrc(kuv);
+		let wMix = clamp(strength * 4.0, 0.0, 1.0);
+		return vec4<f32>(mix(base.rgb, ksamp.rgb, wMix), base.a);
+	}
+
+	if effect == 12u {
+		// broadcast green-screen chroma key + spill suppression over aux texture
+		let domRB = max(base.r, base.b);
+		let greenExcess = base.g - domRB;
+		let low = 0.05 + 0.45 * threshold;
+		let high = low + max(0.04, 0.22 * max(0.2, strength));
+		let matte = smoothstep(low, high, greenExcess) * clamp(strength, 0.0, 1.0);
+		let despilled = vec3<f32>(base.r, min(base.g, domRB + 0.04), base.b);
+		var bg = vec3<f32>(0.06, 0.08, 0.14) * (0.7 + 0.3 * uv.y);
+		if hasAux > 0.5 {
+			bg = sampleAux(uv).rgb;
+		}
+		return vec4<f32>(clamp(mix(despilled, bg, matte), vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
+	}
+
+	// effect == 13u: digital broadcast glitch slice tear + RGB split
+	let band = floor(uv.y * (14.0 + 10.0 * strength));
+	let n = fract(sin(band * 91.7 + floor(phase * 9.0) * 47.3) * 43758.5453);
+	let cutoff = max(threshold * 0.85, 1.0 - 0.45 * clamp(strength, 0.0, 1.5));
+	var tear = 0.0;
+	if n > cutoff {
+		tear = (fract(n * 13.7) - 0.5) * 0.18 * strength;
+	}
+	let split = (0.004 + abs(tear) * 0.35) * strength;
+	let guv = vec2<f32>(uv.x + tear, uv.y);
+	var outRGB = vec3<f32>(
+		sampleSrc(guv + vec2<f32>(split, 0.0)).r,
+		sampleSrc(guv).g,
+		sampleSrc(guv - vec2<f32>(split, 0.0)).b
+	);
+	if n > 0.92 && strength > 0.05 {
+		outRGB = mix(outRGB, vec3<f32>(1.0) - outRGB.bgr, 0.35 * clamp(strength, 0.0, 1.0));
+	}
+	return vec4<f32>(clamp(outRGB, vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
 }
 `
 
@@ -1387,7 +1589,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 }
 `
 
-const computeUniformBytes = 96
+const (
+	computeUniformBytes = 96
+	filterUniformBytes  = 48
+)
 
 func ensureWGPUComputeState(dev *wgpu.Device, s *wgpuComputeState, words int) (err error) {
 	if s.computePipeline == nil {
@@ -1582,7 +1787,7 @@ func ensureWGPUFilterState(dev *wgpu.Device, s *wgpuFilterState, sampledLayout *
 	}
 	s.uniformBuf, err = dev.CreateBuffer(&wgpu.BufferDescriptor{
 		Label: "nebula filter uniforms",
-		Size:  32,
+		Size:  filterUniformBytes,
 		Usage: wgpu.BufferUsageUniform | wgpu.BufferUsageCopyDst,
 	})
 	if err != nil {
@@ -1591,7 +1796,7 @@ func ensureWGPUFilterState(dev *wgpu.Device, s *wgpuFilterState, sampledLayout *
 	}
 	s.uniformBind, err = dev.CreateBindGroup(&wgpu.BindGroupDescriptor{
 		Layout:  s.uniformLay,
-		Entries: []wgpu.BindGroupEntry{{Binding: 0, Buffer: s.uniformBuf, Size: 32}},
+		Entries: []wgpu.BindGroupEntry{{Binding: 0, Buffer: s.uniformBuf, Size: filterUniformBytes}},
 	})
 	if err != nil {
 		releaseFilterState(s)
@@ -1685,6 +1890,20 @@ func filterEffectID(name string) (uint32, error) {
 		return 5, nil
 	case "blend":
 		return 6, nil
+	case "chromatic":
+		return 7, nil
+	case "pixelate":
+		return 8, nil
+	case "grade":
+		return 9, nil
+	case "sharpen":
+		return 10, nil
+	case "kaleidoscope":
+		return 11, nil
+	case "chroma_key":
+		return 12, nil
+	case "glitch":
+		return 13, nil
 	default:
 		return 0, fmt.Errorf("%w: unsupported gpu/filter effect %q", nodegraph.ErrInvalidParam, name)
 	}
@@ -1705,8 +1924,8 @@ func encodeComputeUniforms(spec GPUComputeSpec, kernelID, paletteID uint32) [com
 	return b
 }
 
-func encodeFilterUniforms(w, h int, effectID uint32, strength, threshold, hasAux float32) [32]byte {
-	var b [32]byte
+func encodeFilterUniforms(w, h int, effectID uint32, strength, threshold, hasAux, phase float32) [filterUniformBytes]byte {
+	var b [filterUniformBytes]byte
 	wf, hf := float32(w), float32(h)
 	binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.0/wf))
 	binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(1.0/hf))
@@ -1716,12 +1935,15 @@ func encodeFilterUniforms(w, h int, effectID uint32, strength, threshold, hasAux
 	binary.LittleEndian.PutUint32(b[20:24], math.Float32bits(strength))
 	binary.LittleEndian.PutUint32(b[24:28], math.Float32bits(threshold))
 	binary.LittleEndian.PutUint32(b[28:32], math.Float32bits(hasAux))
+	binary.LittleEndian.PutUint32(b[32:36], math.Float32bits(phase))
 	return b
 }
 
-func evalComputeSoftware(spec GPUComputeSpec, kernelID, paletteID uint32) *image.NRGBA {
+func evalComputeSoftwareInto(img *image.NRGBA, spec GPUComputeSpec, kernelID, paletteID uint32) *image.NRGBA {
 	w, h := spec.Width, spec.Height
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if img == nil || img.Rect.Dx() != w || img.Rect.Dy() != h {
+		img = image.NewNRGBA(image.Rect(0, 0, w, h))
+	}
 	wf := math.Max(1.0, float64(w))
 	hf := math.Max(1.0, float64(h))
 	aspect := wf / hf
@@ -1842,11 +2064,15 @@ func evalPaletteCPU(tRaw float64, pal uint32) (uint8, uint8, uint8) {
 	return uint8(math.Round(r * 255.0)), uint8(math.Round(g * 255.0)), uint8(math.Round(b * 255.0))
 }
 
-func evalFilterSoftware(src, aux *image.NRGBA, effectID uint32, strength32, threshold32 float32) *image.NRGBA {
+func evalFilterSoftwareInto(out, src, aux *image.NRGBA, effectID uint32, strength32, threshold32, phase32 float32) *image.NRGBA {
 	w, h := src.Rect.Dx(), src.Rect.Dy()
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if out == nil || out.Rect.Dx() != w || out.Rect.Dy() != h {
+		out = image.NewNRGBA(image.Rect(0, 0, w, h))
+	}
 	strength := float64(strength32)
 	threshold := float64(threshold32)
+	phase := float64(phase32)
+	wf, hf := math.Max(1.0, float64(w)), math.Max(1.0, float64(h))
 
 	sample := func(img *image.NRGBA, x, y int) (float64, float64, float64, float64) {
 		iw, ih := img.Rect.Dx(), img.Rect.Dy()
@@ -1858,14 +2084,31 @@ func evalFilterSoftware(src, aux *image.NRGBA, effectID uint32, strength32, thre
 			float64(img.Pix[off+2]) / 255.0,
 			float64(img.Pix[off+3]) / 255.0
 	}
+	sampleUV := func(img *image.NRGBA, u, v float64) (float64, float64, float64, float64) {
+		cu := clamp01(u)
+		cv := clamp01(v)
+		iw, ih := img.Rect.Dx(), img.Rect.Dy()
+		return sample(img, int(math.Floor(cu*float64(iw))), int(math.Floor(cv*float64(ih))))
+	}
 	luma := func(r, g, b float64) float64 {
 		return 0.2126*r + 0.7152*g + 0.0722*b
 	}
+	smoothstep := func(edge0, edge1, v float64) float64 {
+		if edge1 <= edge0 {
+			if v >= edge0 {
+				return 1
+			}
+			return 0
+		}
+		t := clamp01((v - edge0) / (edge1 - edge0))
+		return t * t * (3.0 - 2.0*t)
+	}
+	fract := func(v float64) float64 { return v - math.Floor(v) }
 
 	for y := 0; y < h; y++ {
-		uvy := (float64(y) + 0.5) / float64(h)
+		uvy := (float64(y) + 0.5) / hf
 		for x := 0; x < w; x++ {
-			uvx := (float64(x) + 0.5) / float64(w)
+			uvx := (float64(x) + 0.5) / wf
 			br, bg, bb, ba := sample(src, x, y)
 			var or, og, ob float64
 
@@ -1911,7 +2154,7 @@ func evalFilterSoftware(src, aux *image.NRGBA, effectID uint32, strength32, thre
 				shift := int(math.Round(1.8 * strength))
 				rr, _, _, _ := sample(src, x+shift, y)
 				_, _, bShift, _ := sample(src, x-shift, y)
-				scan := 1.0 - 0.18*math.Max(0.0, math.Min(1.5, strength))*(0.5+0.5*math.Sin(uvy*float64(h)*math.Pi))
+				scan := 1.0 - 0.18*math.Max(0.0, math.Min(1.5, strength))*(0.5+0.5*math.Sin(uvy*hf*math.Pi))
 				or = clamp01(rr * scan)
 				og = clamp01(bg * scan)
 				ob = clamp01(bShift * scan)
@@ -1937,17 +2180,117 @@ func evalFilterSoftware(src, aux *image.NRGBA, effectID uint32, strength32, thre
 				og = bg*(1.0-mixW) + (1.0-bg)*mixW
 				ob = bb*(1.0-mixW) + (1.0-bb)*mixW
 
-			default: // blend
+			case 6: // blend
 				if aux != nil {
-					ax := int(uvx * float64(aux.Rect.Dx()))
-					ay := int(uvy * float64(aux.Rect.Dy()))
-					ar, ag, ab, _ := sample(aux, ax, ay)
+					ar, ag, ab, _ := sampleUV(aux, uvx, uvy)
 					mixW := clamp01(strength)
 					or = br*(1.0-mixW) + ar*mixW
 					og = bg*(1.0-mixW) + ag*mixW
 					ob = bb*(1.0-mixW) + ab*mixW
 				} else {
 					or, og, ob = br, bg, bb
+				}
+
+			case 7: // chromatic
+				dx, dy := uvx-0.5, uvy-0.5
+				r2 := dx*dx + dy*dy
+				scale := 0.045 * strength * (0.35 + 2.2*r2)
+				ox, oy := dx*scale, dy*scale
+				rr, _, _, _ := sampleUV(src, uvx+ox, uvy+oy)
+				_, _, bbShift, _ := sampleUV(src, uvx-ox, uvy-oy)
+				or, og, ob = rr, bg, bbShift
+
+			case 8: // pixelate
+				blockPx := math.Max(1.0, math.Round(1.0+strength*14.0))
+				gx := math.Max(1.0, wf/blockPx)
+				gy := math.Max(1.0, hf/blockPx)
+				qu := (math.Floor(uvx*gx) + 0.5) / gx
+				qv := (math.Floor(uvy*gy) + 0.5) / gy
+				or, og, ob, ba = sampleUV(src, qu, qv)
+
+			case 9: // grade
+				lum := luma(br, bg, bb)
+				mid := math.Max(0.15, math.Min(0.85, threshold))
+				cScale := 1.0 + 0.55*strength
+				cr := clamp01((br-mid)*cScale + mid)
+				cg := clamp01((bg-mid)*cScale + mid)
+				cb := clamp01((bb-mid)*cScale + mid)
+				gr := clamp01(cr + (-0.08*(1.0-lum)+0.14*lum)*strength)
+				gg := clamp01(cg + (0.05*(1.0-lum)+0.05*lum)*strength)
+				gb := clamp01(cb + (0.12*(1.0-lum)-0.09*lum)*strength)
+				mixW := clamp01(strength)
+				or = br*(1.0-mixW) + gr*mixW
+				og = bg*(1.0-mixW) + gg*mixW
+				ob = bb*(1.0-mixW) + gb*mixW
+
+			case 10: // sharpen
+				nr, ng, nb, _ := sample(src, x, y-1)
+				sr, sg, sb, _ := sample(src, x, y+1)
+				er, eg, eb, _ := sample(src, x+1, y)
+				wr, wg, wb, _ := sample(src, x-1, y)
+				dr := br - 0.25*(nr+sr+er+wr)
+				dg := bg - 0.25*(ng+sg+eg+wg)
+				db := bb - 0.25*(nb+sb+eb+wb)
+				if math.Sqrt(dr*dr+dg*dg+db*db) < threshold*0.15 {
+					dr, dg, db = 0, 0, 0
+				}
+				gain := 2.2 * strength
+				or = clamp01(br + dr*gain)
+				og = clamp01(bg + dg*gain)
+				ob = clamp01(bb + db*gain)
+
+			case 11: // kaleidoscope
+				aspect := wf / hf
+				px, py := (uvx-0.5)*aspect, uvy-0.5
+				rad := math.Hypot(px, py)
+				segments := math.Max(2.0, math.Round(2.0+strength*5.0))
+				segAngle := (2.0 * math.Pi) / segments
+				ang := math.Atan2(py, px) + phase*0.25
+				angMod := ang - segAngle*math.Floor(ang/segAngle)
+				folded := math.Abs(angMod - 0.5*segAngle)
+				ku := 0.5 + (rad*math.Cos(folded))/aspect
+				kv := 0.5 + rad*math.Sin(folded)
+				kr, kg, kb, _ := sampleUV(src, ku, kv)
+				mixW := clamp01(strength * 4.0)
+				or = br*(1.0-mixW) + kr*mixW
+				og = bg*(1.0-mixW) + kg*mixW
+				ob = bb*(1.0-mixW) + kb*mixW
+
+			case 12: // chroma_key
+				domRB := math.Max(br, bb)
+				greenExcess := bg - domRB
+				low := 0.05 + 0.45*threshold
+				high := low + math.Max(0.04, 0.22*math.Max(0.2, strength))
+				matte := smoothstep(low, high, greenExcess) * clamp01(strength)
+				dr, dg, db := br, math.Min(bg, domRB+0.04), bb
+				bgr, bgg, bgb := 0.06*(0.7+0.3*uvy), 0.08*(0.7+0.3*uvy), 0.14*(0.7+0.3*uvy)
+				if aux != nil {
+					bgr, bgg, bgb, _ = sampleUV(aux, uvx, uvy)
+				}
+				or = clamp01(dr*(1.0-matte) + bgr*matte)
+				og = clamp01(dg*(1.0-matte) + bgg*matte)
+				ob = clamp01(db*(1.0-matte) + bgb*matte)
+
+			default: // 13: glitch
+				band := math.Floor(uvy * (14.0 + 10.0*strength))
+				n := fract(math.Sin(band*91.7+math.Floor(phase*9.0)*47.3) * 43758.5453)
+				cutoff := math.Max(threshold*0.85, 1.0-0.45*math.Max(0.0, math.Min(1.5, strength)))
+				tear := 0.0
+				if n > cutoff {
+					tear = (fract(n*13.7) - 0.5) * 0.18 * strength
+				}
+				split := (0.004 + math.Abs(tear)*0.35) * strength
+				gu := uvx + tear
+				rr, _, _, _ := sampleUV(src, gu+split, uvy)
+				_, gg, _, _ := sampleUV(src, gu, uvy)
+				_, _, bbS, _ := sampleUV(src, gu-split, uvy)
+				or, og, ob = rr, gg, bbS
+				if n > 0.92 && strength > 0.05 {
+					wInv := 0.35 * clamp01(strength)
+					ir, ig, ib := 1.0-ob, 1.0-og, 1.0-or
+					or = clamp01(or*(1.0-wInv) + ir*wInv)
+					og = clamp01(og*(1.0-wInv) + ig*wInv)
+					ob = clamp01(ob*(1.0-wInv) + ib*wInv)
 				}
 			}
 
@@ -1978,9 +2321,15 @@ func clamp01(v float64) float64 {
 func rgbaToNRGBA(src *image.RGBA) *image.NRGBA {
 	w, h := src.Rect.Dx(), src.Rect.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rgbaToNRGBAInto(dst, src)
+	return dst
+}
+
+func rgbaToNRGBAInto(dst *image.NRGBA, src *image.RGBA) {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
 	if src.Opaque() && src.Stride == dst.Stride && src.Rect.Min == (image.Point{}) {
 		copy(dst.Pix, src.Pix)
-		return dst
+		return
 	}
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -1992,18 +2341,15 @@ func rgbaToNRGBA(src *image.RGBA) *image.NRGBA {
 			dst.Pix[off+3] = c.A
 		}
 	}
-	return dst
 }
 
-func imageToNRGBA(src image.Image) *image.NRGBA {
-	if n, ok := src.(*image.NRGBA); ok && n.Rect.Min == (image.Point{}) && n.Stride == n.Rect.Dx()*4 {
-		cp := make([]byte, len(n.Pix))
-		copy(cp, n.Pix)
-		return &image.NRGBA{Pix: cp, Stride: n.Stride, Rect: n.Rect}
+func imageToNRGBAInto(dst *image.NRGBA, src image.Image) {
+	if n, ok := src.(*image.NRGBA); ok && n.Rect.Min == (image.Point{}) && n.Stride == dst.Stride && len(n.Pix) == len(dst.Pix) {
+		copy(dst.Pix, n.Pix)
+		return
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
@@ -2014,7 +2360,6 @@ func imageToNRGBA(src image.Image) *image.NRGBA {
 			dst.Pix[off+3] = c.A
 		}
 	}
-	return dst
 }
 
 func nrgbaToRGBA(src *image.NRGBA) *image.RGBA {

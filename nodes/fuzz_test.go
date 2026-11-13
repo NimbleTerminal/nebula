@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
 	"image/color"
 	"math"
 	"slices"
@@ -338,6 +339,44 @@ func FuzzNTChartsSurface(f *testing.F) {
 		view2, _, err := surf.renderChartANSI(sv, 48, 12, "Fuzz")
 		if err != nil || view1 != view2 {
 			t.Fatalf("non-deterministic chart output (err=%v)", err)
+		}
+	})
+}
+
+func FuzzY4MVideoDecode(f *testing.F) {
+	seedFrame := RenderSynthVideoFrame("smpte", 16, 12, 0, 0)
+	if encoded, err := EncodeY4M([]*image.RGBA{seedFrame}, 24, 1); err == nil {
+		f.Add(encoded)
+	}
+	// 4:2:0 2x2 minimal valid stream (4 Y + 1 Cb + 1 Cr = 6 bytes).
+	f.Add([]byte("YUV4MPEG2 W2 H2 F30:1 Ip A1:1 C420\nFRAME\n\x10\x80\xeb\x40\x80\x80"))
+	// 4:2:2 2x2 minimal valid stream (4 Y + 2 Cb + 2 Cr = 8 bytes).
+	f.Add([]byte("YUV4MPEG2 W2 H2 F25:1 Ip C422\nFRAME\n\x20\x40\x60\x80\x70\x90\x90\x70"))
+	// Mono 2x2 minimal valid stream (4 Y bytes).
+	f.Add([]byte("YUV4MPEG2 W2 H2 F24:1 Cmono\nFRAME\n\x00\x55\xaa\xff"))
+	// Invalid/adversarial headers.
+	f.Add([]byte("YUV4MPEG2 W999999 H999999 C444\nFRAME\n"))
+	f.Add([]byte("YUV4MPEG2 W3 H3 C420\nFRAME\n123456789"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 128<<10 {
+			return
+		}
+		frames1, fps1, err := DecodeY4MFrames(data, 8)
+		if err != nil {
+			return
+		}
+		if len(frames1) == 0 || fps1 <= 0 || math.IsNaN(fps1) || math.IsInf(fps1, 0) {
+			t.Fatalf("invalid decoded metadata: frames=%d fps=%v", len(frames1), fps1)
+		}
+		frames2, fps2, err := DecodeY4MFrames(data, 8)
+		if err != nil || len(frames1) != len(frames2) || fps1 != fps2 {
+			t.Fatalf("non-deterministic DecodeY4MFrames: err=%v len1=%d len2=%d", err, len(frames1), len(frames2))
+		}
+		for i := range frames1 {
+			if !bytes.Equal(frames1[i].Pix, frames2[i].Pix) {
+				t.Fatalf("frame %d pixel mismatch across repeated Y4M decode", i)
+			}
 		}
 	})
 }

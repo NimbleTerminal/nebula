@@ -1,0 +1,107 @@
+version: 1
+name: m11-video-fx-studio
+description: Browser WebGPU & CPU-fallback video compositor studio (Chroma reel + WGSL plasma -> chroma_key -> cinema grade -> CRT -> surface/video).
+groups:
+  filter_box:
+    label: Browser WGSL Cinema Filter Box
+    nodes: [backdrop, fx, grade, keyer]
+nodes:
+  backdrop:
+    type: gpu/compute@1
+    capabilities: [gpu]
+    params:
+      height: 162
+      kernel: plasma
+      palette: nebula
+      scale: 4.2
+      speed: 1.5
+      width: 288
+    ui:
+      x: 300
+      y: 260
+      label: WGSL Cyber Backdrop
+  clock:
+    type: source/timer@1
+    params:
+      interval: 120ms
+    ui:
+      x: 40
+      y: 140
+      label: Master Genlock
+  fx:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: crt
+      strength: 0.7
+      threshold: 0.45
+    ui:
+      x: 1140
+      y: 140
+      label: WGSL CRT/Glitch FX
+  grade:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: grade
+      strength: 0.85
+      threshold: 0.55
+    ui:
+      x: 860
+      y: 140
+      label: Cinema Color Grade
+  keyer:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: chroma_key
+      strength: 1
+      threshold: 0.34
+    ui:
+      x: 580
+      y: 140
+      label: WGSL Chroma Keyer
+  monitor:
+    type: surface/video@1
+    capabilities: [gpu]
+    params:
+      columns: 52
+      fit: contain
+      hud: true
+      max_rows: 16
+      mode: auto
+      title: Nebula Browser · Video -> Chroma Key -> Grade -> CRT
+    ui:
+      x: 1420
+      y: 140
+      label: Broadcast Video Monitor
+  video:
+    type: source/video@1
+    params:
+      decoder: auto
+      fps: 0
+      height: 162
+      loop: true
+      source: synth:greenscreen
+      width: 288
+    ui:
+      x: 300
+      y: 40
+      label: Chroma Talent Reel
+edges:
+  - from: backdrop.texture
+    to: keyer.aux
+  - from: clock.tick
+    to: backdrop.trigger
+  - from: clock.tick
+    to: video.trigger
+  - from: fx.texture
+    to: monitor.texture
+  - from: grade.texture
+    to: fx.texture
+  - from: keyer.texture
+    to: grade.texture
+  - from: video.frame
+    to: keyer.texture
+  - from: video.meta
+    to: monitor.meta

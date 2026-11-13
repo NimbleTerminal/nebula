@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const preset = process.argv[2] || 'gpu-3d';
-assert.ok(['gpu-3d', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
+assert.ok(['gpu-3d', 'video-fx', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
 
 const storage = new Map();
 Object.defineProperty(globalThis, 'localStorage', {
@@ -87,6 +87,12 @@ try {
     assert.ok(
       output.includes('NEB/USD') || output.includes('Top Story Scores'),
       'charts: surface/ntcharts@1 rendered live charts inside js/wasm'
+    );
+  }
+  if (preset === 'video-fx') {
+    assert.ok(
+      output.includes('▄') && (output.includes('Chroma') || output.includes('keyer')),
+      'video-fx: surface/video@1 rendered live composited raster frames inside js/wasm'
     );
   }
 

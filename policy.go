@@ -12,6 +12,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +34,7 @@ const (
 var (
 	ErrCapabilityDenied = errors.New("nebula: capability denied by host policy")
 	ErrNetworkBlocked   = errors.New("nebula: network target blocked by policy")
+	ErrPathBlocked      = errors.New("nebula: filesystem target blocked by policy")
 	ErrResponseTooLarge = errors.New("nebula: HTTP response exceeds byte limit")
 )
 
@@ -358,4 +363,188 @@ func forbiddenAddr(a netip.Addr, depth int) bool {
 		return forbiddenAddr(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), depth+1)
 	}
 	return false
+}
+
+type scopedFileHost struct {
+	nodeID   string
+	nodeCaps []nodegraph.Capability
+	policy   Policy
+}
+
+func newScopedFileHost(nodeID string, nodeCaps []nodegraph.Capability, policy Policy) *scopedFileHost {
+	return &scopedFileHost{
+		nodeID:   nodeID,
+		nodeCaps: append([]nodegraph.Capability(nil), nodeCaps...),
+		policy:   policy,
+	}
+}
+
+func cleanScopedReadPath(rawPath string) (string, nodegraph.Capability, error) {
+	if rawPath == "" {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: empty filesystem path", ErrPathBlocked)
+	}
+	if strings.ContainsRune(rawPath, 0) || strings.ContainsRune(rawPath, '\\') {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: invalid path characters in %q", ErrPathBlocked, rawPath)
+	}
+	if slices.Contains(strings.Split(rawPath, "/"), "..") {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: path traversal segment in %q", ErrPathBlocked, rawPath)
+	}
+	cleaned := path.Clean(rawPath)
+	if cleaned == "" || cleaned == "." || cleaned == "/" || cleaned == "*" ||
+		strings.HasSuffix(cleaned, "/*") || slices.Contains(strings.Split(cleaned, "/"), "..") {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: invalid target file path %q", ErrPathBlocked, rawPath)
+	}
+	reqCap := nodegraph.Capability{Kind: "fs", Scope: cleaned}
+	if !reqCap.Valid() {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: unsupported path %q", ErrPathBlocked, rawPath)
+	}
+	return cleaned, reqCap, nil
+}
+
+func (h *scopedFileHost) authorizeLexical(rawPath string) (string, nodegraph.Capability, error) {
+	if h == nil {
+		return "", nodegraph.Capability{}, fmt.Errorf("%w: \"fs\"", ErrCapabilityDenied)
+	}
+	cleaned, reqCap, err := cleanScopedReadPath(rawPath)
+	if err != nil {
+		return "", nodegraph.Capability{}, fmt.Errorf("node %q: %w", h.nodeID, err)
+	}
+	nodeAllowed := false
+	for _, nc := range h.nodeCaps {
+		if nc.Kind == "fs" && nc.Valid() && nc.Covers(reqCap) {
+			nodeAllowed = true
+			break
+		}
+	}
+	if !nodeAllowed {
+		return "", nodegraph.Capability{}, fmt.Errorf("node %q: %w: %q not declared on node", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	if !h.policy.Allows(reqCap) {
+		return "", nodegraph.Capability{}, fmt.Errorf("node %q: %w: %q", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	return cleaned, reqCap, nil
+}
+
+func fsScopeCoversRealTarget(scope, realTarget string) bool {
+	if scope == "*" {
+		return true
+	}
+	if strings.HasSuffix(scope, "/*") {
+		rawDir := strings.TrimSuffix(scope, "/*")
+		if rawDir == "" {
+			rawDir = "/"
+		}
+		absDir, err := filepath.Abs(filepath.FromSlash(rawDir))
+		if err != nil {
+			return false
+		}
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return false
+		}
+		rel, err := filepath.Rel(realDir, realTarget)
+		if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+			return false
+		}
+		return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	absGrant, err := filepath.Abs(filepath.FromSlash(scope))
+	if err != nil {
+		return false
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(absGrant))
+	if err != nil {
+		return false
+	}
+	expectedReal := filepath.Join(parentReal, filepath.Base(absGrant))
+	return expectedReal == realTarget
+}
+
+func (h *scopedFileHost) verifyRealTargetConfinement(reqCap nodegraph.Capability, realTarget string) error {
+	nodeConfined := false
+	for _, nc := range h.nodeCaps {
+		if nc.Kind == "fs" && nc.Valid() && nc.Covers(reqCap) && fsScopeCoversRealTarget(nc.Scope, realTarget) {
+			nodeConfined = true
+			break
+		}
+	}
+	if !nodeConfined {
+		return fmt.Errorf("node %q: %w: symlink target escapes node fs capability %q", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	policyConfined := false
+	for _, g := range h.policy.Grants {
+		if g.Kind == "fs" && g.Valid() && g.Covers(reqCap) && fsScopeCoversRealTarget(g.Scope, realTarget) {
+			policyConfined = true
+			break
+		}
+	}
+	if !policyConfined {
+		return fmt.Errorf("node %q: %w: symlink target escapes granted fs policy for %q", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	return nil
+}
+
+func (h *scopedFileHost) AuthorizeRead(rawPath string) (string, error) {
+	cleaned, reqCap, err := h.authorizeLexical(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "js" {
+		if absPath, aErr := filepath.Abs(filepath.FromSlash(cleaned)); aErr == nil {
+			if _, lErr := os.Lstat(absPath); lErr == nil {
+				realTarget, rErr := filepath.EvalSymlinks(absPath)
+				if rErr != nil {
+					return "", fmt.Errorf("node %q: %w: %v", h.nodeID, ErrPathBlocked, rErr)
+				}
+				if err := h.verifyRealTargetConfinement(reqCap, realTarget); err != nil {
+					return "", err
+				}
+				return realTarget, nil
+			}
+		}
+	}
+	return cleaned, nil
+}
+
+func (h *scopedFileHost) OpenRead(rawPath string) (*os.File, string, error) {
+	cleaned, reqCap, err := h.authorizeLexical(rawPath)
+	if err != nil {
+		return nil, "", err
+	}
+	absTarget, err := filepath.Abs(filepath.FromSlash(cleaned))
+	if err != nil {
+		return nil, "", fmt.Errorf("node %q: %w: %v", h.nodeID, ErrPathBlocked, err)
+	}
+	realTarget := absTarget
+	if runtime.GOOS != "js" {
+		realTarget, err = filepath.EvalSymlinks(absTarget)
+		if err != nil {
+			return nil, "", fmt.Errorf("node %q: %w: %v", h.nodeID, ErrPathBlocked, err)
+		}
+		if err := h.verifyRealTargetConfinement(reqCap, realTarget); err != nil {
+			return nil, "", err
+		}
+	}
+
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("node %q: %w: %q is not a regular file", h.nodeID, ErrPathBlocked, cleaned)
+	}
+	if runtime.GOOS != "js" {
+		lst, lErr := os.Lstat(realTarget)
+		if lErr != nil || !os.SameFile(st, lst) {
+			_ = f.Close()
+			return nil, "", fmt.Errorf("node %q: %w: concurrent path replacement on %q", h.nodeID, ErrPathBlocked, cleaned)
+		}
+	}
+	return f, realTarget, nil
 }

@@ -12,6 +12,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.11.9
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/extism/go-sdk v1.7.1
+	github.com/go-webgpu/goffi v0.6.8
 	github.com/gogpu/gputypes v0.8.2
 	github.com/gogpu/wgpu v0.34.5
 	github.com/mattn/go-runewidth v0.0.31
@@ -27,6 +28,7 @@ require (
 	nimbleterminal.dev/ntfonts v0.3.1
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
+	nimbleterminal.dev/ntmediabox v0.2.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0
 )
@@ -43,7 +45,6 @@ require (
 	github.com/dlclark/regexp2/v2 v2.12.0 // indirect
 	github.com/dylibso/observe-sdk/go v0.0.0-20240819160327-2d926c5d788a // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
-	github.com/go-webgpu/goffi v0.6.8 // indirect
 	github.com/go-webgpu/webgpu v0.5.5 // indirect
 	github.com/gobwas/glob v0.2.3 // indirect
 	github.com/gogpu/gpucontext v0.32.0 // indirect
@@ -64,7 +65,6 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	nimbleterminal.dev/ntconfine v0.2.0 // indirect
 	nimbleterminal.dev/ntconfine/pkg/confine v0.2.0 // indirect
-	nimbleterminal.dev/ntmediabox v0.2.0 // indirect
 	nimbleterminal.dev/ntmediabox/pkg/mediabox v0.2.0 // indirect
 	nimbleterminal.dev/ntsvg v0.6.0 // indirect
 )

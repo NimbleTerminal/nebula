@@ -41,6 +41,7 @@ func run() error {
 		"./cmd/nebula",
 		"./examples/m9-browser",
 		"./examples/m10-charts",
+		"./examples/m11-gpu-video",
 	)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

@@ -23,7 +23,7 @@ assert.ok(WebAssembly.validate(wasmBytes), 'nebula-studio.wasm: passes WebAssemb
 
 const html = await readFile('web/index.html', 'utf8');
 assert.ok(html.includes('id="source"'), 'source link present');
-for (const preset of ['gpu-3d', 'wasm-hn', 'live-hn', 'charts']) {
+for (const preset of ['gpu-3d', 'video-fx', 'wasm-hn', 'live-hn', 'charts']) {
   assert.ok(html.includes(`data-preset="${preset}"`), `preset card ${preset} present`);
 }
 

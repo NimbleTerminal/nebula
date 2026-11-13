@@ -12,6 +12,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 	for _, desc := range []nebula.NodeDescriptor{
 		HTTPSourceDescriptor(),
 		TimerSourceDescriptor(),
+		VideoSourceDescriptor(),
 		FilterTransformDescriptor(),
 		TableTransformDescriptor(),
 		AggregateTransformDescriptor(),
@@ -23,6 +24,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		NTHTMLSurfaceDescriptor(),
 		NTChartsSurfaceDescriptor(),
 		ImageSurfaceDescriptor(),
+		VideoSurfaceDescriptor(),
 		NT3DSurfaceDescriptor(),
 		LogSurfaceDescriptor(),
 	} {
