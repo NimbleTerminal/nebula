@@ -6,18 +6,22 @@ toolchain go1.27.4
 
 require (
 	charm.land/bubbletea/v2 v2.1.1
-	charm.land/lipgloss/v2 v2.0.6
+	charm.land/lipgloss/v2 v2.1.0
 	github.com/charmbracelet/x/ansi v0.11.9
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/extism/go-sdk v1.7.1
+	github.com/gogpu/gputypes v0.8.2
+	github.com/gogpu/wgpu v0.34.5
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/spf13/pflag v1.1.0
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/tetratelabs/wazero v1.12.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/image v0.48.0
+	nimbleterminal.dev/nt3d v0.9.0
 	nimbleterminal.dev/ntcanvas v0.1.4
 	nimbleterminal.dev/ntfonts v0.3.1
+	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0
@@ -36,9 +40,13 @@ require (
 	github.com/dlclark/regexp2/v2 v2.12.0 // indirect
 	github.com/dylibso/observe-sdk/go v0.0.0-20240819160327-2d926c5d788a // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
+	github.com/go-webgpu/goffi v0.6.8 // indirect
+	github.com/go-webgpu/webgpu v0.5.5 // indirect
 	github.com/gobwas/glob v0.2.3 // indirect
+	github.com/gogpu/gpucontext v0.32.0 // indirect
+	github.com/gogpu/naga v0.20.4 // indirect
 	github.com/ianlancetaylor/demangle v0.0.0-20240805132620-81f5be970eca // indirect
-	github.com/lrstanley/bubblezone/v2 v2.0.0 // indirect
+	github.com/lrstanley/bubblezone/v2 v2.0.1 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect

@@ -96,6 +96,7 @@ type ImageSurface struct {
 	renderCount uint64
 	lastFrame   *nebula.Frame
 	lastANSI    string
+	ttyState    ttySurfaceState
 }
 
 func newImageSurfaceNode(init nebula.NodeInit) (nebula.Node, error) {
@@ -164,7 +165,9 @@ func (s *ImageSurface) OnFrame(
 			return fmt.Errorf("%w: surface/image received empty RGBA buffer", nebula.ErrInvalidValue)
 		}
 
-		rendered, err := renderWithNTPicture(img, s.mode, s.host.Output(), cols, s.maxRows)
+		outWriter := s.host.Output()
+		effMaxRows := clampTTYMaxRows(outWriter, s.maxRows, s.title != "")
+		rendered, cleanup, err := renderWithNTPicture(img, s.mode, outWriter, cols, effMaxRows)
 		if err != nil {
 			return fmt.Errorf("ntpicture render: %w", err)
 		}
@@ -174,7 +177,7 @@ func (s *ImageSurface) OnFrame(
 		} else {
 			ansiText = rendered
 		}
-		if _, err := fmt.Fprintln(s.host.Output(), ansiText); err != nil {
+		if err := s.ttyState.writeFrame(outWriter, ansiText, cleanup); err != nil {
 			return fmt.Errorf("image surface output write: %w", err)
 		}
 	}
@@ -218,7 +221,7 @@ func (s *ImageSurface) LastANSI() string {
 	return s.lastANSI
 }
 
-func renderWithNTPicture(img image.Image, mode string, out io.Writer, cols, maxRows int) (string, error) {
+func renderWithNTPicture(img image.Image, mode string, out io.Writer, cols, maxRows int) (string, func(), error) {
 	var renderMode ntpicture.RenderMode
 	switch mode {
 	case "kitty":
@@ -238,8 +241,7 @@ func renderWithNTPicture(img image.Image, mode string, out io.Writer, cols, maxR
 	}
 
 	if isTerminalWriter(out) {
-		rendered, _, err := ntpicture.Render(img, opts)
-		return rendered, err
+		return ntpicture.Render(img, opts)
 	}
 
 	// Non-terminal writers (bytes.Buffer, pipes, files, WASM) go through
@@ -247,9 +249,74 @@ func renderWithNTPicture(img image.Image, mode string, out io.Writer, cols, maxR
 	// and uses deterministic 8x16 cell geometry.
 	var sb strings.Builder
 	if err := ntpicture.Print(&sb, img, opts); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return strings.TrimSuffix(sb.String(), "\n"), nil
+	return strings.TrimSuffix(sb.String(), "\n"), nil, nil
+}
+
+// ttySurfaceState rewinds interactive terminal cursors in-place across frames
+// (and deletes superseded Kitty image IDs) so inline surface rendering never
+// floods terminal scrollback, while keeping non-TTY writers append-only.
+type ttySurfaceState struct {
+	mu          sync.Mutex
+	prevLines   int
+	prevCleanup func()
+}
+
+func (st *ttySurfaceState) writeFrame(out io.Writer, text string, cleanup func()) error {
+	if !isTerminalWriter(out) {
+		_, err := fmt.Fprintln(out, text)
+		return err
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	// DECSET 2026 synchronized output keeps Kitty deletion, cursor rewind, and
+	// replacement frame emission inside a single atomic terminal update.
+	if _, err := io.WriteString(out, "\x1b[?2026h"); err != nil {
+		return err
+	}
+	if st.prevCleanup != nil {
+		st.prevCleanup()
+		st.prevCleanup = nil
+	}
+
+	var buf strings.Builder
+	buf.Grow(len(text) + 48)
+	if st.prevLines > 0 {
+		fmt.Fprintf(&buf, "\x1b[%dA\r\x1b[J", st.prevLines)
+	}
+	buf.WriteString(text)
+	buf.WriteByte('\n')
+	buf.WriteString("\x1b[?2026l")
+
+	_, err := io.WriteString(out, buf.String())
+	if err != nil {
+		return err
+	}
+	st.prevLines = strings.Count(text, "\n") + 1
+	st.prevCleanup = cleanup
+	return nil
+}
+
+func clampTTYMaxRows(out io.Writer, maxRows int, hasTitle bool) int {
+	fw, ok := out.(interface{ Fd() uintptr })
+	if !ok || !term.IsTerminal(fw.Fd()) {
+		return maxRows
+	}
+	_, termRows, err := term.GetSize(fw.Fd())
+	if err != nil || termRows <= 0 {
+		return maxRows
+	}
+	// Reserve 2 rows for trailing newline + shell prompt (plus 1 row if titled)
+	// so inline cursor-up (\x1b[NA) never exceeds visible viewport height.
+	reserve := 2
+	if hasTitle {
+		reserve = 3
+	}
+	avail := max(2, termRows-reserve)
+	return min(maxRows, avail)
 }
 
 func isTerminalWriter(w io.Writer) bool {

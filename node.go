@@ -257,6 +257,7 @@ type FrameRenderEvent struct {
 // instantiated node. A node never receives authority granted to sibling nodes.
 type HostServices interface {
 	FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error)
+	GPU() GPUHost
 	Output() io.Writer
 	NotifyRender(ev FrameRenderEvent)
 	Logf(format string, args ...any)

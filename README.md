@@ -7,7 +7,7 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 ## Architecture Layers
 
 1. **`internal/nodegraph` (`ntnodegraph`), `internal/nodegraph/editor`, & `internal/nodegraph/ngmcp`** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, headless editing API, interactive Bubble Tea v2 visual node editor (`RenderVector` Kitty/half-block canvas + `RenderGrid` `ntcanvas.GraphemeGrid` mode), and zero-dependency Model Context Protocol (`MCP`) authoring core (`list`, `read`, `validate`, `edit`). Contains zero scheduling, timing, or host I/O logic.
-2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go and sandboxed WASI WebAssembly (`Extism` / `wazero` behind `NodeHost`) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `--mcp-listen`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntpicture` surface rendering.
+2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go, sandboxed WASI WebAssembly (`Extism` / `wazero` behind `NodeHost`), and WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` with deterministic CPU fallback) nodes under a fail-closed capability model, with Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, zero-readback GPU `texture<rgba8>` chains, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `--mcp-listen`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntpicture` / `nt3d` surface rendering.
 
 ## Quick Start
 
@@ -17,7 +17,7 @@ Requires Go 1.26.8+ (`go.mod` pins `toolchain go1.27.4` for builds and `govulnch
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1–7 examples (or launch interactive Nebula Studio via task studio)
+# Run the Milestone 1–8 examples (or launch interactive Nebula Studio via task studio)
 task example-m1
 task example-m2
 task example-m3
@@ -25,10 +25,12 @@ task example-m4
 task example-m5
 task example-m6
 task example-m7
+task example-m8
 task studio
 
 # Inspect node catalog, validate, format, edit, serve MCP, or run graph specs via the CLI
 ./bin/nebula catalog
+./bin/nebula edit --cap gpu examples/m8-gpu-3d/graph.yaml
 ./bin/nebula edit --cap net:hacker-news.firebaseio.com examples/m6-editor/hn-studio.yaml
 ./bin/nebula edit --mcp-listen 127.0.0.1:9777 --cap net:hacker-news.firebaseio.com examples/m6-editor/hn-studio.yaml
 ./bin/nebula mcp --root . --cap net:hacker-news.firebaseio.com examples/m7-mcp/hn-mcp.yaml
@@ -85,7 +87,7 @@ edges:
 - [x] **Milestone 5 — Hot reload:** Live graph rewiring without restarting unaffected native or WASI nodes, transactional rollback, and `--watch` file reloading (`examples/m5-hot-reload`, [design note](docs/design/2026-11-12-m5-hot-reload.md)).
 - [x] **Milestone 6 — `ntnodegraph` editor:** Dual-mode MIT visual editor (`internal/nodegraph/editor`, `RenderVector` Kitty/half-block + `RenderGrid` `GraphemeGrid`) wired live to a running Nebula instance via Split-Pane Nebula Studio (`studio`, `nebula edit`, `examples/m6-editor`, [design note](docs/design/2026-11-12-m6-nodegraph-editor.md)).
 - [x] **Milestone 7 — MCP server:** MIT-licensed `ntnodegraph` authoring MCP core (`internal/nodegraph/ngmcp`: `list`, `read`, `validate`, `edit`) + Nebula runtime & live Studio co-editing MCP server (`mcp`, `nebula mcp`, `nebula edit --mcp-listen`, `examples/m7-mcp`: adds fail-closed `run` and undoable live Studio patching, [design note](docs/design/2026-11-12-m7-mcp-server.md)).
-- [ ] **Milestone 8 — GPU and 3D:** GPU-resident `texture` edges, compute/render nodes, `surface/nt3d`.
+- [x] **Milestone 8 — GPU and 3D:** Pure-Go WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` + deterministic CPU fallback) `GPURuntime` & `TextureBridge`, zero-readback `texture<rgba8>` rings, `gpu/compute@1`, `gpu/scene3d@1`, `gpu/filter@1`, and `surface/nt3d@1` (`examples/m8-gpu-3d`, [design note](docs/design/2026-11-12-m8-gpu-and-3d.md)).
 - [ ] **Milestone 9 — Browser build:** Nebula and editor compiled to `js/wasm` running inside NT Browser.
 
 ## License

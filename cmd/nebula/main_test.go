@@ -15,6 +15,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"nimbleterminal.dev/nebula"
+	"nimbleterminal.dev/nebula/internal/nodegraph"
+	"nimbleterminal.dev/nebula/nodes"
 )
 
 func TestCLISubcommands(t *testing.T) {
@@ -457,5 +461,65 @@ edges:
 	errBuf.Reset()
 	if badCode := run([]string{"mcp", "--connect", "127.0.0.1:9999", "--cap", "net:example.com"}, strings.NewReader(""), &out, &errBuf); badCode != 2 {
 		t.Fatalf("expected exit 2 for --connect + --cap, got %d", badCode)
+	}
+}
+
+func TestLiveRunAltScreenViewport(t *testing.T) {
+	specYAML := []byte(`version: 1
+name: live-alt-gpu
+nodes:
+  gen:
+    type: gpu/compute@1
+    capabilities: [gpu]
+    params:
+      kernel: plasma
+      width: 64
+      height: 48
+  view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      mesh: quad
+      mode: glyph
+      columns: 24
+edges:
+  - from: gen.texture
+    to: view.texture
+`)
+	spec, err := nodegraph.ParseYAML(specYAML)
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk, err := nebula.NewTickerClock(60)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runGraphAltScreen(
+		context.Background(),
+		spec,
+		"",
+		specYAML,
+		nodes.DefaultCatalog(),
+		nebula.Policy{
+			Grants:     []nodegraph.Capability{nodegraph.MustParseCapability("gpu")},
+			GPUBackend: nebula.GPUBackendSoftware,
+		},
+		clk,
+		0,
+		false,
+		nebula.DefaultWatchInterval,
+		strings.NewReader("rq"),
+		&out,
+		&errBuf,
+	)
+	if code != 0 {
+		t.Fatalf("runGraphAltScreen exit %d: %s", code, errBuf.String())
+	}
+	// Bubble Tea v2 AltScreen enters ?1049h and exits ?1049l cleanly, leaving scrollback untouched.
+	if !strings.Contains(out.String(), "\x1b[?1049h") || !strings.Contains(out.String(), "\x1b[?1049l") {
+		t.Fatalf("expected AltScreen enter/exit sequences in output, got len=%d", out.Len())
 	}
 }

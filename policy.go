@@ -33,6 +33,50 @@ var (
 	ErrResponseTooLarge = errors.New("nebula: HTTP response exceeds byte limit")
 )
 
+// GPUBackendMode controls how Nebula selects between hardware WebGPU and
+// deterministic CPU software execution when the "gpu" capability is granted.
+type GPUBackendMode string
+
+const (
+	// GPUBackendAuto (default when empty) initializes a real WebGPU adapter via
+	// ntgpuimage / gogpu/wgpu when available and transparently falls back to
+	// deterministic CPU execution when no WebGPU adapter is present.
+	GPUBackendAuto GPUBackendMode = "auto"
+
+	// GPUBackendWGPU requires a real WebGPU adapter and fails if none is available.
+	GPUBackendWGPU GPUBackendMode = "wgpu"
+
+	// GPUBackendSoftware forces deterministic CPU software execution without
+	// opening a WebGPU adapter.
+	GPUBackendSoftware GPUBackendMode = "software"
+)
+
+// ParseGPUBackendMode parses "auto" (or ""), "wgpu", or "software".
+func ParseGPUBackendMode(raw string) (GPUBackendMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return GPUBackendAuto, nil
+	case "wgpu", "webgpu":
+		return GPUBackendWGPU, nil
+	case "software", "cpu":
+		return GPUBackendSoftware, nil
+	default:
+		return "", fmt.Errorf("nebula: invalid GPU backend mode %q (expected auto, wgpu, or software)", raw)
+	}
+}
+
+// Effective returns the normalized GPUBackendMode, defaulting "" to GPUBackendAuto.
+func (m GPUBackendMode) Effective() GPUBackendMode {
+	switch m {
+	case GPUBackendWGPU:
+		return GPUBackendWGPU
+	case GPUBackendSoftware:
+		return GPUBackendSoftware
+	default:
+		return GPUBackendAuto
+	}
+}
+
 // Policy configures the host-granted capabilities and I/O safety bounds for a
 // Nebula Engine instance.
 //
@@ -59,6 +103,10 @@ type Policy struct {
 	// HTTPTransport optionally overrides the underlying http.RoundTripper used
 	// after all capability, redirect, and URL checks pass.
 	HTTPTransport http.RoundTripper
+
+	// GPUBackend controls WebGPU vs software execution once Grants covers "gpu".
+	// Zero value defaults to GPUBackendAuto.
+	GPUBackend GPUBackendMode
 }
 
 // Allows reports whether Policy grants req.

@@ -185,16 +185,17 @@ type Model struct {
 	focusRightPane   bool
 	scrollY          int
 
-	lastTTY        string
-	lastSurfaceID  string
-	hasRasterFrame bool
-	logHistory     []string
-	diagHistory    []string
-	lastReport     *nebula.ReloadReport
-	statusBanner   string
-	dirtyDisk      bool
-	bench          benchDragState
-	closed         bool
+	lastTTY           string
+	lastTTYFromRaster bool
+	lastSurfaceID     string
+	hasRasterFrame    bool
+	logHistory        []string
+	diagHistory       []string
+	lastReport        *nebula.ReloadReport
+	statusBanner      string
+	dirtyDisk         bool
+	bench             benchDragState
+	closed            bool
 }
 
 // New creates and starts a live Nebula Studio Model (starting Engine.Run in a
@@ -332,19 +333,41 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 	renders, diags, rawLogs := m.pump.drain()
 	var cmds []tea.Cmd
 
+	prevRaster := m.hasRasterFrame
+	prevRasterOnly := m.lastTTYFromRaster
 	for _, ev := range renders {
 		m.lastSurfaceID = ev.NodeID
 		if ev.Frame != nil {
 			m.hasRasterFrame = true
+			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") {
+				m.lastTTY = ev.TTY
+				m.lastTTYFromRaster = ev.Document == nil
+			} else if ev.TTY == "" {
+				m.lastTTYFromRaster = ev.Document == nil
+			}
+			if !prevRaster || prevRasterOnly != m.lastTTYFromRaster {
+				cmds = append(cmds, m.applyPaneGeometry())
+				prevRaster = m.hasRasterFrame
+				prevRasterOnly = m.lastTTYFromRaster
+			}
 			rgba := ev.Frame.RGBA()
 			if m.surfacePic != nil {
 				cmds = append(cmds, m.surfacePic.SetImageImmutable(rgba))
 			}
+			continue
 		}
 		if ev.TTY != "" {
-			// Prefer human-readable TTY documents over raw Kitty APC strings from surface/image.
+			if ev.Document == nil {
+				m.hasRasterFrame = false
+			}
 			if !strings.Contains(ev.TTY, "\x1b_G") {
 				m.lastTTY = ev.TTY
+				m.lastTTYFromRaster = false
+			}
+			if prevRaster != m.hasRasterFrame || prevRasterOnly != m.lastTTYFromRaster {
+				cmds = append(cmds, m.applyPaneGeometry())
+				prevRaster = m.hasRasterFrame
+				prevRasterOnly = m.lastTTYFromRaster
 			}
 		}
 	}
@@ -734,6 +757,10 @@ func (m *Model) applyPaneGeometry() tea.Cmd {
 	if m.surfacePic != nil {
 		if rightW > 0 && m.hasRasterFrame {
 			previewRows := max(4, bodyH/2-2)
+			if m.lastTTYFromRaster || m.lastTTY == "" {
+				telemRows := min(7, max(4, bodyH/4))
+				previewRows = max(6, bodyH-1-telemRows-1)
+			}
 			cmds = append(cmds, m.surfacePic.SetVisible(true), m.surfacePic.SetSize(max(8, rightW-2), previewRows))
 		} else {
 			cmds = append(cmds, m.surfacePic.SetVisible(false))
@@ -880,14 +907,16 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 	contentRows := max(2, rows-1-telemRows)
 
 	var surfaceLines []string
+	renderedPic := false
 	if m.hasRasterFrame && m.surfacePic != nil && m.surfacePic.View() != "" {
 		picLines := strings.Split(m.surfacePic.View(), "\n")
 		surfaceLines = append(surfaceLines, picLines...)
+		renderedPic = true
 	}
-	if m.lastTTY != "" {
+	if m.lastTTY != "" && (!renderedPic || !m.lastTTYFromRaster) {
 		ttyLines := strings.Split(strings.TrimRight(m.lastTTY, "\n"), "\n")
 		surfaceLines = append(surfaceLines, ttyLines...)
-	} else if len(m.logHistory) > 0 {
+	} else if !renderedPic && len(m.logHistory) > 0 {
 		surfaceLines = append(surfaceLines, m.logHistory...)
 	}
 	if len(surfaceLines) == 0 {

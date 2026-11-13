@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image/color"
+	"math"
 	"slices"
 	"testing"
 	"unicode/utf8"
@@ -198,4 +200,55 @@ func readTopLevelObjectKeys(raw []byte) ([]string, error) {
 		}
 	}
 	return keys, nil
+}
+
+func FuzzScene3DJSON(f *testing.F) {
+	f.Add([]byte(`{"mesh":"torus","yaw":45,"pitch":20,"distance":3.2,"fov":50,"background":"#0b1020","grid":true}`))
+	f.Add([]byte(`{"objects":[{"name":"orb","shape":"sphere","position":[0,0.5,0],"scale":[1,1,1],"color":"#38bdf8","textured":true}]}`))
+	f.Add([]byte(`{"values":[0.1,0.5,0.9],"phase":1.5,"scale":4.0}`))
+	f.Add([]byte(`[{"score":412},{"score":184},{"value":99}]`))
+	f.Add([]byte(`{"mesh":"torus","mesh":"cube"}`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 72<<10 {
+			return
+		}
+		// 1. Fuzz gpu/compute JSON data parser: normalized values must always be finite 0..1.
+		vals, n, _, _, err := parseComputeDataJSON(data)
+		if err == nil {
+			if n < 0 || n > len(vals) {
+				t.Fatalf("invalid compute value count %d", n)
+			}
+			for i := range n {
+				v := float64(vals[i])
+				if math.IsNaN(v) || math.IsInf(v, 0) || v < 0.0 || v > 1.0 {
+					t.Fatalf("out-of-bounds normalized compute value[%d]=%v", i, v)
+				}
+			}
+		}
+
+		// 2. Fuzz strict Scene3DPayload parser + 3D frame builder.
+		payload, err := ParseScene3DPayload(data)
+		if err != nil {
+			return
+		}
+		litFrame, _, err := buildNT3DSceneFrames(scene3DConfig{
+			mesh:       "torus",
+			width:      64,
+			height:     48,
+			fovDeg:     45,
+			distance:   3.2,
+			yawDeg:     30,
+			pitchDeg:   20,
+			spinDeg:    12,
+			background: color.RGBA{R: 11, G: 16, B: 32, A: 255},
+			grid:       true,
+		}, 0, &payload, nil, nil, true, nil)
+		if err != nil {
+			t.Fatalf("buildNT3DSceneFrames failed after valid ParseScene3DPayload: %v", err)
+		}
+		if litFrame.Width != 64 || litFrame.Height != 48 {
+			t.Fatalf("unexpected nt3d.Frame dimensions %dx%d", litFrame.Width, litFrame.Height)
+		}
+	})
 }

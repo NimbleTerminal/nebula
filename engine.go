@@ -101,7 +101,12 @@ type EngineOptions struct {
 	OnRender func(FrameRenderEvent)
 
 	// TextureBridge optionally provides CPU<->GPU frame/texture conversions.
+	// When nil and Policy grants "gpu", Engine automatically wires its GPURuntime.
 	TextureBridge TextureBridge
+
+	// GPURuntime optionally supplies an external GPURuntime; when nil, Engine
+	// creates and owns a lazy GPURuntime configured with Policy.GPUBackend.
+	GPURuntime *GPURuntime
 
 	// NodeHost optionally overrides DefaultNodeHost() for compiling and
 	// instantiating sandboxed WebAssembly (wasm/*) nodes.
@@ -199,6 +204,8 @@ type Engine struct {
 	clock               Clock
 	output              io.Writer
 	wasmHost            NodeHost
+	gpuRuntime          *GPURuntime
+	ownsGPU             bool
 	nodes               map[string]*nodeRuntime
 	topoOrder           []string
 	edges               []resolvedEdge
@@ -282,6 +289,16 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		wasmHost = DefaultNodeHost()
 	}
 
+	gpuRT := opts.GPURuntime
+	ownsGPU := false
+	if gpuRT == nil {
+		gpuRT = NewGPURuntime(opts.Policy.GPUBackend)
+		ownsGPU = true
+	}
+	if opts.TextureBridge == nil && opts.Policy.Allows(nodegraph.Capability{Kind: "gpu"}) {
+		opts.TextureBridge = gpuRT
+	}
+
 	eng := &Engine{
 		spec:               canonSpec,
 		report:             report,
@@ -291,6 +308,8 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		clock:              clk,
 		output:             outWriter,
 		wasmHost:           wasmHost,
+		gpuRuntime:         gpuRT,
+		ownsGPU:            ownsGPU,
 		nodes:              make(map[string]*nodeRuntime, len(canonSpec.Nodes)),
 		topoOrder:          append([]string(nil), report.TopologicalOrder...),
 		ingressCh:          make(chan asyncEmission, opts.IngressBuffer),
@@ -307,6 +326,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		for i := len(constructed) - 1; i >= 0; i-- {
 			_ = constructed[i].closeOnce()
 		}
+		_ = eng.closeGPU()
 	}
 
 	for _, id := range eng.topoOrder {
@@ -336,6 +356,7 @@ func (e *Engine) constructNodeRuntime(id string, ns nodegraph.NodeSpec) (*nodeRu
 		eng:     e,
 		nodeID:  id,
 		fetcher: newScopedHTTPFetcher(id, ns.Capabilities, e.opts.Policy),
+		gpu:     newScopedGPUHost(id, ns.Capabilities, e.opts.Policy, e.gpuRuntime),
 	}
 	inst, err := desc.Factory(NodeInit{
 		ID:           id,
@@ -445,6 +466,22 @@ func (e *Engine) Stats() Stats {
 		Errors:         e.errorsCount.Load(),
 		FaultedNodes:   e.faultedNodesCount.Load(),
 	}
+}
+
+// GPUStats returns a snapshot of the Engine's GPURuntime adapter, residency,
+// pass, upload, and download telemetry counters.
+func (e *Engine) GPUStats() GPUStats {
+	if e.gpuRuntime == nil {
+		return GPUStats{}
+	}
+	return e.gpuRuntime.Stats()
+}
+
+func (e *Engine) closeGPU() error {
+	if !e.ownsGPU || e.gpuRuntime == nil {
+		return nil
+	}
+	return e.gpuRuntime.Close()
 }
 
 // Stop requests graceful deterministic shutdown of a running Engine.
@@ -612,6 +649,9 @@ loop:
 		if err := nr.closeOnce(); err != nil && loopErr == nil {
 			loopErr = err
 		}
+	}
+	if err := e.closeGPU(); err != nil && loopErr == nil {
+		loopErr = err
 	}
 	return loopErr
 }
@@ -1143,10 +1183,15 @@ type nodeHost struct {
 	eng     *Engine
 	nodeID  string
 	fetcher *scopedHTTPFetcher
+	gpu     *scopedGPUHost
 }
 
 func (h *nodeHost) FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error) {
 	return h.fetcher.Fetch(ctx, method, rawURL)
+}
+
+func (h *nodeHost) GPU() GPUHost {
+	return h.gpu
 }
 
 func (h *nodeHost) Output() io.Writer {

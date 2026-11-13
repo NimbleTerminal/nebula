@@ -261,3 +261,122 @@ edges:
 		t.Fatalf("saved spec missing spliced %q node", filterID)
 	}
 }
+
+func TestStudioGPUAndNT3DWireframeHotReload(t *testing.T) {
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: studio-gpu-3d
+nodes:
+  gen:
+    type: gpu/compute@1
+    capabilities: [gpu]
+    params:
+      kernel: plasma
+      width: 64
+      height: 48
+    ui: {x: 40, y: 100}
+  view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      mesh: quad
+      mode: glyph
+      columns: 24
+      title: StudioRasterCaption
+    ui: {x: 360, y: 100}
+edges:
+  - from: gen.texture
+    to: view.texture
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec:         spec,
+		Catalog:             nodes.DefaultCatalog(),
+		Policy:              nebula.Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("gpu")}},
+		Clock:               clk,
+		Mode:                editor.RenderGrid,
+		Layout:              LayoutSplit,
+		Width:               128,
+		Height:              32,
+		ShowInspector:       false,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	stepCmd := func(cmd tea.Cmd) {
+		var walk func(tea.Cmd, int)
+		walk = func(c tea.Cmd, depth int) {
+			if c == nil || depth > 6 {
+				return
+			}
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if _, isPump := msg.(pumpTickMsg); isPump {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					walk(sub, depth+1)
+				}
+				return
+			}
+			_, next := st.Update(msg)
+			walk(next, depth+1)
+		}
+		walk(cmd, 0)
+	}
+	stepCmd(st.Init())
+
+	if err := st.Engine().SendInput(ctx, "gen", "trigger", nebula.EventValue("pulse")); err != nil {
+		t.Fatalf("SendInput: %v", err)
+	}
+	_ = st.Engine().Barrier(ctx)
+	_, _ = clk.Advance(ctx, 16*time.Millisecond)
+	_ = st.Engine().Barrier(ctx)
+	stepCmd(st.DrainEngineEvents())
+
+	if !st.hasRasterFrame {
+		t.Fatal("expected Studio hasRasterFrame=true after GPU surface/nt3d raster render")
+	}
+	if !strings.Contains(st.LastSurfaceTTY(), "StudioRasterCaption") {
+		t.Fatalf("expected LastSurfaceTTY() to remain populated for callers, got %q", st.LastSurfaceTTY())
+	}
+	// Right-pane View() must render surfacePic without duplicating StudioRasterCaption from lastTTY!
+	if strings.Contains(st.View().Content, "StudioRasterCaption") {
+		t.Fatal("expected raster surfacePic to suppress duplicate lastTTY text in Studio right pane")
+	}
+
+	// Now live-patch surface/nt3d@1 to 3D wireframe mode -> Studio resets hasRasterFrame and shows wireframe TTY!
+	if _, err := st.Editor().ApplyEdits(
+		nodegraph.SetParam("view", "renderer", "wireframe"),
+		nodegraph.SetParam("view", "mesh", "torus"),
+		nodegraph.SetParam("view", "title", "StudioWireframe3D"),
+	); err != nil {
+		t.Fatalf("ApplyEdits(wireframe): %v", err)
+	}
+	if err := st.Engine().SendInput(ctx, "view", "trigger", nebula.EventValue("orbit")); err != nil {
+		t.Fatalf("SendInput(wireframe): %v", err)
+	}
+	_ = st.Engine().Barrier(ctx)
+	_, _ = clk.Advance(ctx, 16*time.Millisecond)
+	_ = st.Engine().Barrier(ctx)
+	stepCmd(st.DrainEngineEvents())
+
+	if st.hasRasterFrame {
+		t.Fatal("expected Studio hasRasterFrame=false after switching surface/nt3d to wireframe")
+	}
+	if !strings.Contains(st.View().Content, "StudioWireframe3D") {
+		t.Fatalf("expected wireframe caption in Studio View(), got:\n%s", st.View().Content)
+	}
+}

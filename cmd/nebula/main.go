@@ -61,7 +61,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
 	case "run":
-		return runGraph(ctx, args[1:], stdout, stderr)
+		return runGraph(ctx, args[1:], stdin, stdout, stderr)
 	case "edit":
 		return runEdit(ctx, args[1:], stdin, stdout, stderr)
 	case "mcp":
@@ -183,7 +183,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
@@ -191,8 +191,10 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
 	duration := fs.Duration("duration", 0, "Optional maximum run duration (e.g. 2s)")
 	once := fs.Bool("once", false, "Stop cleanly once reachable frame-bound surfaces complete their first render")
+	inline := fs.Bool("inline", false, "Render directly to terminal stdout in-place without entering the alternate screen")
 	watch := fs.Bool("watch", false, "Watch <spec-file> and hot-reload edits without restarting unaffected nodes")
 	watchInterval := fs.Duration("watch-interval", nebula.DefaultWatchInterval, "Polling interval when --watch is enabled")
+	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -202,6 +204,11 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if *watch && *once {
 		fmt.Fprintln(stderr, "nebula run: --watch and --once cannot be combined")
+		return 2
+	}
+	gpuBackend, err := nebula.ParseGPUBackendMode(*gpuBackendStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
 		return 2
 	}
 
@@ -233,6 +240,30 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 1
 	}
 
+	policy := nebula.Policy{
+		Grants:          grants,
+		AllowPrivateNet: *allowPrivateNet,
+		GPUBackend:      gpuBackend,
+	}
+
+	if !*once && !*inline && isInteractiveTerminal(stdin, stdout) {
+		return runGraphAltScreen(
+			ctx,
+			spec,
+			specPath,
+			raw,
+			nodes.DefaultCatalog(),
+			policy,
+			clk,
+			*duration,
+			*watch,
+			*watchInterval,
+			stdin,
+			stdout,
+			stderr,
+		)
+	}
+
 	var errMu sync.Mutex
 	logStderr := func(format string, a ...any) {
 		errMu.Lock()
@@ -241,10 +272,7 @@ func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 
 	eng, err := nebula.NewEngine(spec, nodes.DefaultCatalog(), nebula.EngineOptions{
-		Policy: nebula.Policy{
-			Grants:          grants,
-			AllowPrivateNet: *allowPrivateNet,
-		},
+		Policy:               policy,
 		Clock:                clk,
 		Output:               stdout,
 		StopAfterFirstRender: *once,
@@ -322,11 +350,17 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	benchDragSteps := fs.Int("bench-drag", 0, "Run automated N-step node-drag benchmark and exit cleanly")
 	benchInterval := fs.Duration("bench-interval", 8*time.Millisecond, "Interval between synthetic drag motion events for --bench-drag")
 	mcpListen := fs.String("mcp-listen", "", "Expose a loopback/unix MCP co-editing endpoint (e.g. 127.0.0.1:9777 or /tmp/nebula.sock)")
+	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "nebula edit: expected <spec-file>")
+		return 2
+	}
+	gpuBackend, err := nebula.ParseGPUBackendMode(*gpuBackendStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", err)
 		return 2
 	}
 
@@ -432,6 +466,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		Policy: nebula.Policy{
 			Grants:          grants,
 			AllowPrivateNet: *allowPrivateNet,
+			GPUBackend:      gpuBackend,
 		},
 		Clock:               clk,
 		Mode:                mode,
@@ -472,6 +507,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			Policy: nebula.Policy{
 				Grants:          grants,
 				AllowPrivateNet: *allowPrivateNet,
+				GPUBackend:      gpuBackend,
 			},
 			Studio: mcpBridge,
 		})
@@ -537,12 +573,18 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	connectAddr := fs.String("connect", "", "Attach stdio MCP stream to a running Nebula Studio listener (from nebula edit --mcp-listen)")
 	capFlags := fs.StringArray("cap", nil, "Grant host capability for validate/run (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses during run")
+	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
 	maxRunDuration := fs.Duration("max-run-duration", mcp.DefaultRunTimeout, "Maximum execution timeout per MCP run call (max 15s)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintln(stderr, "nebula mcp: expected at most one optional [spec.yaml] argument")
+		return 2
+	}
+	gpuBackend, err := nebula.ParseGPUBackendMode(*gpuBackendStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula mcp: %v\n", err)
 		return 2
 	}
 
@@ -585,6 +627,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		Policy: nebula.Policy{
 			Grants:          grants,
 			AllowPrivateNet: *allowPrivateNet,
+			GPUBackend:      gpuBackend,
 		},
 		MaxRunDuration: *maxRunDuration,
 	})

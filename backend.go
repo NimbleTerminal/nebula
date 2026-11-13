@@ -34,6 +34,7 @@ func BackendProfile() *nodegraph.BackendProfile {
 			nodegraph.NamespaceTransform,
 			nodegraph.NamespaceSurface,
 			nodegraph.NamespaceWASM,
+			nodegraph.NamespaceGPU,
 		},
 		Capabilities: []string{
 			"net",

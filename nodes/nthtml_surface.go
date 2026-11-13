@@ -88,6 +88,7 @@ type NTHTMLSurface struct {
 	lastDoc     *nebula.Document
 	lastTTY     string
 	lastFrame   *nebula.Frame
+	ttyState    ttySurfaceState
 }
 
 func newNTHTMLSurfaceNode(init nebula.NodeInit) (nebula.Node, error) {
@@ -169,7 +170,7 @@ func (s *NTHTMLSurface) OnFrame(
 		if err != nil {
 			return fmt.Errorf("nthtml tty layout: %w", err)
 		}
-		if _, err := fmt.Fprintln(s.host.Output(), ttyText); err != nil {
+		if err := s.ttyState.writeFrame(s.host.Output(), ttyText, nil); err != nil {
 			return fmt.Errorf("nthtml output write: %w", err)
 		}
 
