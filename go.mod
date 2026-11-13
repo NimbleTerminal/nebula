@@ -28,6 +28,7 @@ require (
 	nimbleterminal.dev/ntfonts v0.3.1
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
+	nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9
 	nimbleterminal.dev/ntmediabox v0.2.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0

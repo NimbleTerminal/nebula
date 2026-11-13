@@ -11,9 +11,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
 	"image/color"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"nimbleterminal.dev/ntimgui"
 	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula"
@@ -73,6 +76,7 @@ type Config struct {
 	Width               int
 	Height              int
 	ShowInspector       bool
+	HideParamsDock      bool
 	AutoTriggerOnReload bool
 }
 
@@ -90,6 +94,7 @@ type DiagnosticUpdateMsg struct {
 type engineEventPump struct {
 	mu      sync.Mutex
 	renders []nebula.FrameRenderEvent
+	taps    []nebula.OutletTapEvent
 	diags   []nebula.Diagnostic
 	logBuf  bytes.Buffer
 	notify  chan struct{}
@@ -107,6 +112,28 @@ func (p *engineEventPump) pushRender(ev nebula.FrameRenderEvent) {
 		p.renders = p.renders[len(p.renders)-15:]
 	}
 	p.renders = append(p.renders, ev)
+	p.mu.Unlock()
+	p.ping()
+}
+
+func (p *engineEventPump) pushTap(ev nebula.OutletTapEvent) {
+	p.mu.Lock()
+	replaced := false
+	if len(p.taps) >= 24 {
+		for i := len(p.taps) - 1; i >= 0; i-- {
+			if p.taps[i].NodeID == ev.NodeID && p.taps[i].Outlet == ev.Outlet {
+				p.taps[i] = ev
+				replaced = true
+				break
+			}
+		}
+		if !replaced && len(p.taps) >= 64 {
+			p.taps = p.taps[len(p.taps)-63:]
+		}
+	}
+	if !replaced {
+		p.taps = append(p.taps, ev)
+	}
 	p.mu.Unlock()
 	p.ping()
 }
@@ -144,15 +171,17 @@ func (p *engineEventPump) ping() {
 	}
 }
 
-func (p *engineEventPump) drain() ([]nebula.FrameRenderEvent, []nebula.Diagnostic, string) {
+func (p *engineEventPump) drain() ([]nebula.FrameRenderEvent, []nebula.OutletTapEvent, []nebula.Diagnostic, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	r := append([]nebula.FrameRenderEvent(nil), p.renders...)
 	p.renders = p.renders[:0]
+	t := append([]nebula.OutletTapEvent(nil), p.taps...)
+	p.taps = p.taps[:0]
 	d := append([]nebula.Diagnostic(nil), p.diags...)
 	p.diags = p.diags[:0]
 	logs := p.logBuf.String()
-	return r, d, logs
+	return r, t, d, logs
 }
 
 type pumpTickMsg struct{}
@@ -186,19 +215,41 @@ type Model struct {
 	focusRightPane   bool
 	scrollY          int
 
-	lastTTY           string
-	lastTTYFromRaster bool
-	lastTTYNodeID     string
-	lastRasterNodeID  string
-	lastSurfaceID     string
-	hasRasterFrame    bool
-	logHistory        []string
-	diagHistory       []string
-	lastReport        *nebula.ReloadReport
-	statusBanner      string
-	dirtyDisk         bool
-	bench             benchDragState
-	closed            bool
+	lastTTY              string
+	lastTTYFromRaster    bool
+	lastTTYNodeID        string
+	lastRasterNodeID     string
+	lastSurfaceID        string
+	lastSurfaceRGBA      *image.RGBA
+	hasRasterFrame       bool
+	surfaceDirty         bool
+	surfacePresentedOnce bool
+	lastSurfVisible      bool
+	lastSurfCols         int
+	lastSurfRows         int
+
+	dockUI                 *ntimgui.Context
+	dockGlyph              *ntimgui.GlyphBackend
+	showParamsDock         bool
+	pinnedParamNode        string
+	followSelectionTap     bool
+	abCompare              bool
+	dockTextDrafts         map[string]string
+	dockSliderUndoRecorded bool
+	dockDirty              bool
+	cachedDockView         string
+	cachedDockCols         int
+	cachedDockRows         int
+	lastTapEvents          map[string]nebula.OutletTapEvent
+	tapSparklines          map[string][]float64
+
+	logHistory   []string
+	diagHistory  []string
+	lastReport   *nebula.ReloadReport
+	statusBanner string
+	dirtyDisk    bool
+	bench        benchDragState
+	closed       bool
 }
 
 // New creates and starts a live Nebula Studio Model (starting Engine.Run in a
@@ -262,19 +313,23 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 	})
 
 	m := &Model{
-		cfg:        cfg,
-		catalog:    cat,
-		engine:     eng,
-		runCtx:     runCtx,
-		cancelRun:  cancelRun,
-		runDone:    runDone,
-		pump:       pump,
-		session:    picSession,
-		surfacePic: surfPic,
-		cols:       cols,
-		rows:       rows,
-		layout:     cfg.Layout,
+		cfg:            cfg,
+		catalog:        cat,
+		engine:         eng,
+		runCtx:         runCtx,
+		cancelRun:      cancelRun,
+		runDone:        runDone,
+		pump:           pump,
+		session:        picSession,
+		surfacePic:     surfPic,
+		cols:           cols,
+		rows:           rows,
+		layout:         cfg.Layout,
+		showParamsDock: !cfg.HideParamsDock,
+		lastTapEvents:  make(map[string]nebula.OutletTapEvent),
+		tapSparklines:  make(map[string][]float64),
 	}
+	m.initParamsDock(max(28, cols/3), 12)
 
 	ed := editor.New(eng.Spec(), cat.Registry(), editor.Options{
 		BackendProfile: *nebula.BackendProfile(),
@@ -286,6 +341,14 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		Width:          cols / 2,
 		Height:         rows - 1,
 		ShowInspector:  cfg.ShowInspector,
+		OnWatchChange: func(_ []string, _ string) {
+			m.dockDirty = true
+			m.syncEngineTap()
+		},
+		OnSelectionChange: func(_ editor.Selection) {
+			m.dockDirty = true
+			m.syncEngineTap()
+		},
 		Commit: func(next *nodegraph.Spec, _ nodegraph.SpecDiff) error {
 			rep, reloadErr := eng.Reload(runCtx, next)
 			if reloadErr != nil {
@@ -293,7 +356,9 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 			}
 			m.lastReport = &rep
 			m.dirtyDisk = true
+			m.dockDirty = true
 			m.statusBanner = formatReloadSummary(rep)
+			m.syncEngineTapWithSpec(next)
 			if cfg.AutoTriggerOnReload && rep.RuntimeChanged {
 				m.TriggerSources()
 			}
@@ -301,6 +366,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		},
 	})
 	m.editor = ed
+	m.syncEngineTap()
 	m.applyPaneGeometry()
 	return m, nil
 }
@@ -329,20 +395,125 @@ func (m *Model) LastSurfaceTTY() string {
 	return m.lastTTY
 }
 
-// DrainEngineEvents immediately pulls any queued surface renders, logs, and
-// diagnostics from the running Engine into the Studio model (useful for
-// deterministic tests as well as the Bubble Tea event pump).
+// ActiveViewerTap returns the node ID currently routed to Studio's right-pane Viewer (or "" when showing the final surface).
+func (m *Model) ActiveViewerTap() string {
+	return m.activeViewerTapNode()
+}
+
+// LastTappedEvent returns the most recent OutletTapEvent captured for nodeID.
+func (m *Model) LastTappedEvent(nodeID string) (nebula.OutletTapEvent, bool) {
+	ev, ok := m.lastTapEvents[nodeID]
+	return ev, ok
+}
+
+func (m *Model) syncEngineTap() {
+	m.syncEngineTapWithSpec(nil)
+}
+
+func (m *Model) syncEngineTapWithSpec(spec *nodegraph.Spec) {
+	if m.engine == nil || m.editor == nil {
+		return
+	}
+	if spec == nil {
+		spec = m.editor.Spec()
+	}
+	watched := make(map[string]string)
+	fullRes := make(map[string]bool)
+
+	for _, id := range m.editor.PreviewExpandedNodes() {
+		if _, ok := spec.Nodes[id]; ok {
+			watched[id] = "*"
+		}
+	}
+	if activeTap := m.activeViewerTapNodeWithSpec(spec); activeTap != "" {
+		watched[activeTap] = "*"
+		fullRes[activeTap] = true
+	}
+
+	if len(watched) == 0 {
+		m.engine.ClearTap()
+		return
+	}
+	_, rightW := m.paneWidths()
+	ttyCols := max(52, rightW-2)
+	m.engine.SetTap(nebula.TapConfig{
+		WatchedNodes:     watched,
+		FullResNodes:     fullRes,
+		MaxPreviewWidth:  256,
+		MaxPreviewHeight: 144,
+		MaxTTYCols:       ttyCols,
+		MaxTTYRows:       24,
+		MinInterval:      33 * time.Millisecond,
+		ReplayCached:     true,
+	}, func(ev nebula.OutletTapEvent) {
+		m.pump.pushTap(ev)
+	})
+}
+
+func (m *Model) viewerHasRaster() bool {
+	if tapID := m.activeViewerTapNode(); tapID != "" {
+		ev, ok := m.lastTapEvents[tapID]
+		return ok && ev.Frame != nil
+	}
+	return m.hasRasterFrame && m.lastSurfaceRGBA != nil
+}
+
+func (m *Model) currentViewerImage() *image.RGBA {
+	if tapID := m.activeViewerTapNode(); tapID != "" {
+		if ev, ok := m.lastTapEvents[tapID]; ok && ev.Frame != nil {
+			img := ev.Frame.RGBA()
+			if m.abCompare && m.lastSurfaceRGBA != nil {
+				img = composeABFrame(img, m.lastSurfaceRGBA)
+			}
+			return img
+		}
+		return nil
+	}
+	if m.hasRasterFrame && m.lastSurfaceRGBA != nil {
+		return m.lastSurfaceRGBA
+	}
+	return nil
+}
+
+func (m *Model) refreshViewerSurface() tea.Cmd {
+	var cmds []tea.Cmd
+	if geomCmd := m.syncSurfacePicGeometry(); geomCmd != nil {
+		cmds = append(cmds, geomCmd)
+	}
+	if m.surfacePic == nil || !m.lastSurfVisible {
+		m.surfaceDirty = false
+		return tea.Batch(cmds...)
+	}
+	if m.surfacePic.Status().Busy && m.surfacePresentedOnce {
+		// Backpressure: never cancel an in-flight Kitty/glyph prepare job;
+		// ntpicture.PresentedMsg / ErrorMsg will flush the latest frame immediately.
+		m.surfaceDirty = true
+		return tea.Batch(cmds...)
+	}
+	img := m.currentViewerImage()
+	if img == nil {
+		m.surfaceDirty = false
+		return tea.Batch(cmds...)
+	}
+	m.surfaceDirty = false
+	cmds = append(cmds, m.surfacePic.SetImageImmutable(img))
+	return tea.Batch(cmds...)
+}
+
+// DrainEngineEvents immediately pulls any queued surface renders, outlet taps,
+// logs, and diagnostics from the running Engine into the Studio model (useful
+// for deterministic tests as well as the Bubble Tea event pump).
 func (m *Model) DrainEngineEvents() tea.Cmd {
-	renders, diags, rawLogs := m.pump.drain()
+	renders, taps, diags, rawLogs := m.pump.drain()
 	var cmds []tea.Cmd
 
-	prevRaster := m.hasRasterFrame
-	prevRasterOnly := m.lastTTYFromRaster
+	viewerNeedsRefresh := false
 	for _, ev := range renders {
 		m.lastSurfaceID = ev.NodeID
 		if ev.Frame != nil {
 			m.hasRasterFrame = true
 			m.lastRasterNodeID = ev.NodeID
+			m.lastSurfaceRGBA = ev.Frame.RGBA()
 			dedicatedOtherTTY := m.lastTTY != "" && !m.lastTTYFromRaster && m.lastTTYNodeID != "" && m.lastTTYNodeID != ev.NodeID
 			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") && !dedicatedOtherTTY {
 				m.lastTTY = ev.TTY
@@ -351,32 +522,21 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			} else if ev.TTY == "" && !dedicatedOtherTTY {
 				m.lastTTYFromRaster = ev.Document == nil
 			}
-			if !prevRaster || prevRasterOnly != m.lastTTYFromRaster {
-				cmds = append(cmds, m.applyPaneGeometry())
-				prevRaster = m.hasRasterFrame
-				prevRasterOnly = m.lastTTYFromRaster
-			}
-			rgba := ev.Frame.RGBA()
-			if m.surfacePic != nil {
-				cmds = append(cmds, m.surfacePic.SetImageImmutable(rgba))
-			}
+			viewerNeedsRefresh = true
 			continue
 		}
 		if ev.TTY != "" {
 			if ev.NodeID == m.lastRasterNodeID {
 				m.hasRasterFrame = false
 				m.lastRasterNodeID = ""
+				m.lastSurfaceRGBA = nil
 			}
 			if !strings.Contains(ev.TTY, "\x1b_G") {
 				m.lastTTY = ev.TTY
 				m.lastTTYNodeID = ev.NodeID
 				m.lastTTYFromRaster = false
 			}
-			if prevRaster != m.hasRasterFrame || prevRasterOnly != m.lastTTYFromRaster {
-				cmds = append(cmds, m.applyPaneGeometry())
-				prevRaster = m.hasRasterFrame
-				prevRasterOnly = m.lastTTYFromRaster
-			}
+			viewerNeedsRefresh = true
 		}
 	}
 	if m.lastRasterNodeID != "" && m.engine != nil {
@@ -384,9 +544,51 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			if _, ok := spec.Nodes[m.lastRasterNodeID]; !ok {
 				m.hasRasterFrame = false
 				m.lastRasterNodeID = ""
-				cmds = append(cmds, m.applyPaneGeometry())
+				m.lastSurfaceRGBA = nil
+				viewerNeedsRefresh = true
 			}
 		}
+	}
+
+	activeTap := m.activeViewerTapNode()
+	var touchedTapNodes []string
+	for _, ev := range taps {
+		if _, seen := m.lastTapEvents[ev.NodeID]; !seen || !slices.Contains(touchedTapNodes, ev.NodeID) {
+			touchedTapNodes = append(touchedTapNodes, ev.NodeID)
+		}
+		m.lastTapEvents[ev.NodeID] = ev
+		if ev.HasNumeric {
+			ring := append(m.tapSparklines[ev.NodeID], ev.Numeric)
+			if len(ring) > 48 {
+				ring = ring[len(ring)-48:]
+			}
+			m.tapSparklines[ev.NodeID] = ring
+		}
+		if ev.NodeID == activeTap {
+			viewerNeedsRefresh = true
+		}
+		m.dockDirty = true
+	}
+	slices.Sort(touchedTapNodes)
+	for _, nodeID := range touchedTapNodes {
+		ev := m.lastTapEvents[nodeID]
+		if m.editor != nil && m.editor.IsNodePreviewExpanded(nodeID) {
+			var thumb *image.RGBA
+			if ev.Frame != nil {
+				thumb = nebula.DownscaleRGBA(ev.Frame.RGBA(), 128, 72)
+			}
+			cmds = append(cmds, m.editor.SetNodePreview(nodeID, editor.NodePreview{
+				Image:   thumb,
+				Lines:   ev.Lines,
+				Summary: ev.Summary,
+				Outlet:  ev.Outlet,
+				Active:  true,
+			}))
+		}
+	}
+
+	if viewerNeedsRefresh {
+		cmds = append(cmds, m.refreshViewerSurface())
 	}
 
 	for _, d := range diags {
@@ -395,6 +597,7 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			entry += ": " + d.Err.Error()
 		}
 		m.diagHistory = appendBounded(m.diagHistory, entry, 24)
+		m.dockDirty = true
 	}
 
 	if rawLogs != "" {
@@ -404,6 +607,7 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			lines = lines[len(lines)-12:]
 		}
 		m.logHistory = lines
+		m.dockDirty = true
 	}
 
 	return tea.Batch(cmds...)
@@ -543,6 +747,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch ev := msg.(type) {
+	case ntpicture.PresentedMsg:
+		if m.surfacePic != nil && ev.Owner == m.surfacePic {
+			m.surfacePresentedOnce = true
+			if m.surfaceDirty && !m.surfacePic.Status().Busy {
+				cmds = append(cmds, m.refreshViewerSurface())
+			}
+			return m, tea.Batch(cmds...)
+		}
+
+	case ntpicture.ErrorMsg:
+		if m.surfacePic != nil && ev.Owner == m.surfacePic {
+			if m.surfaceDirty && !m.surfacePic.Status().Busy {
+				cmds = append(cmds, m.refreshViewerSurface())
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 	case remoteActionMsg:
 		if ev.fn != nil {
 			cmds = append(cmds, ev.fn(m))
@@ -575,7 +796,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		key := ev.String()
-		if key == "ctrl+c" || (key == "q" && !m.editor.WantCaptureKeyboard()) {
+		if key == "ctrl+c" || (key == "q" && !m.editor.WantCaptureKeyboard() && !m.dockWantKeyboard()) {
 			edClose := m.editor.Close()
 			surfClose := m.surfacePic.Close()
 			m.cancelRun()
@@ -587,7 +808,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.dockWantKeyboard() {
+			m.dockUI.ProcessInput(ev)
+			cmds = append(cmds, m.stepParamsDock())
+			if key == "esc" {
+				m.blurParamsDock()
+			}
+			return m, tea.Batch(cmds...)
+		}
 		if !m.editor.WantCaptureKeyboard() {
+			if m.focusRightPane && m.showParamsDock && m.dockUI != nil && m.dockUI.Focus != 0 {
+				switch key {
+				case "left", "right", "enter", " ", "esc":
+					m.dockUI.ProcessInput(ev)
+					cmds = append(cmds, m.stepParamsDock())
+					if key == "esc" {
+						m.blurParamsDock()
+					}
+					return m, tea.Batch(cmds...)
+				}
+			}
 			switch key {
 			case "\\", "F":
 				m.layout = (m.layout + 1) % 3
@@ -596,15 +836,39 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "tab":
 				if m.layout == LayoutSplit {
 					m.focusRightPane = !m.focusRightPane
+					m.dockDirty = true
 					return m, nil
 				}
 			case "b":
 				m.TriggerSources()
 				m.statusBanner = "Triggered live event sources"
+				m.dockDirty = true
 				return m, nil
+			case "ctrl+p":
+				m.TogglePinParamNode()
+				return m, nil
+			case "p":
+				if m.focusRightPane || m.layout == LayoutOutputFull {
+					m.TogglePinParamNode()
+					return m, nil
+				}
+			case "T":
+				cmds = append(cmds, m.ToggleFollowSelectionTap())
+				return m, tea.Batch(cmds...)
+			case "m":
+				cmds = append(cmds, m.ToggleABCompare())
+				return m, tea.Batch(cmds...)
+			case "D":
+				cmds = append(cmds, m.ToggleParamsDock())
+				return m, tea.Batch(cmds...)
 			}
 			if m.layout == LayoutOutputFull {
 				switch key {
+				case "t":
+					if id := m.paramDockNodeID(); id != "" && m.editor != nil {
+						cmds = append(cmds, m.editor.ToggleViewerNode(id), m.refreshViewerSurface())
+						return m, tea.Batch(cmds...)
+					}
 				case "j", "down":
 					m.scrollY++
 					return m, nil
@@ -635,6 +899,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mx, my := mev.X, mev.Y
 		// 1. Studio top bar button clicks (row 0).
 		if my == 0 && mev.Button == tea.MouseLeft {
+			m.blurParamsDock()
 			if len(m.topButtons) == 0 {
 				_ = m.renderStudioBar(m.cols)
 			}
@@ -645,6 +910,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if dx, dy, dw, dh, ok := m.dockScreenBounds(); ok && mx >= dx && mx < dx+dw && my >= dy && my < dy+dh {
+			m.focusRightPane = true
+			m.syncDockGeometry()
+			m.dockUI.ProcessInput(ev)
+			cmds = append(cmds, m.stepParamsDock())
+			return m, tea.Batch(cmds...)
+		}
+		m.blurParamsDock()
 		leftW, _ := m.paneWidths()
 		if m.layout == LayoutSplit {
 			// 2. Draggable vertical divider (or double-click divider to reset split ratio).
@@ -672,7 +945,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseMotionMsg:
 		mev := ev.Mouse()
-		mx := mev.X
+		mx, my := mev.X, mev.Y
 		if m.draggingDivider {
 			if m.layout == LayoutSplit && m.cols >= 76 {
 				newRight := m.cols - mx - 1
@@ -684,15 +957,57 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.editor != nil && m.editor.IsDragging() {
+			// Let active canvas drag complete uninterrupted even if cursor crosses into dock.
+		} else if m.dockUI != nil && (m.dockUI.Active != 0 || m.dockUI.Input.MouseDown) {
+			if _, _, ok := m.syncDockGeometry(); ok {
+				m.dockUI.ProcessInput(ev)
+				cmds = append(cmds, m.stepParamsDock())
+			} else {
+				m.blurParamsDock()
+			}
+			return m, tea.Batch(cmds...)
+		} else if dx, dy, dw, dh, ok := m.dockScreenBounds(); ok && mx >= dx && mx < dx+dw && my >= dy && my < dy+dh {
+			m.syncDockGeometry()
+			m.dockUI.ProcessInput(ev)
+			cmds = append(cmds, m.stepParamsDock())
+			return m, tea.Batch(cmds...)
+		}
 
 	case tea.MouseReleaseMsg:
+		mev := ev.Mouse()
+		mx, my := mev.X, mev.Y
 		if m.draggingDivider {
 			m.draggingDivider = false
 			return m, nil
 		}
+		if m.editor != nil && m.editor.IsDragging() {
+			// Always deliver MouseReleaseMsg to editor to finish its active canvas drag.
+		} else if m.dockUI != nil && (m.dockUI.Active != 0 || m.dockUI.Input.MouseDown) {
+			if _, _, ok := m.syncDockGeometry(); ok {
+				m.dockUI.ProcessInput(ev)
+				cmds = append(cmds, m.stepParamsDock())
+			} else {
+				m.blurParamsDock()
+			}
+			m.dockSliderUndoRecorded = false
+			return m, tea.Batch(cmds...)
+		} else if dx, dy, dw, dh, ok := m.dockScreenBounds(); ok && mx >= dx && mx < dx+dw && my >= dy && my < dy+dh {
+			m.syncDockGeometry()
+			m.dockUI.ProcessInput(ev)
+			cmds = append(cmds, m.stepParamsDock())
+			m.dockSliderUndoRecorded = false
+			return m, tea.Batch(cmds...)
+		}
 
 	case tea.MouseWheelMsg:
 		mev := ev.Mouse()
+		if dx, dy, dw, dh, ok := m.dockScreenBounds(); ok && mev.X >= dx && mev.X < dx+dw && mev.Y >= dy && mev.Y < dy+dh {
+			m.syncDockGeometry()
+			m.dockUI.ProcessInput(ev)
+			cmds = append(cmds, m.stepParamsDock())
+			return m, tea.Batch(cmds...)
+		}
 		leftW, _ := m.paneWidths()
 		if m.layout == LayoutOutputFull || (m.layout == LayoutSplit && mev.X > leftW) {
 			switch mev.Button {
@@ -711,9 +1026,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Forward input & resize events to the Graph Editor when visible.
 	if m.layout != LayoutOutputFull && m.editor != nil {
 		if _, isWinSize := msg.(tea.WindowSizeMsg); !isWinSize {
+			prevTap := m.activeViewerTapNode()
 			_, cmd := m.editor.Update(msg)
 			if cmd != nil {
 				cmds = append(cmds, cmd)
+			}
+			if m.activeViewerTapNode() != prevTap {
+				cmds = append(cmds, m.refreshViewerSurface())
 			}
 		}
 	}
@@ -727,11 +1046,19 @@ func (m *Model) executeStudioButton(id string) tea.Cmd {
 		if err := m.SaveSpec(); err != nil {
 			m.statusBanner = "Save failed: " + err.Error()
 		}
+		m.dockDirty = true
 		return nil
 	case "bang":
 		m.TriggerSources()
 		m.statusBanner = "Triggered live event sources"
+		m.dockDirty = true
 		return nil
+	case "follow":
+		return m.ToggleFollowSelectionTap()
+	case "ab":
+		return m.ToggleABCompare()
+	case "dock":
+		return m.ToggleParamsDock()
 	case "split":
 		m.layout = LayoutSplit
 		return m.applyPaneGeometry()
@@ -771,7 +1098,7 @@ func (m *Model) paneWidths() (leftCols, rightCols int) {
 }
 
 func (m *Model) applyPaneGeometry() tea.Cmd {
-	leftW, rightW := m.paneWidths()
+	leftW, _ := m.paneWidths()
 	bodyH := max(6, m.rows-1) // 1 top studio bar
 	var cmds []tea.Cmd
 
@@ -784,17 +1111,46 @@ func (m *Model) applyPaneGeometry() tea.Cmd {
 		}
 	}
 
-	if m.surfacePic != nil {
-		if rightW > 0 && m.hasRasterFrame {
-			previewRows := max(4, bodyH/2-2)
-			if m.lastTTYFromRaster || m.lastTTY == "" {
-				telemRows := min(7, max(4, bodyH/4))
-				previewRows = max(6, bodyH-1-telemRows-1)
-			}
-			cmds = append(cmds, m.surfacePic.SetVisible(true), m.surfacePic.SetSize(max(8, rightW-2), previewRows))
-		} else {
-			cmds = append(cmds, m.surfacePic.SetVisible(false))
+	m.syncDockGeometry()
+	if surfCmd := m.syncSurfacePicGeometry(); surfCmd != nil {
+		cmds = append(cmds, surfCmd)
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) syncSurfacePicGeometry() tea.Cmd {
+	if m.surfacePic == nil {
+		return nil
+	}
+	_, rightW := m.paneWidths()
+	bodyH := max(6, m.rows-1)
+	wantVis := rightW > 0 && m.viewerHasRaster()
+	if !wantVis {
+		if !m.lastSurfVisible {
+			return nil
 		}
+		m.lastSurfVisible = false
+		m.lastSurfCols = 0
+		m.lastSurfRows = 0
+		return m.surfacePic.SetVisible(false)
+	}
+
+	_, contentRows, _ := m.rightPaneLayout(bodyH)
+	previewCols := max(8, rightW-2)
+	previewRows := max(3, contentRows)
+	if m.activeViewerTapNode() == "" && !m.lastTTYFromRaster && m.lastTTY != "" {
+		previewRows = max(3, contentRows/2)
+	}
+
+	var cmds []tea.Cmd
+	if !m.lastSurfVisible {
+		m.lastSurfVisible = true
+		cmds = append(cmds, m.surfacePic.SetVisible(true))
+	}
+	if previewCols != m.lastSurfCols || previewRows != m.lastSurfRows {
+		m.lastSurfCols = previewCols
+		m.lastSurfRows = previewRows
+		cmds = append(cmds, m.surfacePic.SetSize(previewCols, previewRows))
 	}
 	return tea.Batch(cmds...)
 }
@@ -846,6 +1202,9 @@ func (m *Model) renderStudioBar(width int) string {
 		{id: "split", label: "Split", active: m.layout == LayoutSplit},
 		{id: "graph", label: "Graph", active: m.layout == LayoutGraphFull},
 		{id: "output", label: "Output", active: m.layout == LayoutOutputFull},
+		{id: "follow", label: "Follow", active: m.followSelectionTap},
+		{id: "ab", label: "A/B", active: m.abCompare},
+		{id: "dock", label: "Dock", active: m.showParamsDock},
 		{id: "bang", label: "⚡Bang"},
 		{id: "save", label: "Save" + dirtyMark},
 	}
@@ -879,24 +1238,30 @@ func (m *Model) renderStudioBar(width int) string {
 		curCol += pw
 	}
 
-	fileLabel := m.cfg.SpecPath
-	if fileLabel == "" {
-		fileLabel = m.editor.Spec().Name + ".yaml"
+	if rem := width - curCol; rem > 4 {
+		fileLabel := m.cfg.SpecPath
+		if fileLabel == "" {
+			fileLabel = m.editor.Spec().Name + ".yaml"
+		}
+		telemetry := fmt.Sprintf("  %s%s │ frames:%d reloads:%d renders:%d faults:%d",
+			filepath.Base(fileLabel), dirtyMark, stats.Frames, stats.Reloads, stats.SurfaceRenders, stats.FaultedNodes)
+		telemetry = ansi.Truncate(telemetry, rem, "…")
+		right := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#94A3B8")).
+			Background(lipgloss.Color("#020617")).
+			Render(telemetry)
+		parts = append(parts, right)
 	}
-	telemetry := fmt.Sprintf("  %s%s │ frames:%d reloads:%d renders:%d faults:%d",
-		filepath.Base(fileLabel), dirtyMark, stats.Frames, stats.Reloads, stats.SurfaceRenders, stats.FaultedNodes)
-
-	right := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#94A3B8")).
-		Render(telemetry)
-	parts = append(parts, right)
 
 	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
-	return lipgloss.NewStyle().
+	if ansi.StringWidth(row) > width {
+		row = ansi.Truncate(row, width, "")
+	}
+	return clampSingleLine(lipgloss.NewStyle().
 		Width(width).
 		MaxWidth(width).
 		Background(lipgloss.Color("#020617")).
-		Render(row)
+		Render(row))
 }
 
 func renderVerticalDivider(height int, rightFocused bool) string {
@@ -916,6 +1281,8 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 	if cols <= 0 || rows <= 0 {
 		return ""
 	}
+	activeTap := m.activeViewerTapNode()
+
 	hdrBG := "#1E293B"
 	if m.focusRightPane {
 		hdrBG = "#0369A1"
@@ -924,35 +1291,74 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 	if m.lastSurfaceID != "" {
 		surfTitle = fmt.Sprintf("LIVE SURFACE · %s", m.lastSurfaceID)
 	}
-	hdr := lipgloss.NewStyle().
+	if activeTap != "" {
+		hdrBG = "#B45309"
+		outletTag := activeTap
+		if tapEv, ok := m.lastTapEvents[activeTap]; ok && tapEv.Outlet != "" {
+			outletTag = tapEv.NodeID + "." + tapEv.Outlet
+		}
+		if m.abCompare && m.lastSurfaceRGBA != nil {
+			hdrBG = "#0E7490"
+			surfName := m.lastSurfaceID
+			if surfName == "" {
+				surfName = "Surface"
+			}
+			surfTitle = fmt.Sprintf("A/B COMPARE · %s ⇄ %s", outletTag, surfName)
+		} else {
+			surfTitle = fmt.Sprintf("TAP VIEWER · %s", outletTag)
+		}
+	}
+
+	hdr := clampSingleLine(lipgloss.NewStyle().
 		Width(cols).
 		MaxWidth(cols).
 		Bold(true).
 		Foreground(lipgloss.Color("#F8FAFC")).
 		Background(lipgloss.Color(hdrBG)).
 		Padding(0, 1).
-		Render(surfTitle)
+		Render(ansi.Truncate(surfTitle, max(1, cols-2), "…")))
 
-	telemRows := min(7, max(4, rows/4))
-	contentRows := max(2, rows-1-telemRows)
+	_, contentRows, dockRows := m.rightPaneLayout(rows)
 
 	var surfaceLines []string
+	picLineCount := 0
 	renderedPic := false
-	if m.hasRasterFrame && m.surfacePic != nil && m.surfacePic.View() != "" {
-		picLines := strings.Split(m.surfacePic.View(), "\n")
-		surfaceLines = append(surfaceLines, picLines...)
-		renderedPic = true
-	}
-	if m.lastTTY != "" && (!renderedPic || !m.lastTTYFromRaster) {
-		ttyLines := strings.Split(strings.TrimRight(m.lastTTY, "\n"), "\n")
-		surfaceLines = append(surfaceLines, ttyLines...)
-	} else if !renderedPic && len(m.logHistory) > 0 {
-		surfaceLines = append(surfaceLines, m.logHistory...)
-	}
-	if len(surfaceLines) == 0 {
-		surfaceLines = []string{
-			"Waiting for first surface render...",
-			"Press [b] to trigger event sources.",
+	if activeTap != "" {
+		if tapEv, ok := m.lastTapEvents[activeTap]; ok {
+			if tapEv.Frame != nil && m.surfacePic != nil && m.surfacePic.View() != "" {
+				picLines := strings.Split(m.surfacePic.View(), "\n")
+				surfaceLines = append(surfaceLines, picLines...)
+				picLineCount = len(picLines)
+				renderedPic = true
+			}
+			if !renderedPic && tapEv.TTY != "" {
+				ttyLines := strings.Split(strings.TrimRight(tapEv.TTY, "\n"), "\n")
+				surfaceLines = append(surfaceLines, ttyLines...)
+			}
+		} else {
+			surfaceLines = []string{
+				fmt.Sprintf("Tapped %q · waiting for outlet emission...", activeTap),
+				"Press [b] to trigger event sources or [t] to return to Live Surface.",
+			}
+		}
+	} else {
+		if m.hasRasterFrame && m.surfacePic != nil && m.surfacePic.View() != "" {
+			picLines := strings.Split(m.surfacePic.View(), "\n")
+			surfaceLines = append(surfaceLines, picLines...)
+			picLineCount = len(picLines)
+			renderedPic = true
+		}
+		if m.lastTTY != "" && (!renderedPic || !m.lastTTYFromRaster) {
+			ttyLines := strings.Split(strings.TrimRight(m.lastTTY, "\n"), "\n")
+			surfaceLines = append(surfaceLines, ttyLines...)
+		} else if !renderedPic && len(m.logHistory) > 0 {
+			surfaceLines = append(surfaceLines, m.logHistory...)
+		}
+		if len(surfaceLines) == 0 {
+			surfaceLines = []string{
+				"Waiting for first surface render...",
+				"Press [b] to trigger event sources.",
+			}
 		}
 	}
 
@@ -969,28 +1375,44 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 		Background(lipgloss.Color("#0B0F19")).
 		Padding(0, 1)
 
+	innerW := max(1, cols-2)
 	renderedContent := make([]string, 0, contentRows)
 	for i := 0; i < contentRows; i++ {
 		raw := ""
 		if i < len(visible) {
-			raw = ansi.Truncate(visible[i], max(1, cols-2), "…")
+			raw = visible[i]
+			// Preserve Kitty graphics APC/Unicode placeholder lines verbatim when they fit!
+			isPicLine := start+i < picLineCount
+			if !isPicLine && ansi.StringWidth(raw) > innerW {
+				raw = ansi.Truncate(raw, innerW, "…")
+			} else if isPicLine && ansi.StringWidth(raw) > innerW {
+				raw = ansi.Truncate(raw, innerW, "")
+			}
 		}
-		renderedContent = append(renderedContent, lineStyle.Render(raw))
+		renderedContent = append(renderedContent, clampSingleLine(lineStyle.Render(raw)))
 	}
 
-	telem := m.renderTelemetryBlock(cols, telemRows)
-	return hdr + "\n" + strings.Join(renderedContent, "\n") + "\n" + telem
+	if dockRows <= 0 {
+		return hdr + "\n" + strings.Join(renderedContent, "\n")
+	}
+	var dockView string
+	if m.showParamsDock {
+		dockView = m.renderParamsDock(cols, dockRows)
+	} else {
+		dockView = m.renderTelemetryBlock(cols, dockRows)
+	}
+	return hdr + "\n" + strings.Join(renderedContent, "\n") + "\n" + dockView
 }
 
 func (m *Model) renderTelemetryBlock(cols, rows int) string {
-	hdr := lipgloss.NewStyle().
+	hdr := clampSingleLine(lipgloss.NewStyle().
 		Width(cols).
 		MaxWidth(cols).
 		Bold(true).
 		Foreground(lipgloss.Color("#94A3B8")).
 		Background(lipgloss.Color("#111827")).
 		Padding(0, 1).
-		Render("HOT-RELOAD & DIAGNOSTICS")
+		Render(ansi.Truncate("HOT-RELOAD & DIAGNOSTICS", max(1, cols-2), "…")))
 
 	var lines []string
 	if m.statusBanner != "" {
@@ -1025,9 +1447,16 @@ func (m *Model) renderTelemetryBlock(cols, rows int) string {
 		if i < len(lines) {
 			txt = ansi.Truncate(lines[i], max(1, cols-2), "…")
 		}
-		out = append(out, rowStyle.Render(txt))
+		out = append(out, clampSingleLine(rowStyle.Render(txt)))
 	}
 	return strings.Join(out, "\n")
+}
+
+func clampSingleLine(s string) string {
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		return s[:idx] + "\x1b[0m"
+	}
+	return s
 }
 
 func formatReloadSummary(rep nebula.ReloadReport) string {

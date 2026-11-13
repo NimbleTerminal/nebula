@@ -6,6 +6,7 @@ package editor
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"strings"
 
@@ -213,19 +214,78 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 	}
 	innerW := max(1, c1-c0-1)
 	if hdrRow >= 0 && hdrRow < grid.Height() {
+		nsCol := theme.NamespaceColor(nb.Namespace)
 		hdrStyle := ntcanvas.CellStyle{
 			Foreground: toCanvasColor(theme.TextPrimary),
-			Background: toCanvasColor(theme.NamespaceColor(nb.Namespace)),
+			Background: toCanvasColor(nsCol),
 			Attributes: ntcanvas.Bold,
 		}
-		hdrText := padOrTruncate(" "+nb.Title, innerW)
+		collapseGlyph := "▾"
+		if nb.Collapsed {
+			collapseGlyph = "▸"
+		}
+		badgeReserve := 2
+		if !nb.Collapsed && innerW >= 16 {
+			if nb.ViewerActive {
+				badgeReserve += 2
+			}
+			if nb.HasParams {
+				badgeReserve += 2
+			}
+			if nb.HasOutlets {
+				badgeReserve += 2
+			}
+		}
+		hdrText := padOrTruncate(" "+nb.Title, max(1, innerW-badgeReserve)) + strings.Repeat(" ", min(innerW, badgeReserve))
 		setClippedRowText(grid, c0+1, c1-1, hdrRow, hdrText, hdrStyle)
+
+		// Right-aligned header badges.
+		bCol := c1 - 1
+		setCellIfInBounds(grid, bCol, hdrRow, collapseGlyph, hdrStyle)
+		bCol -= 2
+		if !nb.Collapsed && innerW >= 16 {
+			if nb.HasOutlets && bCol > c0+2 {
+				fg := theme.TextSecondary
+				if nb.PreviewOpen {
+					fg = rgba(16, 185, 129, 255)
+				}
+				setCellIfInBounds(grid, bCol, hdrRow, "▣", ntcanvas.CellStyle{
+					Foreground: toCanvasColor(fg),
+					Background: toCanvasColor(nsCol),
+					Attributes: ntcanvas.Bold,
+				})
+				bCol -= 2
+			}
+			if nb.HasParams && bCol > c0+2 {
+				fg := theme.TextSecondary
+				if nb.ParamsOpen {
+					fg = theme.SelectGlow
+				}
+				setCellIfInBounds(grid, bCol, hdrRow, "≡", ntcanvas.CellStyle{
+					Foreground: toCanvasColor(fg),
+					Background: toCanvasColor(nsCol),
+					Attributes: ntcanvas.Bold,
+				})
+				bCol -= 2
+			}
+			if nb.ViewerActive && bCol > c0+2 {
+				setCellIfInBounds(grid, bCol, hdrRow, "◉", ntcanvas.CellStyle{
+					Foreground: toCanvasColor(rgba(245, 158, 11, 255)),
+					Background: toCanvasColor(nsCol),
+					Attributes: ntcanvas.Bold,
+				})
+			}
+		}
 	}
 
 	if !nb.Collapsed {
+		maxPortRow := hdrRow
 		for _, in := range nb.Inlets {
 			_, pr := cam.WorldToGrid(in.Center.X, in.Center.Y)
 			pr = min(r1-1, max(hdrRow+1, pr))
+			if pr > maxPortRow {
+				maxPortRow = pr
+			}
 			sock := "○"
 			if in.Connected {
 				sock = "●"
@@ -252,6 +312,9 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 		for _, out := range nb.Outlets {
 			_, pr := cam.WorldToGrid(out.Center.X, out.Center.Y)
 			pr = min(r1-1, max(hdrRow+1, pr))
+			if pr > maxPortRow {
+				maxPortRow = pr
+			}
 			sock := "○"
 			if out.Connected {
 				sock = "●"
@@ -273,6 +336,163 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 			startCol := max(c0+2, c1-1-len(lbl))
 			setClippedRowText(grid, startCol, c1-1, pr, lbl, fillStyle)
 		}
+
+		if nb.ParamsOpen {
+			drawGridParamsDrawer(grid, nb, c0, c1, maxPortRow+1, r1-1, cam, bodyBG, theme)
+		}
+		if nb.PreviewOpen {
+			drawGridPreviewDrawer(grid, nb, c0, c1, maxPortRow+1, r1-1, cam, bodyBG, theme)
+		}
+	}
+}
+
+func drawGridParamsDrawer(grid *ntcanvas.GraphemeGrid, nb NodeBox, c0, c1, minRow, maxRow int, cam Camera, bodyBG color.NRGBA, theme Theme) {
+	if maxRow < minRow || c1-c0 < 8 {
+		return
+	}
+	innerW := c1 - c0 - 1
+	if nb.ParamsHeaderRect.W > 0 {
+		_, hr := cam.WorldToGrid(nb.ParamsHeaderRect.X, nb.ParamsHeaderRect.Y+nb.ParamsHeaderRect.H*0.5)
+		if hr >= minRow && hr <= maxRow {
+			hdr := padOrTruncate(fmt.Sprintf(" ▾ params (%d)", len(nb.ParamRows)), innerW)
+			setClippedRowText(grid, c0+1, c1-1, hr, hdr, ntcanvas.CellStyle{
+				Foreground: toCanvasColor(theme.SelectGlow),
+				Background: toCanvasColor(theme.BadgeBG),
+				Attributes: ntcanvas.Bold,
+			})
+		}
+	}
+	for _, row := range nb.ParamRows {
+		_, rr := cam.WorldToGrid(row.Bounds.X, row.Bounds.Y+row.Bounds.H*0.5)
+		if rr < minRow || rr > maxRow {
+			continue
+		}
+		ctrlStr := formatGridInlineControl(row)
+		ctrlRunes := []rune(ctrlStr)
+		lblAvail := max(2, innerW-len(ctrlRunes)-2)
+		lbl := padOrTruncate(" "+row.Label, lblAvail)
+		setClippedRowText(grid, c0+1, c1-1, rr, lbl, ntcanvas.CellStyle{
+			Foreground: toCanvasColor(theme.TextSecondary),
+			Background: toCanvasColor(bodyBG),
+		})
+		ctrlStart := max(c0+2, c1-len(ctrlRunes))
+		fg := theme.TextPrimary
+		switch row.Kind {
+		case InlineParamBool:
+			if row.BoolVal {
+				fg = rgba(16, 185, 129, 255)
+			} else {
+				fg = theme.TextMuted
+			}
+		case InlineParamEnum:
+			fg = theme.SelectGlow
+		}
+		setClippedRowText(grid, ctrlStart, c1-1, rr, ctrlStr, ntcanvas.CellStyle{
+			Foreground: toCanvasColor(fg),
+			Background: toCanvasColor(bodyBG),
+			Attributes: ntcanvas.Bold,
+		})
+	}
+}
+
+func formatGridInlineControl(row InlineParamRow) string {
+	switch row.Kind {
+	case InlineParamBool:
+		if row.BoolVal {
+			return "[ON] "
+		}
+		return "[OFF]"
+	case InlineParamEnum:
+		return "◂" + truncateASCII(row.DisplayValue, 8) + "▸"
+	case InlineParamFloat, InlineParamInt:
+		const barW = 4
+		filled := min(barW, max(0, int(math.Round(clampFloat(row.Fraction, 0, 1)*barW))))
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", barW-filled)
+		return fmt.Sprintf("-%s+ %s", bar, truncateASCII(row.DisplayValue, 5))
+	default:
+		return "[" + truncateASCII(row.DisplayValue, 8) + "]"
+	}
+}
+
+func drawGridPreviewDrawer(grid *ntcanvas.GraphemeGrid, nb NodeBox, c0, c1, minRow, maxRow int, cam Camera, bodyBG color.NRGBA, theme Theme) {
+	if maxRow < minRow || c1-c0 < 8 {
+		return
+	}
+	innerW := c1 - c0 - 1
+	if nb.PreviewHeaderRect.W > 0 {
+		_, hr := cam.WorldToGrid(nb.PreviewHeaderRect.X, nb.PreviewHeaderRect.Y+nb.PreviewHeaderRect.H*0.5)
+		if hr >= minRow && hr <= maxRow {
+			title := " ▾ preview"
+			if nb.Preview != nil && nb.Preview.Outlet != "" {
+				title += "·" + nb.Preview.Outlet
+			}
+			setClippedRowText(grid, c0+1, c1-1, hr, padOrTruncate(title, innerW), ntcanvas.CellStyle{
+				Foreground: toCanvasColor(rgba(110, 231, 183, 255)),
+				Background: toCanvasColor(theme.BadgeBG),
+				Attributes: ntcanvas.Bold,
+			})
+		}
+	}
+	if nb.PreviewContentRect.W <= 0 || nb.PreviewContentRect.H <= 0 {
+		return
+	}
+	_, pr0 := cam.WorldToGrid(nb.PreviewContentRect.X, nb.PreviewContentRect.Y)
+	_, pr1 := cam.WorldToGrid(nb.PreviewContentRect.X, nb.PreviewContentRect.Y+nb.PreviewContentRect.H)
+	pr0 = max(minRow, pr0)
+	pr1 = min(maxRow, pr1)
+	if pr1 < pr0 {
+		return
+	}
+	pc0 := c0 + 2
+	pc1 := c1 - 2
+	if pc1 < pc0 {
+		return
+	}
+
+	switch {
+	case nb.Preview != nil && nb.Preview.Image != nil && !nb.Preview.Image.Bounds().Empty():
+		src := nb.Preview.Image
+		sb := src.Bounds()
+		sw, sh := sb.Dx(), sb.Dy()
+		colsAvail := pc1 - pc0 + 1
+		subRowsAvail := (pr1 - pr0 + 1) * 2
+		for r := pr0; r <= pr1; r++ {
+			subY0 := (r - pr0) * 2
+			subY1 := subY0 + 1
+			sy0 := sb.Min.Y + min(sh-1, max(0, (subY0*sh)/max(1, subRowsAvail)))
+			sy1 := sb.Min.Y + min(sh-1, max(0, (subY1*sh)/max(1, subRowsAvail)))
+			for c := pc0; c <= pc1; c++ {
+				sx := sb.Min.X + min(sw-1, max(0, ((c-pc0)*sw)/max(1, colsAvail)))
+				top := src.RGBAAt(sx, sy0)
+				bot := src.RGBAAt(sx, sy1)
+				setCellIfInBounds(grid, c, r, "▄", ntcanvas.CellStyle{
+					Background: toCanvasColor(rgba(top.R, top.G, top.B, 255)),
+					Foreground: toCanvasColor(rgba(bot.R, bot.G, bot.B, 255)),
+				})
+			}
+		}
+
+	case nb.Preview != nil && len(nb.Preview.Lines) > 0:
+		for i := 0; i <= pr1-pr0 && i < len(nb.Preview.Lines); i++ {
+			col := theme.TextSecondary
+			if i == 0 {
+				col = theme.TextPrimary
+			}
+			setClippedRowText(grid, pc0, pc1, pr0+i, padOrTruncate(nb.Preview.Lines[i], pc1-pc0+1), ntcanvas.CellStyle{
+				Foreground: toCanvasColor(col),
+				Background: toCanvasColor(theme.CanvasBG),
+			})
+		}
+
+	default:
+		msg := "(waiting...)"
+		if nb.Preview != nil && nb.Preview.Summary != "" {
+			msg = nb.Preview.Summary
+		}
+		setClippedRowText(grid, pc0, pc1, pr0, padOrTruncate(msg, pc1-pc0+1), ntcanvas.CellStyle{
+			Foreground: toCanvasColor(theme.TextMuted),
+			Background: toCanvasColor(bodyBG),
+		})
 	}
 }
 

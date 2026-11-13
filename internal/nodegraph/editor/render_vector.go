@@ -587,6 +587,20 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	subPx := max(8, int(math.Round(11.0*cam.Zoom)))
 	leftPad := max(4.0, 8.0*cam.Zoom)
 	rightToggleReserve := max(10.0, 18.0*cam.Zoom)
+	if !nb.Collapsed {
+		leftMostBadgeX := nb.Bounds.X + nb.Bounds.W
+		for _, brk := range []Rect{nb.CollapseBadgeRect, nb.PreviewBadgeRect, nb.ParamsBadgeRect, nb.ViewerBadgeRect} {
+			if brk.W > 0 && brk.X < leftMostBadgeX {
+				leftMostBadgeX = brk.X
+			}
+		}
+		if leftMostBadgeX < nb.Bounds.X+nb.Bounds.W {
+			badgeScreenX := cam.WorldToScreen(leftMostBadgeX-3, nb.Bounds.Y).X
+			if res := br.X - badgeScreenX; res > rightToggleReserve {
+				rightToggleReserve = res
+			}
+		}
+	}
 	if br.X-tl.X < 42 {
 		rightToggleReserve = 3.0
 	}
@@ -601,11 +615,14 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 		drawClippedText(dst, hdrClip, int(math.Round(tl.X+leftPad)), int(math.Round(tl.Y+hdrH*0.88)), nb.Subtitle, max(8, subPx-1), false, rgba(226, 232, 240, 215))
 	}
 	if br.X-tl.X >= 42 {
+		if !nb.Collapsed && cam.Zoom >= 0.48 && br.X-tl.X >= 84 {
+			drawVectorHeaderBadges(filler, dasher, nb, cam, theme)
+		}
 		collapseGlyph := "▾"
 		if nb.Collapsed {
 			collapseGlyph = "▸"
 		}
-		toggleClip := rectClip(imgB, br.X-rightToggleReserve, tl.Y+1, br.X-2, tl.Y+hdrH)
+		toggleClip := rectClip(imgB, br.X-max(12.0, 20.0*cam.Zoom), tl.Y+1, br.X-2, tl.Y+hdrH)
 		drawClippedText(dst, toggleClip, int(math.Round(br.X-max(9.0, 15.0*cam.Zoom))), int(math.Round(tl.Y+hdrH*0.70)), collapseGlyph, titlePx, true, theme.TextPrimary)
 	}
 
@@ -631,7 +648,7 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 			drawClippedText(dst, rowClip, tx, int(math.Round(sp.Y+portBaseOffY)), out.Name, subPx, false, theme.TextSecondary)
 		}
 
-		// Summary pills (capabilities + top params).
+		// Summary pills & inline drawers (capabilities, collapsible parameters, live preview).
 		if cam.Zoom >= 0.42 {
 			extraY := tl.Y + hdrH + float64(max(1, portRows))*PortRowHeight*cam.Zoom + 3*cam.Zoom
 			pillH := max(10.0, SummaryRowHeight*0.86*cam.Zoom)
@@ -640,9 +657,16 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, badgeText, max(8, subPx-1), theme)
 				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
 			}
-			for i := 0; i < min(2, len(nb.ParamSummary)); i++ {
-				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, nb.ParamSummary[i], max(8, subPx-1), theme)
-				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
+			if nb.ParamsOpen {
+				drawVectorParamsDrawer(dst, filler, dasher, nb, cam, max(8, subPx-1), theme)
+			} else {
+				for i := 0; i < min(2, len(nb.ParamSummary)); i++ {
+					drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, nb.ParamSummary[i], max(8, subPx-1), theme)
+					extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
+				}
+			}
+			if nb.PreviewOpen {
+				drawVectorPreviewDrawer(dst, filler, dasher, nb, cam, max(8, subPx-1), theme)
 			}
 		}
 	}
@@ -653,6 +677,423 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	}
 	for _, p := range nb.Outlets {
 		drawPortSocket(filler, dasher, p, cam, theme)
+	}
+}
+
+func drawVectorHeaderBadges(filler *rasterx.Filler, dasher *rasterx.Dasher, nb NodeBox, cam Camera, theme Theme) {
+	// 1. Viewer Tap badge (eye / lens dot).
+	if nb.ViewerBadgeRect.W > 0 {
+		b0 := cam.WorldToScreen(nb.ViewerBadgeRect.X, nb.ViewerBadgeRect.Y)
+		b1 := cam.WorldToScreen(nb.ViewerBadgeRect.X+nb.ViewerBadgeRect.W, nb.ViewerBadgeRect.Y+nb.ViewerBadgeRect.H)
+		r := max(2.5, 4.0*cam.Zoom)
+		bgCol := rgba(15, 23, 42, 105)
+		fgCol := rgba(226, 232, 240, 185)
+		if nb.ViewerActive {
+			bgCol = rgba(245, 158, 11, 235)
+			fgCol = rgba(15, 23, 42, 255)
+		}
+		filler.SetColor(bgCol)
+		rasterx.AddRoundRect(b0.X, b0.Y, b1.X, b1.Y, r, r, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		cx := (b0.X + b1.X) * 0.5
+		cy := (b0.Y + b1.Y) * 0.5
+		rad := min(b1.X-b0.X, b1.Y-b0.Y) * 0.28
+		dasher.SetColor(fgCol)
+		dasher.SetStroke(fixedFloat(max(1.1, 1.3*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+		rasterx.AddCircle(cx, cy, rad, dasher)
+		dasher.Draw()
+		dasher.Clear()
+
+		filler.SetColor(fgCol)
+		rasterx.AddCircle(cx, cy, max(1.1, rad*0.42), filler)
+		filler.Draw()
+		filler.Clear()
+		_ = theme
+	}
+
+	// 2. Inline Params drawer badge (3 horizontal slider tracks + knobs).
+	if nb.ParamsBadgeRect.W > 0 {
+		b0 := cam.WorldToScreen(nb.ParamsBadgeRect.X, nb.ParamsBadgeRect.Y)
+		b1 := cam.WorldToScreen(nb.ParamsBadgeRect.X+nb.ParamsBadgeRect.W, nb.ParamsBadgeRect.Y+nb.ParamsBadgeRect.H)
+		r := max(2.5, 4.0*cam.Zoom)
+		bgCol := rgba(15, 23, 42, 105)
+		fgCol := rgba(226, 232, 240, 195)
+		if nb.ParamsOpen {
+			bgCol = rgba(14, 165, 233, 235)
+			fgCol = rgba(248, 250, 252, 255)
+		}
+		filler.SetColor(bgCol)
+		rasterx.AddRoundRect(b0.X, b0.Y, b1.X, b1.Y, r, r, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		padX := (b1.X - b0.X) * 0.22
+		knobFracs := [3]float64{0.32, 0.72, 0.45}
+		for i := 0; i < 3; i++ {
+			ly := b0.Y + (b1.Y-b0.Y)*(0.28+float64(i)*0.22)
+			dasher.SetColor(fgCol)
+			dasher.SetStroke(fixedFloat(max(1.0, 1.2*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+			dasher.Start(rasterx.ToFixedP(b0.X+padX, ly))
+			dasher.Line(rasterx.ToFixedP(b1.X-padX, ly))
+			dasher.Stop(false)
+			dasher.Draw()
+			dasher.Clear()
+
+			kx := b0.X + padX + (b1.X-b0.X-2*padX)*knobFracs[i]
+			filler.SetColor(fgCol)
+			rasterx.AddCircle(kx, ly, max(1.1, 1.5*cam.Zoom), filler)
+			filler.Draw()
+			filler.Clear()
+		}
+	}
+
+	// 3. On-Card Preview drawer badge (mini monitor frame).
+	if nb.PreviewBadgeRect.W > 0 {
+		b0 := cam.WorldToScreen(nb.PreviewBadgeRect.X, nb.PreviewBadgeRect.Y)
+		b1 := cam.WorldToScreen(nb.PreviewBadgeRect.X+nb.PreviewBadgeRect.W, nb.PreviewBadgeRect.Y+nb.PreviewBadgeRect.H)
+		r := max(2.5, 4.0*cam.Zoom)
+		bgCol := rgba(15, 23, 42, 105)
+		fgCol := rgba(226, 232, 240, 195)
+		if nb.PreviewOpen {
+			bgCol = rgba(16, 185, 129, 235)
+			fgCol = rgba(248, 250, 252, 255)
+		}
+		filler.SetColor(bgCol)
+		rasterx.AddRoundRect(b0.X, b0.Y, b1.X, b1.Y, r, r, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		padX := (b1.X - b0.X) * 0.21
+		padY := (b1.Y - b0.Y) * 0.25
+		dasher.SetColor(fgCol)
+		dasher.SetStroke(fixedFloat(max(1.0, 1.25*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+		rasterx.AddRoundRect(b0.X+padX, b0.Y+padY, b1.X-padX, b1.Y-padY, max(1.0, 1.8*cam.Zoom), max(1.0, 1.8*cam.Zoom), 0, rasterx.RoundGap, dasher)
+		dasher.Draw()
+		dasher.Clear()
+
+		filler.SetColor(fgCol)
+		rasterx.AddCircle(b0.X+padX+(b1.X-b0.X-2*padX)*0.35, b0.Y+padY+(b1.Y-b0.Y-2*padY)*0.42, max(1.0, 1.3*cam.Zoom), filler)
+		filler.Draw()
+		filler.Clear()
+	}
+}
+
+func drawVectorParamsDrawer(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Dasher, nb NodeBox, cam Camera, fontPx int, theme Theme) {
+	imgB := dst.Bounds()
+	if nb.ParamsHeaderRect.W > 0 {
+		h0 := cam.WorldToScreen(nb.ParamsHeaderRect.X, nb.ParamsHeaderRect.Y)
+		h1 := cam.WorldToScreen(nb.ParamsHeaderRect.X+nb.ParamsHeaderRect.W, nb.ParamsHeaderRect.Y+nb.ParamsHeaderRect.H)
+		r := max(2.5, 4.0*cam.Zoom)
+		filler.SetColor(rgba(15, 23, 42, 200))
+		rasterx.AddRoundRect(h0.X, h0.Y, h1.X, h1.Y, r, r, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		hdrFont := max(8, fontPx-1)
+		clip := rectClip(imgB, h0.X+3, h0.Y, h1.X-3, h1.Y)
+		title := fmt.Sprintf("▾ PARAMETERS (%d)", len(nb.ParamRows))
+		drawClippedText(dst, clip, int(math.Round(h0.X+5*cam.Zoom)), int(math.Round(h0.Y+(h1.Y-h0.Y)*0.74)), title, hdrFont, true, rgba(125, 211, 252, 235))
+	}
+
+	for _, row := range nb.ParamRows {
+		r0 := cam.WorldToScreen(row.Bounds.X, row.Bounds.Y)
+		r1 := cam.WorldToScreen(row.Bounds.X+row.Bounds.W, row.Bounds.Y+row.Bounds.H)
+		c0 := cam.WorldToScreen(row.ControlRect.X, row.ControlRect.Y)
+		c1 := cam.WorldToScreen(row.ControlRect.X+row.ControlRect.W, row.ControlRect.Y+row.ControlRect.H)
+		if c1.X-c0.X < 18 || c1.Y-c0.Y < 6 {
+			continue
+		}
+
+		// Left parameter label.
+		lblClip := rectClip(imgB, r0.X+2, r0.Y, c0.X-3, r1.Y)
+		drawClippedText(dst, lblClip, int(math.Round(r0.X+4*cam.Zoom)), int(math.Round(r0.Y+(r1.Y-r0.Y)*0.72)), row.Label, fontPx, false, theme.TextSecondary)
+
+		cr := min(4.0, (c1.Y-c0.Y)*0.32)
+		valFont := max(8, fontPx-1)
+
+		switch row.Kind {
+		case InlineParamFloat, InlineParamInt:
+			d0 := cam.WorldToScreen(row.DecRect.X, row.DecRect.Y)
+			d1 := cam.WorldToScreen(row.DecRect.X+row.DecRect.W, row.DecRect.Y+row.DecRect.H)
+			i0 := cam.WorldToScreen(row.IncRect.X, row.IncRect.Y)
+			i1 := cam.WorldToScreen(row.IncRect.X+row.IncRect.W, row.IncRect.Y+row.IncRect.H)
+			t0 := cam.WorldToScreen(row.TrackRect.X, row.TrackRect.Y)
+			t1 := cam.WorldToScreen(row.TrackRect.X+row.TrackRect.W, row.TrackRect.Y+row.TrackRect.H)
+
+			// Step buttons [-] and [+].
+			filler.SetColor(rgba(30, 41, 59, 235))
+			rasterx.AddRoundRect(d0.X, d0.Y, d1.X, d1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+			rasterx.AddRoundRect(i0.X, i0.Y, i1.X, i1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+
+			dClip := rectClip(imgB, d0.X, d0.Y, d1.X, d1.Y)
+			iClip := rectClip(imgB, i0.X, i0.Y, i1.X, i1.Y)
+			mw := measureTextWidth("-", valFont, true)
+			pw := measureTextWidth("+", valFont, true)
+			drawClippedText(dst, dClip, int(math.Round((d0.X+d1.X)*0.5))-mw/2, int(math.Round(d0.Y+(d1.Y-d0.Y)*0.74)), "-", valFont, true, theme.TextSecondary)
+			drawClippedText(dst, iClip, int(math.Round((i0.X+i1.X)*0.5))-pw/2, int(math.Round(i0.Y+(i1.Y-i0.Y)*0.74)), "+", valFont, true, theme.TextSecondary)
+
+			// Slider trough + filled progress + thumb + centered value readout.
+			filler.SetColor(rgba(15, 23, 42, 240))
+			rasterx.AddRoundRect(t0.X, t0.Y, t1.X, t1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+
+			frac := clampFloat(row.Fraction, 0, 1)
+			fillW := (t1.X - t0.X) * frac
+			if fillW > 1.5 {
+				filler.SetColor(rgba(14, 165, 233, 155))
+				rasterx.AddRoundRect(t0.X, t0.Y, t0.X+fillW, t1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+				filler.Draw()
+				filler.Clear()
+			}
+
+			dasher.SetColor(rgba(51, 65, 85, 210))
+			dasher.SetStroke(fixedFloat(max(0.9, 1.0*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+			rasterx.AddRoundRect(t0.X, t0.Y, t1.X, t1.Y, cr, cr, 0, rasterx.RoundGap, dasher)
+			dasher.Draw()
+			dasher.Clear()
+
+			knobX := clampFloat(t0.X+fillW, t0.X+2.5, t1.X-2.5)
+			filler.SetColor(rgba(186, 230, 253, 230))
+			rasterx.AddCircle(knobX, (t0.Y+t1.Y)*0.5, max(2.2, (t1.Y-t0.Y)*0.24), filler)
+			filler.Draw()
+			filler.Clear()
+
+			tClip := rectClip(imgB, t0.X+2, t0.Y, t1.X-2, t1.Y)
+			vw := measureTextWidth(row.DisplayValue, valFont, true)
+			vx := max(int(t0.X+3), int(math.Round((t0.X+t1.X)*0.5))-vw/2)
+			drawClippedText(dst, tClip, vx, int(math.Round(t0.Y+(t1.Y-t0.Y)*0.75)), row.DisplayValue, valFont, true, theme.TextPrimary)
+
+		case InlineParamEnum:
+			filler.SetColor(rgba(15, 23, 42, 240))
+			rasterx.AddRoundRect(c0.X, c0.Y, c1.X, c1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+
+			dasher.SetColor(rgba(56, 189, 248, 155))
+			dasher.SetStroke(fixedFloat(max(0.9, 1.0*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+			rasterx.AddRoundRect(c0.X, c0.Y, c1.X, c1.Y, cr, cr, 0, rasterx.RoundGap, dasher)
+			dasher.Draw()
+			dasher.Clear()
+
+			d0 := cam.WorldToScreen(row.DecRect.X, row.DecRect.Y)
+			d1 := cam.WorldToScreen(row.DecRect.X+row.DecRect.W, row.DecRect.Y+row.DecRect.H)
+			i0 := cam.WorldToScreen(row.IncRect.X, row.IncRect.Y)
+			i1 := cam.WorldToScreen(row.IncRect.X+row.IncRect.W, row.IncRect.Y+row.IncRect.H)
+			t0 := cam.WorldToScreen(row.TrackRect.X, row.TrackRect.Y)
+			t1 := cam.WorldToScreen(row.TrackRect.X+row.TrackRect.W, row.TrackRect.Y+row.TrackRect.H)
+
+			baseY := int(math.Round(c0.Y + (c1.Y-c0.Y)*0.75))
+			drawClippedText(dst, rectClip(imgB, d0.X, d0.Y, d1.X, d1.Y), int(math.Round(d0.X+2*cam.Zoom)), baseY, "◂", valFont, true, theme.TextSecondary)
+			drawClippedText(dst, rectClip(imgB, i0.X, i0.Y, i1.X, i1.Y), int(math.Round(i0.X+2*cam.Zoom)), baseY, "▸", valFont, true, theme.TextSecondary)
+
+			tClip := rectClip(imgB, t0.X+1, t0.Y, t1.X-1, t1.Y)
+			vw := measureTextWidth(row.DisplayValue, valFont, false)
+			vx := max(int(t0.X+2), int(math.Round((t0.X+t1.X)*0.5))-vw/2)
+			drawClippedText(dst, tClip, vx, baseY, row.DisplayValue, valFont, false, rgba(125, 211, 252, 255))
+
+		case InlineParamBool:
+			pillCol := rgba(30, 41, 59, 240)
+			txtCol := theme.TextMuted
+			if row.BoolVal {
+				pillCol = rgba(16, 185, 129, 210)
+				txtCol = rgba(248, 250, 252, 255)
+			}
+			pr := (c1.Y - c0.Y) * 0.46
+			filler.SetColor(pillCol)
+			rasterx.AddRoundRect(c0.X, c0.Y, c1.X, c1.Y, pr, pr, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+
+			knobR := max(2.5, (c1.Y-c0.Y)*0.33)
+			knobX := c0.X + knobR + 3*cam.Zoom
+			if row.BoolVal {
+				knobX = c1.X - knobR - 3*cam.Zoom
+			}
+			filler.SetColor(rgba(248, 250, 252, 245))
+			rasterx.AddCircle(knobX, (c0.Y+c1.Y)*0.5, knobR, filler)
+			filler.Draw()
+			filler.Clear()
+
+			cClip := rectClip(imgB, c0.X+4, c0.Y, c1.X-4, c1.Y)
+			vw := measureTextWidth(row.DisplayValue, valFont, true)
+			vx := int(math.Round((c0.X+c1.X)*0.5)) - vw/2
+			drawClippedText(dst, cClip, vx, int(math.Round(c0.Y+(c1.Y-c0.Y)*0.75)), row.DisplayValue, valFont, true, txtCol)
+
+		default:
+			filler.SetColor(rgba(15, 23, 42, 235))
+			rasterx.AddRoundRect(c0.X, c0.Y, c1.X, c1.Y, cr, cr, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+
+			dasher.SetColor(rgba(51, 65, 85, 195))
+			dasher.SetStroke(fixedFloat(max(0.9, 1.0*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+			rasterx.AddRoundRect(c0.X, c0.Y, c1.X, c1.Y, cr, cr, 0, rasterx.RoundGap, dasher)
+			dasher.Draw()
+			dasher.Clear()
+
+			cClip := rectClip(imgB, c0.X+4, c0.Y, c1.X-4, c1.Y)
+			drawClippedText(dst, cClip, int(math.Round(c0.X+5*cam.Zoom)), int(math.Round(c0.Y+(c1.Y-c0.Y)*0.75)), row.DisplayValue, valFont, false, theme.TextPrimary)
+		}
+	}
+}
+
+func drawVectorPreviewDrawer(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Dasher, nb NodeBox, cam Camera, fontPx int, theme Theme) {
+	imgB := dst.Bounds()
+	if nb.PreviewHeaderRect.W > 0 {
+		h0 := cam.WorldToScreen(nb.PreviewHeaderRect.X, nb.PreviewHeaderRect.Y)
+		h1 := cam.WorldToScreen(nb.PreviewHeaderRect.X+nb.PreviewHeaderRect.W, nb.PreviewHeaderRect.Y+nb.PreviewHeaderRect.H)
+		r := max(2.5, 4.0*cam.Zoom)
+		filler.SetColor(rgba(15, 23, 42, 200))
+		rasterx.AddRoundRect(h0.X, h0.Y, h1.X, h1.Y, r, r, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		hdrFont := max(8, fontPx-1)
+		title := "▾ PREVIEW"
+		if nb.Preview != nil && nb.Preview.Outlet != "" {
+			title += " · " + nb.Preview.Outlet
+		}
+		clip := rectClip(imgB, h0.X+3, h0.Y, h1.X-14, h1.Y)
+		drawClippedText(dst, clip, int(math.Round(h0.X+5*cam.Zoom)), int(math.Round(h0.Y+(h1.Y-h0.Y)*0.74)), title, hdrFont, true, rgba(110, 231, 183, 235))
+
+		if nb.Preview != nil && nb.Preview.Active {
+			filler.SetColor(rgba(16, 185, 129, 245))
+			rasterx.AddCircle(h1.X-7*cam.Zoom, (h0.Y+h1.Y)*0.5, max(2.0, 3.0*cam.Zoom), filler)
+			filler.Draw()
+			filler.Clear()
+		}
+	}
+
+	if nb.PreviewContentRect.W <= 0 || nb.PreviewContentRect.H <= 0 {
+		return
+	}
+	p0 := cam.WorldToScreen(nb.PreviewContentRect.X, nb.PreviewContentRect.Y)
+	p1 := cam.WorldToScreen(nb.PreviewContentRect.X+nb.PreviewContentRect.W, nb.PreviewContentRect.Y+nb.PreviewContentRect.H)
+	if p1.X-p0.X < 16 || p1.Y-p0.Y < 12 {
+		return
+	}
+	r := max(3.0, 5.0*cam.Zoom)
+
+	filler.SetColor(rgba(2, 6, 23, 248))
+	rasterx.AddRoundRect(p0.X, p0.Y, p1.X, p1.Y, r, r, 0, rasterx.RoundGap, filler)
+	filler.Draw()
+	filler.Clear()
+
+	pad := max(2.0, 3.0*cam.Zoom)
+	innerX0, innerY0 := p0.X+pad, p0.Y+pad
+	innerX1, innerY1 := p1.X-pad, p1.Y-pad
+
+	switch {
+	case nb.Preview != nil && nb.Preview.Image != nil && !nb.Preview.Image.Bounds().Empty():
+		blitPreviewRGBA(dst, nb.Preview.Image, innerX0, innerY0, innerX1, innerY1)
+		if nb.Preview.Summary != "" && innerY1-innerY0 >= 34 {
+			capFont := max(8, fontPx-2)
+			tw := measureTextWidth(nb.Preview.Summary, capFont, false)
+			cw := min(innerX1-innerX0-4, float64(tw)+10)
+			ch := max(11.0, float64(capFont)+4)
+			cx0 := innerX1 - cw - 2
+			cy0 := innerY1 - ch - 2
+			filler.SetColor(rgba(2, 6, 23, 195))
+			rasterx.AddRoundRect(cx0, cy0, cx0+cw, cy0+ch, 3, 3, 0, rasterx.RoundGap, filler)
+			filler.Draw()
+			filler.Clear()
+			cClip := rectClip(imgB, cx0+2, cy0, cx0+cw-2, cy0+ch)
+			drawClippedText(dst, cClip, int(math.Round(cx0+5)), int(math.Round(cy0+ch*0.76)), nb.Preview.Summary, capFont, false, rgba(226, 232, 240, 230))
+		}
+
+	case nb.Preview != nil && len(nb.Preview.Lines) > 0:
+		lineFont := max(8, fontPx-2)
+		lineStep := max(10.0, float64(lineFont)+3.0)
+		clip := rectClip(imgB, innerX0+2, innerY0+1, innerX1-2, innerY1-1)
+		curY := innerY0 + lineStep*0.86
+		for idx, ln := range nb.Preview.Lines {
+			if curY > innerY1-1 {
+				break
+			}
+			col := theme.TextSecondary
+			if idx == 0 {
+				col = theme.TextPrimary
+			}
+			drawClippedText(dst, clip, int(math.Round(innerX0+4)), int(math.Round(curY)), ln, lineFont, idx == 0, col)
+			curY += lineStep
+		}
+
+	case nb.Preview != nil && nb.Preview.Summary != "":
+		clip := rectClip(imgB, innerX0+2, innerY0+1, innerX1-2, innerY1-1)
+		drawClippedText(dst, clip, int(math.Round(innerX0+4)), int(math.Round((innerY0+innerY1)*0.55)), nb.Preview.Summary, max(8, fontPx-1), false, theme.TextSecondary)
+
+	default:
+		clip := rectClip(imgB, innerX0+2, innerY0+1, innerX1-2, innerY1-1)
+		msg := "Waiting for emission..."
+		mw := measureTextWidth(msg, max(8, fontPx-1), false)
+		mx := max(int(innerX0+4), int(math.Round((innerX0+innerX1)*0.5))-mw/2)
+		drawClippedText(dst, clip, mx, int(math.Round((innerY0+innerY1)*0.55)), msg, max(8, fontPx-1), false, theme.TextMuted)
+	}
+
+	borderCol := rgba(51, 65, 85, 215)
+	if nb.ViewerActive {
+		borderCol = rgba(245, 158, 11, 225)
+	}
+	dasher.SetColor(borderCol)
+	dasher.SetStroke(fixedFloat(max(1.0, 1.2*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+	rasterx.AddRoundRect(p0.X, p0.Y, p1.X, p1.Y, r, r, 0, rasterx.RoundGap, dasher)
+	dasher.Draw()
+	dasher.Clear()
+}
+
+func blitPreviewRGBA(dst, src *image.RGBA, x0, y0, x1, y1 float64) {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	availW := x1 - x0
+	availH := y1 - y0
+	if sw <= 0 || sh <= 0 || availW < 2 || availH < 2 {
+		return
+	}
+	scale := min(availW/float64(sw), availH/float64(sh))
+	dw := max(1.0, float64(sw)*scale)
+	dh := max(1.0, float64(sh)*scale)
+	ox := x0 + (availW-dw)*0.5
+	oy := y0 + (availH-dh)*0.5
+
+	ix0 := int(math.Round(ox))
+	iy0 := int(math.Round(oy))
+	ix1 := max(ix0+1, int(math.Round(ox+dw)))
+	iy1 := max(iy0+1, int(math.Round(oy+dh)))
+
+	clip := image.Rect(ix0, iy0, ix1, iy1).Intersect(dst.Bounds())
+	if clip.Empty() {
+		return
+	}
+	invW := float64(sw) / float64(ix1-ix0)
+	invH := float64(sh) / float64(iy1-iy0)
+
+	for dy := clip.Min.Y; dy < clip.Max.Y; dy++ {
+		sy := sb.Min.Y + min(sh-1, max(0, int((float64(dy-iy0)+0.5)*invH)))
+		sRow := (sy - sb.Min.Y) * src.Stride
+		dRow := (dy - dst.Rect.Min.Y) * dst.Stride
+		for dx := clip.Min.X; dx < clip.Max.X; dx++ {
+			sx := sb.Min.X + min(sw-1, max(0, int((float64(dx-ix0)+0.5)*invW)))
+			si := sRow + (sx-sb.Min.X)*4
+			di := dRow + (dx-dst.Rect.Min.X)*4
+			sa := src.Pix[si+3]
+			if sa == 255 {
+				dst.Pix[di+0] = src.Pix[si+0]
+				dst.Pix[di+1] = src.Pix[si+1]
+				dst.Pix[di+2] = src.Pix[si+2]
+				dst.Pix[di+3] = 255
+			} else if sa > 0 {
+				invA := uint32(255 - sa)
+				dst.Pix[di+0] = uint8(min(255, uint32(src.Pix[si+0])+(uint32(dst.Pix[di+0])*invA)/255))
+				dst.Pix[di+1] = uint8(min(255, uint32(src.Pix[si+1])+(uint32(dst.Pix[di+1])*invA)/255))
+				dst.Pix[di+2] = uint8(min(255, uint32(src.Pix[si+2])+(uint32(dst.Pix[di+2])*invA)/255))
+				dst.Pix[di+3] = 255
+			}
+		}
 	}
 }
 

@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video
+  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -120,6 +120,7 @@ tasks:
       - go build -mod=readonly -o bin/m9-browser{{.EXE}} ./examples/m9-browser
       - go build -mod=readonly -o bin/m10-charts{{.EXE}} ./examples/m10-charts
       - go build -mod=readonly -o bin/m11-gpu-video{{.EXE}} ./examples/m11-gpu-video
+      - go build -mod=readonly -o bin/m12-inspector-tap{{.EXE}} ./examples/m12-inspector-tap
 
   test:
     desc: Run the test suite under the race detector
@@ -146,7 +147,7 @@ tasks:
       GOOS: js
       GOARCH: wasm
     cmds:
-      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video'
+      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap'
 
   build-wasm:
     desc: Build the browser Nebula Studio WebAssembly binary
@@ -274,7 +275,13 @@ tasks:
     cmds:
       - go run ./examples/m11-gpu-video
 
+  example-m12:
+    desc: Run the Milestone 12 inline parameter drawers, ntimgui dock, and intermediate outlet tap walkthrough
+    cmds:
+      - go run ./examples/m12-inspector-tap
+
   studio:
     desc: Launch the interactive Split-Pane Nebula Studio TUI
+    interactive: true
     cmds:
       - go run ./examples/m6-editor {{.CLI_ARGS}}

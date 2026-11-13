@@ -6,8 +6,8 @@ Nebula lets humans and LLMs wire data sources, native Go / WebAssembly transform
 
 ## Architecture Layers
 
-1. **`internal/nodegraph` (`ntnodegraph`), `internal/nodegraph/editor`, & `internal/nodegraph/ngmcp`** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, headless editing API, interactive Bubble Tea v2 visual node editor (`RenderVector` Kitty/half-block canvas + `RenderGrid` `ntcanvas.GraphemeGrid` mode), and zero-dependency Model Context Protocol (`MCP`) authoring core (`list`, `read`, `validate`, `edit`). Contains zero scheduling, timing, or host I/O logic.
-2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go, sandboxed WASI WebAssembly (`Extism` / `wazero` on native targets and `JSNodeHost` / `globalThis.WebAssembly` on `js/wasm` behind `NodeHost`), and WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` with deterministic CPU fallback and zero-churn texture pooling) nodes under a fail-closed capability model (`net:<host>`, `fs:<path>`, `gpu`), with multi-backend video ingestion (`source/video@1`), 14-preset WGSL cinema filter boxes (`gpu/filter@1`), first-class columnar `nebula.Table` dataflow (`transform/table@1`, `transform/aggregate@1`, WASM `TagTable` wire ABI), Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, zero-readback GPU `texture<rgba8>` chains, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `--mcp-listen`, and client-side browser Studio via `booba` + `ntwebterm`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntcharts` / `ntpicture` / `nt3d` / `surface/video@1` surface rendering.
+1. **`internal/nodegraph` (`ntnodegraph`), `internal/nodegraph/editor`, & `internal/nodegraph/ngmcp`** — Pure-Go, MIT-licensed declarative graph specification (YAML & JSON + Draft 2020-12 JSON Schema), static port type system and conservative coercion rules, node-type registry, backend-aware validator, structural diff engine, headless editing API, interactive Bubble Tea v2 visual node editor (`RenderVector` Kitty/half-block canvas + `RenderGrid` `ntcanvas.GraphemeGrid` mode with collapsible inline parameter sliders/cyclers/toggles and live on-card output preview drawers), and zero-dependency Model Context Protocol (`MCP`) authoring core (`list`, `read`, `validate`, `edit`). Contains zero scheduling, timing, or host I/O logic.
+2. **`nebula`, `nodes`, `studio`, & `mcp`** — Push-based, frame-synchronous runtime resolving `ntnodegraph` specs against native Go, sandboxed WASI WebAssembly (`Extism` / `wazero` on native targets and `JSNodeHost` / `globalThis.WebAssembly` on `js/wasm` behind `NodeHost`), and WebGPU (`ntgpuimage` / `nt3d` / `gogpu/wgpu` with deterministic CPU fallback and zero-churn texture pooling) nodes under a fail-closed capability model (`net:<host>`, `fs:<path>`, `gpu`), with multi-backend video ingestion (`source/video@1`), 14-preset WGSL cinema filter boxes (`gpu/filter@1`), first-class columnar `nebula.Table` dataflow (`transform/table@1`, `transform/aggregate@1`, WASM `TagTable` wire ABI), Max/MSP hot/cold inlets, `signal`/`frame`/`event` edges, zero-readback GPU `texture<rgba8>` chains, non-intrusive intermediate `Engine.SetTap` outlet probing & cached replay, live hot-reload rewiring (`Engine.Reload`, `Engine.ApplyEdits`, `nebula run --watch`), Split-Pane Nebula Studio (`nebula edit`, `ntimgui` docked parameter inspector with node pinning, Follow-Selection Viewer tapping, A/B split-screen comparison, `--mcp-listen`, and client-side browser Studio via `booba` + `ntwebterm`), full MCP runtime & co-editing server (`nebula mcp`, adding `run` and live Studio `--connect`), and `nthtml` / `ntcharts` / `ntpicture` / `nt3d` / `surface/video@1` surface rendering.
 
 ## Quick Start
 
@@ -17,7 +17,7 @@ Requires Go 1.26.8+ (`go.mod` pins `toolchain go1.27.4` for builds and `govulnch
 # Build library, bin/nebula CLI, and examples
 task build
 
-# Run the Milestone 1–11 examples (or launch interactive Nebula Studio via task studio)
+# Run the Milestone 1–12 examples (or launch interactive Nebula Studio via task studio)
 task example-m1
 task example-m2
 task example-m3
@@ -29,6 +29,7 @@ task example-m8
 task example-m9
 task example-m10
 task example-m11
+task example-m12
 task studio
 
 # Build, smoke-test, and serve client-side Browser Nebula Studio (booba + ntwebterm + nested WASI)
@@ -101,6 +102,7 @@ edges:
 - [x] **Milestone 9 — Browser build:** Nebula, `ntnodegraph` editor, WebGPU/3D surfaces, and nested WASI preview 1 guest hosting (`JSNodeHost`) compiled to `js/wasm` running client-side inside NT Browser (`booba` + `ntwebterm`, `examples/m9-browser`, `web/`, [design note](docs/design/2026-11-12-m9-browser-build.md)).
 - [x] **Milestone 10 — Tabular dataflow & `ntcharts`:** First-class immutable columnar `nebula.Table` (`ColumnString`, `ColumnNumber`, `ColumnBool`, `ColumnTime`), WASM `TagTable` binary wire ABI & PDK, declarative `transform/table@1` & `transform/aggregate@1` nodes, and multi-family terminal + RGBA8 raster charting via `surface/ntcharts@1` (`examples/m10-charts`, Browser Studio `charts` preset, [design note](docs/design/2026-11-12-m10-tabular-and-ntcharts.md)).
 - [x] **Milestone 11 — GPU video dataflow & cinema filters:** Capability-scoped `FileHost` (`fs:<path>` with symlink-escape confinement), multi-backend `source/video@1` (`ntmediabox`-sandboxed `ffmpeg`, `CGO_ENABLED=0` `libmpv` via `goffi`, browser `<video>`, pure-Go `.y4m`/`.gif`/`synth:*`), 14-preset WGSL `gpu/filter@1` (`chroma_key`, `grade`, `glitch`, `chromatic`, `pixelate`, `sharpen`, `kaleidoscope`, etc.) with zero-churn `GPURuntime` texture pooling, and broadcast `surface/video@1` (`examples/m11-gpu-video`, Browser Studio `video-fx` preset, [design note](docs/design/2026-11-13-m11-gpu-video-pipeline.md)).
+- [x] **Milestone 12 — Parameter drawers, `ntimgui` dock, & intermediate outlet taps:** Collapsible inline card parameter controls (`w`/`W`) and live on-card thumbnail/value preview drawers (`o`/`O`) in MIT `internal/nodegraph/editor`, zero-overhead runtime `Engine.SetTap` & cached outlet replay (`GPURuntime.ReadTexturePreview`, `FormatValuePreview`), and Studio's `ntimgui` Parameter & Tap Dock with node pinning (`ctrl+p`), Follow-Selection Viewer tapping (`t`/`T`), and A/B split-screen comparison (`m`) (`examples/m12-inspector-tap`, [design note](docs/design/2026-11-13-m12-params-and-tap-previews.md)).
 
 ## License
 

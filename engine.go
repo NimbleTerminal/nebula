@@ -100,6 +100,15 @@ type EngineOptions struct {
 	// not block on re-entrant Engine or ManualClock calls.
 	OnRender func(FrameRenderEvent)
 
+	// Tap optionally configures non-intrusive outlet inspection at startup.
+	// May be updated dynamically at runtime via Engine.SetTap or Engine.ClearTap.
+	Tap TapConfig
+
+	// OnTap receives OutletTapEvents for outlets matching Tap (or SetTap).
+	// Invoked synchronously on the Engine coordinator goroutine; callbacks must
+	// not block on re-entrant Engine or ManualClock calls.
+	OnTap func(OutletTapEvent)
+
 	// TextureBridge optionally provides CPU<->GPU frame/texture conversions.
 	// When nil and Policy grants "gpu", Engine automatically wires its GPURuntime.
 	TextureBridge TextureBridge
@@ -139,6 +148,7 @@ type nodeRuntime struct {
 	frameNode    FrameNode
 	outlets      map[string]nodegraph.DataType
 	inlets       map[string]Value
+	lastOutlets  map[string]Value
 	sourceActive bool
 	sourceCancel context.CancelFunc
 	sourceDone   chan struct{}
@@ -224,6 +234,13 @@ type Engine struct {
 	diagNotifyCh       chan struct{}
 	diagMu             sync.Mutex
 	pendingDiags       []Diagnostic
+	tapMu              sync.RWMutex
+	tapCfg             TapConfig
+	tapFn              func(OutletTapEvent)
+	tapActive          atomic.Bool
+	tapSeq             atomic.Uint64
+	tapLastSent        map[nodegraph.PortRef]time.Time
+	tapReplayNotifyCh  chan struct{}
 	stopCh             chan struct{}
 	stopOnce           sync.Once
 	started            atomic.Bool
@@ -318,7 +335,11 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		barrierCh:          make(chan chan struct{}),
 		sourceExitNotifyCh: make(chan struct{}, 1),
 		diagNotifyCh:       make(chan struct{}, 1),
+		tapReplayNotifyCh:  make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
+	}
+	if opts.OnTap != nil && !opts.Tap.isEmpty() {
+		eng.SetTap(opts.Tap, opts.OnTap)
 	}
 
 	var constructed []*nodeRuntime
@@ -379,11 +400,12 @@ func (e *Engine) constructNodeRuntime(id string, ns nodegraph.NodeSpec) (*nodeRu
 	}
 
 	nr := &nodeRuntime{
-		id:       id,
-		desc:     desc,
-		instance: inst,
-		outlets:  outlets,
-		inlets:   make(map[string]Value, len(desc.TypeDef.Inlets)),
+		id:          id,
+		desc:        desc,
+		instance:    inst,
+		outlets:     outlets,
+		inlets:      make(map[string]Value, len(desc.TypeDef.Inlets)),
+		lastOutlets: make(map[string]Value, len(desc.TypeDef.Outlets)),
 	}
 	if s, ok := inst.(SourceNode); ok {
 		nr.sourceNode = s
@@ -611,6 +633,10 @@ loop:
 		case <-e.diagNotifyCh:
 			e.flushAsyncDiags()
 
+		case <-e.tapReplayNotifyCh:
+			e.replayTappedOutlets(runCtx)
+			e.flushAsyncDiags()
+
 		case req := <-e.injectCh:
 			err := e.handleInject(runCtx, req)
 			e.flushAsyncDiags()
@@ -800,6 +826,12 @@ func (e *Engine) drainPendingAsync(ctx context.Context) {
 			}
 		}
 	drainedIngress:
+		select {
+		case <-e.tapReplayNotifyCh:
+			e.replayTappedOutlets(ctx)
+			progressed = true
+		default:
+		}
 		if e.flushSourceExits() {
 			progressed = true
 		}
@@ -911,12 +943,18 @@ func (e *Engine) processEmissionWave(ctx context.Context, root asyncEmission) er
 		return nil
 	}
 	var signalQueue []signalDelivery
-	e.routeEmission(root, &signalQueue)
+	e.routeEmission(ctx, root, &signalQueue)
 	return e.drainSignalWave(ctx, &signalQueue)
 }
 
-func (e *Engine) routeEmission(em asyncEmission, signalQueue *[]signalDelivery) {
+func (e *Engine) routeEmission(ctx context.Context, em asyncEmission, signalQueue *[]signalDelivery) {
 	e.emittedCount.Add(1)
+	if srcNR := e.nodes[em.nodeID]; srcNR != nil {
+		srcNR.lastOutlets[em.outlet] = em.val
+	}
+	if e.tapActive.Load() {
+		e.maybeEmitTap(ctx, em.nodeID, em.outlet, em.val, false)
+	}
 	edgeIndices := e.outgoingByOutlet[nodegraph.PortRef{Node: em.nodeID, Port: em.outlet}]
 	for _, idx := range edgeIndices {
 		re := e.edges[idx]
@@ -1018,7 +1056,7 @@ func (e *Engine) drainSignalWave(ctx context.Context, signalQueue *[]signalDeliv
 			continue
 		}
 		for _, outEm := range le.emitted {
-			e.routeEmission(outEm, signalQueue)
+			e.routeEmission(ctx, outEm, signalQueue)
 		}
 	}
 	return nil
@@ -1064,7 +1102,7 @@ func (e *Engine) processFrameTick(ctx context.Context, tick FrameTick) {
 		}
 		nr.rendered = true
 		for _, outEm := range le.emitted {
-			e.routeEmission(outEm, &signalQueue)
+			e.routeEmission(ctx, outEm, &signalQueue)
 		}
 		_ = e.drainSignalWave(ctx, &signalQueue)
 	}

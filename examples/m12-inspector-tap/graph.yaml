@@ -1,0 +1,107 @@
+version: 1
+name: m12-inspector-tap
+description: Multi-stage WGSL video & filter chain demonstrating inline card parameter drawers, ntimgui parameter pinning, on-card live thumbnails, and intermediate A/B outlet taps.
+groups:
+  color_chain:
+    label: Multi-Stage WGSL Color & FX Chain
+    nodes: [backdrop, bloom, grade, keyer]
+nodes:
+  backdrop:
+    type: gpu/compute@1
+    capabilities: [gpu]
+    params:
+      height: 135
+      kernel: plasma
+      palette: nebula
+      scale: 4.2
+      speed: 1.4
+      width: 240
+    ui:
+      x: 300
+      y: 260
+      label: WGSL Cyber Backdrop
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.65
+      threshold: 0.56
+    ui:
+      x: 1140
+      y: 120
+      label: Stage 3 · Bloom
+  clock:
+    type: source/timer@1
+    params:
+      interval: 83ms
+    ui:
+      x: 40
+      y: 120
+      label: Master Genlock
+  grade:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: grade
+      strength: 0.85
+      threshold: 0.55
+    ui:
+      x: 860
+      y: 120
+      label: Stage 2 · Cinema Grade
+  keyer:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: chroma_key
+      strength: 1
+      threshold: 0.34
+    ui:
+      x: 580
+      y: 120
+      label: Stage 1 · Chroma Key
+  monitor:
+    type: surface/video@1
+    capabilities: [gpu]
+    params:
+      columns: 56
+      fit: contain
+      hud: true
+      max_rows: 16
+      mode: auto
+      title: Nebula M12 · Multi-Stage Tap & Parameter Inspector
+    ui:
+      x: 1420
+      y: 120
+      label: Broadcast Monitor
+  video:
+    type: source/video@1
+    params:
+      decoder: auto
+      fps: 0
+      height: 135
+      loop: true
+      source: synth:greenscreen
+      width: 240
+    ui:
+      x: 300
+      y: 40
+      label: Chroma Talent Reel
+edges:
+  - from: backdrop.texture
+    to: keyer.aux
+  - from: bloom.texture
+    to: monitor.texture
+  - from: clock.tick
+    to: backdrop.trigger
+  - from: clock.tick
+    to: video.trigger
+  - from: grade.texture
+    to: bloom.texture
+  - from: keyer.texture
+    to: grade.texture
+  - from: video.frame
+    to: keyer.texture
+  - from: video.meta
+    to: monitor.meta

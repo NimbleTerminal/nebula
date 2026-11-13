@@ -9,8 +9,8 @@ import (
 	"image/color"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -203,6 +203,25 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 
 	case "z":
 		return m.toggleSelectedCollapse()
+
+	case "w":
+		return m.ToggleSelectedParams()
+
+	case "W":
+		return m.ToggleAllParams()
+
+	case "o":
+		return m.ToggleSelectedPreview()
+
+	case "O":
+		return m.ToggleAllPreviews()
+
+	case "t":
+		if id := m.sel.PrimaryNode(); id != "" {
+			return m.ToggleViewerNode(id)
+		}
+		m.statusMsg = "Select a node with outlets to tap into Viewer (t)"
+		return nil
 
 	case "L":
 		cmd, _ := m.AutoLayout()
@@ -923,6 +942,9 @@ func (m *Model) renderHeaderBar(width int) string {
 		{id: "layout", label: "Layout"},
 		{id: "mode", label: modeLabel},
 		{id: "inspect", label: "Inspect"},
+		{id: "params", label: "Params"},
+		{id: "preview", label: "Preview"},
+		{id: "tap", label: "Tap"},
 		{id: "group", label: "Group"},
 		{id: "delete", label: "Del"},
 		{id: "undo", label: "Undo"},
@@ -943,7 +965,11 @@ func (m *Model) renderHeaderBar(width int) string {
 		bg := "#1E293B"
 		fg := "#CBD5E1"
 		bold := false
+		selID := m.sel.PrimaryNode()
 		if (b.id == "inspect" && m.showInspector) ||
+			(b.id == "params" && selID != "" && m.IsNodeParamsExpanded(selID)) ||
+			(b.id == "preview" && selID != "" && m.IsNodePreviewExpanded(selID)) ||
+			(b.id == "tap" && selID != "" && m.ViewerNode() == selID) ||
 			(b.id == "add" && m.focus == focusPalette) ||
 			(b.id == "connect" && m.focus == focusQuickConnect) ||
 			(b.id == "help" && m.focus == focusHelp) {
@@ -994,13 +1020,17 @@ func (m *Model) renderFooterBar(width int) string {
 		msg = fmt.Sprintf("Ready · %d nodes · %d edges · %d groups · right-click or double-click canvas", len(m.spec.Nodes), len(m.spec.Edges), len(m.spec.Groups))
 	}
 
-	return lipgloss.NewStyle().
+	rendered := lipgloss.NewStyle().
 		Width(width).
 		MaxWidth(width).
 		Foreground(lipgloss.Color(fg)).
 		Background(lipgloss.Color("#0F172A")).
 		Padding(0, 1).
-		Render(truncateASCII(msg, max(8, width-2)))
+		Render(truncateASCII(msg, max(1, width-2)))
+	if idx := strings.IndexByte(rendered, '\n'); idx >= 0 {
+		rendered = rendered[:idx]
+	}
+	return rendered
 }
 
 func (m *Model) renderSidePanel(cols, rows int) string {
@@ -1135,6 +1165,7 @@ func (m *Model) renderHelpLines(w int) []string {
 		"  Drag Socket     : Wire / Rewire inlet",
 		"  Shift + Drag    : Box multi-select",
 		"  Double-Click    : Add / Inspect / Splice",
+		"  Card Badges/Rows: Sliders / Preview / Tap",
 		"  Right-Click     : Context menu",
 		"",
 		"Keyboard:",
@@ -1145,6 +1176,9 @@ func (m *Model) renderHelpLines(w int) []string {
 		"  a or /   Open Node Palette",
 		"  c        Quick-Connect ports",
 		"  d        Duplicate selected node",
+		"  w / W    Toggle inline Params (node/all)",
+		"  o / O    Toggle card Preview (node/all)",
+		"  t        Tap node outlet to Viewer",
 		"  i / I    Focus / Toggle Inspector",
 		"  n / p    Next / Prev node",
 		"  e        Cycle edges",
@@ -1325,6 +1359,18 @@ func (m *Model) executeHeaderButton(id string) tea.Cmd {
 		m.vectorDirty = true
 		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
 
+	case "params":
+		return m.ToggleSelectedParams()
+
+	case "preview":
+		return m.ToggleSelectedPreview()
+
+	case "tap":
+		if selID := m.sel.PrimaryNode(); selID != "" {
+			return m.ToggleViewerNode(selID)
+		}
+		return nil
+
 	case "help":
 		if m.focus == focusHelp {
 			m.focus = focusCanvas
@@ -1437,7 +1483,10 @@ func (m *Model) handleSidePanelClick(ev tea.Mouse, panelCol, panelRow, panelCols
 }
 
 func (m *Model) stepNumericParam(item inspectorItem, dir int) tea.Cmd {
-	id := m.sel.PrimaryNode()
+	return m.stepNodeNumericParam(m.sel.PrimaryNode(), item.paramDef, dir)
+}
+
+func (m *Model) stepNodeNumericParam(id string, paramDef nodegraph.ParamDef, dir int) tea.Cmd {
 	if id == "" {
 		return nil
 	}
@@ -1445,61 +1494,211 @@ func (m *Model) stepNumericParam(item inspectorItem, dir int) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	raw, has := nspec.Params[item.key]
+	raw, has := nspec.Params[paramDef.Name]
 	if !has {
-		raw = item.paramDef.Default
+		raw = paramDef.Default
 	}
 
-	switch item.paramDef.Type {
+	switch paramDef.Type {
 	case nodegraph.ParamInt:
-		var cur int64
-		switch v := raw.(type) {
-		case int64:
-			cur = v
-		case int:
-			cur = int64(v)
-		case float64:
-			cur = int64(math.Round(v))
-		case string:
-			cur, _ = strconv.ParseInt(v, 10, 64)
-		}
+		cur := inlineAnyToInt(raw)
 		next := cur + int64(dir)
-		if item.paramDef.Min != nil && float64(next) < *item.paramDef.Min {
-			next = int64(math.Ceil(*item.paramDef.Min))
+		if paramDef.Min != nil && float64(next) < *paramDef.Min {
+			next = int64(math.Ceil(*paramDef.Min))
 		}
-		if item.paramDef.Max != nil && float64(next) > *item.paramDef.Max {
-			next = int64(math.Floor(*item.paramDef.Max))
+		if paramDef.Max != nil && float64(next) > *paramDef.Max {
+			next = int64(math.Floor(*paramDef.Max))
 		}
-		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, next))
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, paramDef.Name, next))
 		return cmd
 
 	case nodegraph.ParamNumber:
-		var cur float64
-		switch v := raw.(type) {
-		case float64:
-			cur = v
-		case int64:
-			cur = float64(v)
-		case int:
-			cur = float64(v)
-		case string:
-			cur, _ = strconv.ParseFloat(v, 64)
-		}
+		cur := inlineAnyToFloat(raw)
 		step := 1.0
-		if math.Abs(cur) < 2.0 && cur != math.Trunc(cur) {
+		if paramDef.Min != nil && paramDef.Max != nil && *paramDef.Max > *paramDef.Min {
+			span := *paramDef.Max - *paramDef.Min
+			switch {
+			case span <= 2.5:
+				step = 0.05
+			case span <= 15.0:
+				step = 0.25
+			case span <= 50.0:
+				step = 1.0
+			default:
+				step = math.Max(1.0, math.Round(span/20.0))
+			}
+		} else if math.Abs(cur) < 2.0 && cur != math.Trunc(cur) {
 			step = 0.1
 		}
 		next := math.Round((cur+float64(dir)*step)*1000) / 1000
-		if item.paramDef.Min != nil && next < *item.paramDef.Min {
-			next = *item.paramDef.Min
+		if paramDef.Min != nil && next < *paramDef.Min {
+			next = *paramDef.Min
 		}
-		if item.paramDef.Max != nil && next > *item.paramDef.Max {
-			next = *item.paramDef.Max
+		if paramDef.Max != nil && next > *paramDef.Max {
+			next = *paramDef.Max
 		}
-		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, item.key, next))
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, paramDef.Name, next))
 		return cmd
 	}
 	return nil
+}
+
+func (m *Model) handleInlineParamClick(hit HitResult, worldPt Point) tea.Cmd {
+	if hit.ParamRow == nil {
+		return nil
+	}
+	row := *hit.ParamRow
+	id := hit.NodeID
+	nspec, ok := m.spec.Nodes[id]
+	if !ok {
+		return nil
+	}
+
+	switch hit.ParamAction {
+	case ParamActionToggleBool:
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, row.Key, !row.BoolVal))
+		return cmd
+
+	case ParamActionEnumPrev, ParamActionEnumNext:
+		if len(row.EnumValues) == 0 {
+			return nil
+		}
+		dir := 1
+		if hit.ParamAction == ParamActionEnumPrev {
+			dir = -1
+		}
+		cur := row.DisplayValue
+		idx := slices.Index(row.EnumValues, cur)
+		if idx < 0 {
+			idx = 0
+		}
+		nextVal := row.EnumValues[modPos(idx+dir, len(row.EnumValues))]
+		cmd, _ := m.ApplyEdits(nodegraph.SetParam(id, row.Key, nextVal))
+		return cmd
+
+	case ParamActionStepDec:
+		return m.stepNodeNumericParam(id, row.ParamDef, -1)
+
+	case ParamActionStepInc:
+		return m.stepNodeNumericParam(id, row.ParamDef, +1)
+
+	case ParamActionScrubSlider:
+		m.drag = dragState{
+			kind:         dragParamSlider,
+			startWorld:   worldPt,
+			baseSnapshot: m.spec.Clone(),
+			paramNodeID:  id,
+			paramRow:     row,
+		}
+		return m.scrubInlineSliderAt(worldPt.X)
+
+	case ParamActionEditInspector:
+		m.SelectNode(id)
+		m.showInspector = true
+		m.focus = focusInspector
+		items := m.buildInspectorItems()
+		for i, it := range items {
+			if it.kind == inspParam && it.key == row.Key {
+				m.inspectorRow = i
+				break
+			}
+		}
+		rawVal := ""
+		if v, exists := nspec.Params[row.Key]; exists {
+			rawVal = formatParamValueForEdit(row.ParamDef.Type, v)
+		} else if row.ParamDef.Default != nil {
+			rawVal = formatParamValueForEdit(row.ParamDef.Type, row.ParamDef.Default)
+		}
+		m.editingField = true
+		m.fieldTargetKey = row.Key
+		m.fieldBuffer = rawVal
+		m.vectorDirty = true
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+	}
+	return nil
+}
+
+func (m *Model) scrubInlineSliderAt(worldX float64) tea.Cmd {
+	id := m.drag.paramNodeID
+	row := m.drag.paramRow
+	nspec, ok := m.spec.Nodes[id]
+	if !ok || row.TrackRect.W <= 0 || !row.HasRange {
+		return nil
+	}
+	frac := clampFloat((worldX-row.TrackRect.X)/row.TrackRect.W, 0, 1)
+	rawVal := row.Min + frac*(row.Max-row.Min)
+
+	rawCur, has := nspec.Params[row.Key]
+	if !has {
+		rawCur = row.ParamDef.Default
+	}
+
+	var nextVal any
+	switch row.Kind {
+	case InlineParamInt:
+		v := int64(math.Round(rawVal))
+		if row.ParamDef.Min != nil && float64(v) < *row.ParamDef.Min {
+			v = int64(math.Ceil(*row.ParamDef.Min))
+		}
+		if row.ParamDef.Max != nil && float64(v) > *row.ParamDef.Max {
+			v = int64(math.Floor(*row.ParamDef.Max))
+		}
+		if inlineAnyToInt(rawCur) == v {
+			return nil
+		}
+		nextVal = v
+
+	case InlineParamFloat:
+		span := row.Max - row.Min
+		quant := 100.0
+		if span > 40 {
+			quant = 10.0
+		} else if span <= 1.0 {
+			quant = 1000.0
+		}
+		v := math.Round(rawVal*quant) / quant
+		if row.ParamDef.Min != nil && v < *row.ParamDef.Min {
+			v = *row.ParamDef.Min
+		}
+		if row.ParamDef.Max != nil && v > *row.ParamDef.Max {
+			v = *row.ParamDef.Max
+		}
+		if math.Abs(inlineAnyToFloat(rawCur)-v) < 1e-6 {
+			return nil
+		}
+		nextVal = v
+
+	default:
+		return nil
+	}
+
+	tEdit := time.Now()
+	candidate, err := nodegraph.ApplyEdits(m.spec, nodegraph.SetParam(id, row.Key, nextVal))
+	editDur := time.Since(tEdit)
+	if err != nil {
+		return nil
+	}
+
+	m.perf.DragMoves++
+	m.perf.LastApplyEdits = editDur
+	if editDur > m.perf.MaxApplyEdits {
+		m.perf.MaxApplyEdits = editDur
+	}
+	m.perf.TotalApplyEdits += editDur
+
+	recordUndo := !m.drag.paramUndoPushed
+	cmd, commitErr := m.commitCandidate(candidate, recordUndo)
+	if commitErr == nil && recordUndo {
+		m.drag.paramUndoPushed = true
+	}
+	m.emitPerfEvent(PerfEvent{
+		Kind:         "drag_move",
+		Timestamp:    time.Now(),
+		DragKind:     m.drag.kind.String(),
+		ApplyEditsUS: editDur.Microseconds(),
+		SceneBuildUS: m.perf.LastSceneBuild.Microseconds(),
+	})
+	return cmd
 }
 
 func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
@@ -1509,12 +1708,25 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 		if !m.sel.HasNode(hit.NodeID) {
 			m.SelectNode(hit.NodeID)
 		}
+		nspec := m.spec.Nodes[hit.NodeID]
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, hit.NodeID)
 		actions := []contextMenuAction{
 			{id: "inspect", label: "Inspect Parameters"},
-			{id: "connect", label: "Quick-Connect Outlet..."},
-			{id: "duplicate", label: "Duplicate Node"},
-			{id: "collapse", label: "Collapse / Expand"},
 		}
+		if len(def.Params) > 0 {
+			actions = append(actions, contextMenuAction{id: "toggle_params", label: "Toggle Inline Params (w)"})
+		}
+		if len(def.Outlets) > 0 {
+			actions = append(actions,
+				contextMenuAction{id: "toggle_preview", label: "Toggle Card Preview (o)"},
+				contextMenuAction{id: "toggle_tap", label: "Tap Outlet to Viewer (t)"},
+			)
+		}
+		actions = append(actions,
+			contextMenuAction{id: "connect", label: "Quick-Connect Outlet..."},
+			contextMenuAction{id: "duplicate", label: "Duplicate Node"},
+			contextMenuAction{id: "collapse", label: "Collapse / Expand"},
+		)
 		if len(m.sel.Nodes) >= 1 {
 			actions = append(actions, contextMenuAction{id: "group", label: "Group Selected"})
 		}
@@ -1598,6 +1810,18 @@ func (m *Model) executeContextAction(actionID string, worldPt Point) tea.Cmd {
 		m.inspectorRow = 0
 		m.vectorDirty = true
 		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+
+	case "toggle_params":
+		return m.ToggleSelectedParams()
+
+	case "toggle_preview":
+		return m.ToggleSelectedPreview()
+
+	case "toggle_tap":
+		if selID := m.sel.PrimaryNode(); selID != "" {
+			return m.ToggleViewerNode(selID)
+		}
+		return nil
 
 	case "connect":
 		return m.openQuickConnect()

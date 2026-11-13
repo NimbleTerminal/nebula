@@ -152,7 +152,7 @@ func main() {
 		},
 		Mode:                mode,
 		Layout:              layout,
-		ShowInspector:       true,
+		ShowInspector:       false,
 		AutoTriggerOnReload: true,
 	})
 	if err != nil {

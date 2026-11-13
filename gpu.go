@@ -45,6 +45,7 @@ type GPUStats struct {
 	RenderPasses    uint64         `json:"render_passes"`
 	Uploads         uint64         `json:"uploads"`
 	Downloads       uint64         `json:"downloads"`
+	PreviewReads    uint64         `json:"preview_reads"`
 }
 
 // GPUComputeSpec configures a curated GPU compute kernel dispatch producing an
@@ -204,6 +205,7 @@ type GPURuntime struct {
 	renderPasses    atomic.Uint64
 	uploads         atomic.Uint64
 	downloads       atomic.Uint64
+	previewReads    atomic.Uint64
 }
 
 // NewGPURuntime constructs an Engine-scoped GPU manager with lazy device
@@ -283,6 +285,7 @@ func (g *GPURuntime) Stats() GPUStats {
 		RenderPasses:    g.renderPasses.Load(),
 		Uploads:         g.uploads.Load(),
 		Downloads:       g.downloads.Load(),
+		PreviewReads:    g.previewReads.Load(),
 	}
 }
 
@@ -660,6 +663,124 @@ func (g *GPURuntime) readTextureWithContext(ctx context.Context, tex TextureHand
 		return nil, err
 	}
 	return NewRGBAFrame(nrgbaToRGBA(nrgba))
+}
+
+// ReadTexturePreview reads back a GPU-resident TextureHandle for non-intrusive
+// Studio or inspector outlet taps without incrementing GPUStats.Downloads
+// (recording GPUStats.PreviewReads instead). When maxWidth or maxHeight is
+// positive and smaller than tex's native dimensions, the returned Frame is
+// box-downscaled while preserving aspect ratio.
+func (g *GPURuntime) ReadTexturePreview(ctx context.Context, tex TextureHandle, maxWidth, maxHeight int) (*Frame, error) {
+	g.mu.Lock()
+	entry, err := g.lookupLocked(tex)
+	if err != nil {
+		g.mu.Unlock()
+		return nil, err
+	}
+	g.previewReads.Add(1)
+	srcW, srcH := entry.handle.Width, entry.handle.Height
+	dstW, dstH := fitPreviewDims(srcW, srcH, maxWidth, maxHeight)
+
+	if g.activeMode == GPUBackendSoftware {
+		if entry.softImg == nil {
+			g.mu.Unlock()
+			return nil, fmt.Errorf("%w: software texture %d missing backing pixels", ErrInvalidValue, tex.ID)
+		}
+		var rgba *image.RGBA
+		if dstW == srcW && dstH == srcH {
+			rgba = nrgbaToRGBA(entry.softImg)
+		} else {
+			rgba = downscaleNRGBAToRGBA(entry.softImg, dstW, dstH)
+		}
+		g.mu.Unlock()
+		return NewRGBAFrame(rgba)
+	}
+
+	if entry.gpuTex == nil {
+		g.mu.Unlock()
+		return nil, fmt.Errorf("%w: GPU texture %d missing device allocation", ErrInvalidValue, tex.ID)
+	}
+	img, readErr := entry.gpuTex.ReadPixels(ctx)
+	g.mu.Unlock()
+	if readErr != nil {
+		return nil, fmt.Errorf("nebula: GPU preview readback failed: %w", readErr)
+	}
+	if dstW == srcW && dstH == srcH {
+		return NewRGBAFrame(nrgbaToRGBA(img))
+	}
+	return NewRGBAFrame(downscaleNRGBAToRGBA(img, dstW, dstH))
+}
+
+func fitPreviewDims(srcW, srcH, maxW, maxH int) (int, int) {
+	if srcW <= 0 || srcH <= 0 {
+		return 1, 1
+	}
+	scale := 1.0
+	if maxW > 0 && srcW > maxW {
+		if s := float64(maxW) / float64(srcW); s < scale {
+			scale = s
+		}
+	}
+	if maxH > 0 && srcH > maxH {
+		if s := float64(maxH) / float64(srcH); s < scale {
+			scale = s
+		}
+	}
+	if scale >= 1.0 {
+		return srcW, srcH
+	}
+	dstW := max(1, int(math.Round(float64(srcW)*scale)))
+	dstH := max(1, int(math.Round(float64(srcH)*scale)))
+	return dstW, dstH
+}
+
+func downscaleNRGBAToRGBA(src *image.NRGBA, dstW, dstH int) *image.RGBA {
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
+	for dy := range dstH {
+		sy0 := (dy * srcH) / dstH
+		sy1 := max(sy0+1, ((dy+1)*srcH)/dstH)
+		if sy1 > srcH {
+			sy1 = srcH
+		}
+		for dx := range dstW {
+			sx0 := (dx * srcW) / dstW
+			sx1 := max(sx0+1, ((dx+1)*srcW)/dstW)
+			if sx1 > srcW {
+				sx1 = srcW
+			}
+			var rSum, gSum, bSum, aSum uint64
+			var count uint64
+			for sy := sy0; sy < sy1; sy++ {
+				rowOff := (b.Min.Y+sy-src.Rect.Min.Y)*src.Stride + (b.Min.X+sx0-src.Rect.Min.X)*4
+				for sx := sx0; sx < sx1; sx++ {
+					nr := uint64(src.Pix[rowOff])
+					ng := uint64(src.Pix[rowOff+1])
+					nb := uint64(src.Pix[rowOff+2])
+					na := uint64(src.Pix[rowOff+3])
+					// Premultiply before box-averaging into RGBA.
+					rSum += (nr*na + 127) / 255
+					gSum += (ng*na + 127) / 255
+					bSum += (nb*na + 127) / 255
+					aSum += na
+					count++
+					rowOff += 4
+				}
+			}
+			dOff := dy*dst.Stride + dx*4
+			if count > 0 {
+				dst.Pix[dOff] = uint8((rSum + count/2) / count)
+				dst.Pix[dOff+1] = uint8((gSum + count/2) / count)
+				dst.Pix[dOff+2] = uint8((bSum + count/2) / count)
+				dst.Pix[dOff+3] = uint8((aSum + count/2) / count)
+			}
+		}
+	}
+	return dst
 }
 
 func (g *GPURuntime) readNRGBAWithContext(ctx context.Context, tex TextureHandle) (*image.NRGBA, error) {

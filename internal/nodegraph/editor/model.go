@@ -46,17 +46,19 @@ type EditCommittedMsg struct {
 
 // Options configures an editor.Model.
 type Options struct {
-	BackendProfile nodegraph.BackendProfile
-	Mode           RenderMode
-	Theme          *Theme
-	Layout         LayoutOptions
-	PictureSession *ntpicture.TerminalSession
-	Commit         CommitFunc
-	OnPerfEvent    func(PerfEvent)
-	ShowPerfHUD    bool
-	Width          int
-	Height         int
-	ShowInspector  bool
+	BackendProfile    nodegraph.BackendProfile
+	Mode              RenderMode
+	Theme             *Theme
+	Layout            LayoutOptions
+	PictureSession    *ntpicture.TerminalSession
+	Commit            CommitFunc
+	OnPerfEvent       func(PerfEvent)
+	OnWatchChange     func(previewNodes []string, viewerNode string)
+	OnSelectionChange func(sel Selection)
+	ShowPerfHUD       bool
+	Width             int
+	Height            int
+	ShowInspector     bool
 }
 
 type focusArea uint8
@@ -79,6 +81,7 @@ const (
 	dragGroup
 	dragWire
 	dragMarquee
+	dragParamSlider
 )
 
 type dragState struct {
@@ -102,6 +105,9 @@ type dragState struct {
 	baseSnapshot        *nodegraph.Spec
 	wire                WireDragPreview
 	detachedEdge        *nodegraph.EdgeSpec
+	paramNodeID         string
+	paramRow            InlineParamRow
+	paramUndoPushed     bool
 }
 
 type uiButtonSpan struct {
@@ -159,8 +165,17 @@ type Model struct {
 	genSubmittedAt   map[uint64]time.Time
 	lastPresentedGen uint64
 
-	sel  Selection
-	drag dragState
+	sel             Selection
+	lastNotifiedSel Selection
+	drag            dragState
+
+	// Inline parameter drawers, on-card live previews, and viewer tap state
+	paramsExpanded  map[string]bool
+	previewExpanded map[string]bool
+	nodePreviews    map[string]NodePreview
+	viewerNodeID    string
+	onWatchChange   func(previewNodes []string, viewerNode string)
+	onSelChange     func(sel Selection)
 
 	// Mouse hover, double-click, toolbar, and context-menu state
 	hoverHit          HitResult
@@ -247,23 +262,28 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 	})
 
 	m := &Model{
-		spec:           spec,
-		committedSpec:  spec.Clone(),
-		registry:       reg,
-		profile:        opts.BackendProfile,
-		commitFn:       opts.Commit,
-		onPerfEvent:    opts.OnPerfEvent,
-		showPerfHUD:    opts.ShowPerfHUD,
-		genSubmittedAt: make(map[uint64]time.Time, 16),
-		theme:          theme,
-		layoutOpts:     opts.Layout.normalized(),
-		mode:           opts.Mode,
-		cam:            DefaultCamera(),
-		cols:           cols,
-		rows:           rows,
-		showInspector:  opts.ShowInspector,
-		pic:            pic,
-		vectorDirty:    true,
+		spec:            spec,
+		committedSpec:   spec.Clone(),
+		registry:        reg,
+		profile:         opts.BackendProfile,
+		commitFn:        opts.Commit,
+		onPerfEvent:     opts.OnPerfEvent,
+		onWatchChange:   opts.OnWatchChange,
+		onSelChange:     opts.OnSelectionChange,
+		paramsExpanded:  make(map[string]bool),
+		previewExpanded: make(map[string]bool),
+		nodePreviews:    make(map[string]NodePreview),
+		showPerfHUD:     opts.ShowPerfHUD,
+		genSubmittedAt:  make(map[uint64]time.Time, 16),
+		theme:           theme,
+		layoutOpts:      opts.Layout.normalized(),
+		mode:            opts.Mode,
+		cam:             DefaultCamera(),
+		cols:            cols,
+		rows:            rows,
+		showInspector:   opts.ShowInspector,
+		pic:             pic,
+		vectorDirty:     true,
 	}
 
 	// Seed UI coordinates if none of the nodes have explicit coordinates yet.
@@ -276,6 +296,7 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 
 	if ids := m.spec.SortedNodeIDs(); len(ids) > 0 {
 		m.sel = Selection{Nodes: []string{ids[0]}}
+		m.lastNotifiedSel = cloneSelection(m.sel)
 	}
 	_, m.validationErr = nodegraph.Validate(m.spec, m.registry, m.validateOpts())
 	m.rebuildScene()
@@ -326,6 +347,12 @@ func (m *Model) Spec() *nodegraph.Spec {
 	return m.spec.Clone()
 }
 
+// IsDragging reports whether a mouse drag gesture (node, group, wire, marquee,
+// pan, zoom, or inline card slider) is currently active on the canvas.
+func (m *Model) IsDragging() bool {
+	return m.drag.kind != dragNone
+}
+
 // CommittedSpec returns a defensive copy of the most recent Spec that passed
 // full graph validation and host CommitFunc synchronization.
 func (m *Model) CommittedSpec() *nodegraph.Spec {
@@ -374,6 +401,11 @@ func (m *Model) Scene() *Scene {
 	return m.scene
 }
 
+// Registry returns the editor's active node type Registry.
+func (m *Model) Registry() *nodegraph.Registry {
+	return m.registry
+}
+
 // Selection returns a copy of the active Selection.
 func (m *Model) Selection() Selection {
 	out := Selection{
@@ -385,6 +417,378 @@ func (m *Model) Selection() Selection {
 		out.Edge = &cp
 	}
 	return out
+}
+
+// IsNodeParamsExpanded reports whether nodeID's inline parameter drawer is open.
+func (m *Model) IsNodeParamsExpanded(nodeID string) bool {
+	return m.paramsExpanded != nil && m.paramsExpanded[nodeID]
+}
+
+// SetNodeParamsExpanded opens or closes nodeID's inline parameter drawer on the canvas.
+func (m *Model) SetNodeParamsExpanded(nodeID string, open bool) tea.Cmd {
+	nspec, ok := m.spec.Nodes[nodeID]
+	if !ok {
+		return nil
+	}
+	def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, nodeID)
+	if len(def.Params) == 0 {
+		m.statusMsg = fmt.Sprintf("Node %q has no static parameters", nodeID)
+		return nil
+	}
+	if m.paramsExpanded == nil {
+		m.paramsExpanded = make(map[string]bool)
+	}
+	if open {
+		m.paramsExpanded[nodeID] = true
+		m.statusMsg = fmt.Sprintf("Expanded parameters on %q", nodeID)
+	} else {
+		delete(m.paramsExpanded, nodeID)
+		m.statusMsg = fmt.Sprintf("Collapsed parameters on %q", nodeID)
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	return m.refreshVectorIfReady()
+}
+
+// ToggleNodeParams toggles nodeID's inline parameter drawer.
+func (m *Model) ToggleNodeParams(nodeID string) tea.Cmd {
+	return m.SetNodeParamsExpanded(nodeID, !m.IsNodeParamsExpanded(nodeID))
+}
+
+// ToggleSelectedParams toggles inline parameter drawers on the currently selected node(s).
+func (m *Model) ToggleSelectedParams() tea.Cmd {
+	if len(m.sel.Nodes) == 0 {
+		m.statusMsg = "Select a node to toggle inline parameters (w)"
+		return nil
+	}
+	allOpen := true
+	eligible := 0
+	for _, id := range m.sel.Nodes {
+		nspec, ok := m.spec.Nodes[id]
+		if !ok {
+			continue
+		}
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Params) > 0 {
+			eligible++
+			if !m.paramsExpanded[id] {
+				allOpen = false
+			}
+		}
+	}
+	if eligible == 0 {
+		m.statusMsg = "Selected node(s) have no static parameters"
+		return nil
+	}
+	target := !allOpen
+	for _, id := range m.sel.Nodes {
+		nspec, ok := m.spec.Nodes[id]
+		if !ok {
+			continue
+		}
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Params) == 0 {
+			continue
+		}
+		if target {
+			m.paramsExpanded[id] = true
+		} else {
+			delete(m.paramsExpanded, id)
+		}
+	}
+	if target {
+		m.statusMsg = fmt.Sprintf("Expanded inline parameters on %d node(s)", eligible)
+	} else {
+		m.statusMsg = fmt.Sprintf("Collapsed inline parameters on %d node(s)", eligible)
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	return m.refreshVectorIfReady()
+}
+
+// ToggleAllParams expands or collapses inline parameter drawers across all nodes with parameters.
+func (m *Model) ToggleAllParams() tea.Cmd {
+	ids := m.spec.SortedNodeIDs()
+	allOpen := true
+	eligible := 0
+	for _, id := range ids {
+		nspec := m.spec.Nodes[id]
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Params) > 0 {
+			eligible++
+			if !m.paramsExpanded[id] {
+				allOpen = false
+			}
+		}
+	}
+	if eligible == 0 {
+		return nil
+	}
+	target := !allOpen
+	for _, id := range ids {
+		nspec := m.spec.Nodes[id]
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Params) == 0 {
+			continue
+		}
+		if target {
+			m.paramsExpanded[id] = true
+		} else {
+			delete(m.paramsExpanded, id)
+		}
+	}
+	if target {
+		m.statusMsg = fmt.Sprintf("Expanded inline parameters on all %d node(s)", eligible)
+	} else {
+		m.statusMsg = "Collapsed all inline parameter drawers"
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	return m.refreshVectorIfReady()
+}
+
+// IsNodePreviewExpanded reports whether nodeID's on-card live output preview drawer is open.
+func (m *Model) IsNodePreviewExpanded(nodeID string) bool {
+	return m.previewExpanded != nil && m.previewExpanded[nodeID]
+}
+
+// PreviewExpandedNodes returns a sorted list of node IDs whose on-card live preview drawers are open.
+func (m *Model) PreviewExpandedNodes() []string {
+	if len(m.previewExpanded) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m.previewExpanded))
+	for id, open := range m.previewExpanded {
+		if open {
+			if _, exists := m.spec.Nodes[id]; exists {
+				out = append(out, id)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SetNodePreviewExpanded opens or closes nodeID's on-card live output preview drawer.
+func (m *Model) SetNodePreviewExpanded(nodeID string, open bool) tea.Cmd {
+	nspec, ok := m.spec.Nodes[nodeID]
+	if !ok {
+		return nil
+	}
+	def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, nodeID)
+	if len(def.Outlets) == 0 {
+		m.statusMsg = fmt.Sprintf("Node %q has no outlets to preview", nodeID)
+		return nil
+	}
+	if m.previewExpanded == nil {
+		m.previewExpanded = make(map[string]bool)
+	}
+	if open {
+		m.previewExpanded[nodeID] = true
+		m.statusMsg = fmt.Sprintf("Opened live preview on %q", nodeID)
+	} else {
+		delete(m.previewExpanded, nodeID)
+		m.statusMsg = fmt.Sprintf("Closed live preview on %q", nodeID)
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.notifyWatchChange()
+	return m.refreshVectorIfReady()
+}
+
+// ToggleNodePreview toggles nodeID's on-card live output preview drawer.
+func (m *Model) ToggleNodePreview(nodeID string) tea.Cmd {
+	return m.SetNodePreviewExpanded(nodeID, !m.IsNodePreviewExpanded(nodeID))
+}
+
+// ToggleSelectedPreview toggles on-card live output previews on the currently selected node(s).
+func (m *Model) ToggleSelectedPreview() tea.Cmd {
+	if len(m.sel.Nodes) == 0 {
+		m.statusMsg = "Select a node to toggle card preview (o)"
+		return nil
+	}
+	allOpen := true
+	eligible := 0
+	for _, id := range m.sel.Nodes {
+		nspec, ok := m.spec.Nodes[id]
+		if !ok {
+			continue
+		}
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Outlets) > 0 {
+			eligible++
+			if !m.previewExpanded[id] {
+				allOpen = false
+			}
+		}
+	}
+	if eligible == 0 {
+		m.statusMsg = "Selected node(s) have no outlets to preview"
+		return nil
+	}
+	target := !allOpen
+	for _, id := range m.sel.Nodes {
+		nspec, ok := m.spec.Nodes[id]
+		if !ok {
+			continue
+		}
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Outlets) == 0 {
+			continue
+		}
+		if target {
+			m.previewExpanded[id] = true
+		} else {
+			delete(m.previewExpanded, id)
+		}
+	}
+	if target {
+		m.statusMsg = fmt.Sprintf("Opened live preview on %d node(s)", eligible)
+	} else {
+		m.statusMsg = fmt.Sprintf("Closed live preview on %d node(s)", eligible)
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.notifyWatchChange()
+	return m.refreshVectorIfReady()
+}
+
+// ToggleAllPreviews expands or collapses on-card live previews across all nodes with outlets.
+func (m *Model) ToggleAllPreviews() tea.Cmd {
+	ids := m.spec.SortedNodeIDs()
+	allOpen := true
+	eligible := 0
+	for _, id := range ids {
+		nspec := m.spec.Nodes[id]
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Outlets) > 0 {
+			eligible++
+			if !m.previewExpanded[id] {
+				allOpen = false
+			}
+		}
+	}
+	if eligible == 0 {
+		return nil
+	}
+	target := !allOpen
+	for _, id := range ids {
+		nspec := m.spec.Nodes[id]
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, id)
+		if len(def.Outlets) == 0 {
+			continue
+		}
+		if target {
+			m.previewExpanded[id] = true
+		} else {
+			delete(m.previewExpanded, id)
+		}
+	}
+	if target {
+		m.statusMsg = fmt.Sprintf("Opened live preview on all %d node(s)", eligible)
+	} else {
+		m.statusMsg = "Closed all on-card previews"
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.notifyWatchChange()
+	return m.refreshVectorIfReady()
+}
+
+// SetNodePreview updates the live host-supplied preview payload for nodeID.
+func (m *Model) SetNodePreview(nodeID string, preview NodePreview) tea.Cmd {
+	if _, ok := m.spec.Nodes[nodeID]; !ok {
+		return nil
+	}
+	if m.nodePreviews == nil {
+		m.nodePreviews = make(map[string]NodePreview)
+	}
+	cp := preview
+	if len(preview.Lines) > 0 {
+		cp.Lines = slices.Clone(preview.Lines)
+	}
+	m.nodePreviews[nodeID] = cp
+	if !m.previewExpanded[nodeID] {
+		return nil
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	return m.refreshVectorIfReady()
+}
+
+// NodePreview returns any cached live preview payload for nodeID.
+func (m *Model) NodePreview(nodeID string) (NodePreview, bool) {
+	if m.nodePreviews == nil {
+		return NodePreview{}, false
+	}
+	pv, ok := m.nodePreviews[nodeID]
+	return pv, ok
+}
+
+// ClearNodePreviews drops all cached node preview payloads.
+func (m *Model) ClearNodePreviews() {
+	clear(m.nodePreviews)
+	if len(m.previewExpanded) > 0 {
+		m.rebuildScene()
+		m.vectorDirty = true
+	}
+}
+
+// ViewerNode returns the node ID currently tapped to the host's primary Viewer (if any).
+func (m *Model) ViewerNode() string {
+	return m.viewerNodeID
+}
+
+// SetViewerNode sets or clears (when nodeID == "") the node tapped to the host Viewer.
+func (m *Model) SetViewerNode(nodeID string) tea.Cmd {
+	if nodeID != "" {
+		nspec, ok := m.spec.Nodes[nodeID]
+		if !ok {
+			return nil
+		}
+		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, nodeID)
+		if len(def.Outlets) == 0 {
+			m.statusMsg = fmt.Sprintf("Node %q has no outlets to tap", nodeID)
+			return nil
+		}
+	}
+	if m.viewerNodeID == nodeID {
+		return nil
+	}
+	m.viewerNodeID = nodeID
+	if nodeID == "" {
+		m.statusMsg = "Cleared Viewer outlet tap (showing final surface)"
+	} else {
+		m.statusMsg = fmt.Sprintf("Tapped %q outlet to Viewer", nodeID)
+	}
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.notifyWatchChange()
+	return m.refreshVectorIfReady()
+}
+
+// ToggleViewerNode toggles tapping nodeID into the host Viewer.
+func (m *Model) ToggleViewerNode(nodeID string) tea.Cmd {
+	if m.viewerNodeID == nodeID {
+		return m.SetViewerNode("")
+	}
+	return m.SetViewerNode(nodeID)
+}
+
+func (m *Model) notifyWatchChange() {
+	if m.onWatchChange != nil {
+		m.onWatchChange(m.PreviewExpandedNodes(), m.viewerNodeID)
+	}
+}
+
+func (m *Model) refreshVectorIfReady() tea.Cmd {
+	if m.mode != RenderVector || m.pic == nil {
+		return nil
+	}
+	if m.pic.Status().Busy && m.lastPresentedGen > 0 {
+		return nil
+	}
+	return m.refreshVectorPicture()
 }
 
 // SetScreenOffset informs the editor of its top-left (col, row) origin inside a
@@ -472,6 +876,41 @@ func (m *Model) SetSpec(next *nodegraph.Spec) tea.Cmd {
 	return nil
 }
 
+func selectionsEqual(a, b Selection) bool {
+	if a.Group != b.Group || !slices.Equal(a.Nodes, b.Nodes) {
+		return false
+	}
+	if (a.Edge == nil) != (b.Edge == nil) {
+		return false
+	}
+	if a.Edge != nil && *a.Edge != *b.Edge {
+		return false
+	}
+	return true
+}
+
+func cloneSelection(s Selection) Selection {
+	out := Selection{
+		Nodes: append([]string(nil), s.Nodes...),
+		Group: s.Group,
+	}
+	if s.Edge != nil {
+		cp := *s.Edge
+		out.Edge = &cp
+	}
+	return out
+}
+
+func (m *Model) maybeNotifySelectionChange() {
+	if selectionsEqual(m.sel, m.lastNotifiedSel) {
+		return
+	}
+	m.lastNotifiedSel = cloneSelection(m.sel)
+	if m.onSelChange != nil {
+		m.onSelChange(cloneSelection(m.sel))
+	}
+}
+
 // SelectNode selects nodeID on the canvas.
 func (m *Model) SelectNode(nodeID string) {
 	if _, ok := m.spec.Nodes[nodeID]; !ok {
@@ -482,6 +921,7 @@ func (m *Model) SelectNode(nodeID string) {
 	m.editingField = false
 	m.rebuildScene()
 	m.vectorDirty = true
+	m.maybeNotifySelectionChange()
 }
 
 // SelectEdge selects edge on the canvas.
@@ -494,6 +934,7 @@ func (m *Model) SelectEdge(edge nodegraph.EdgeSpec) {
 			m.editingField = false
 			m.rebuildScene()
 			m.vectorDirty = true
+			m.maybeNotifySelectionChange()
 			return
 		}
 	}
@@ -509,19 +950,27 @@ func (m *Model) SelectGroup(groupID string) {
 	m.editingField = false
 	m.rebuildScene()
 	m.vectorDirty = true
+	m.maybeNotifySelectionChange()
 }
 
 // ApplyEdits applies declarative EditOps to the current editor spec, enforcing
 // static compatibility/cycle/parameter invariants, recording undo history, and
 // invoking Options.Commit when the resulting graph is complete.
 func (m *Model) ApplyEdits(ops ...nodegraph.EditOp) (tea.Cmd, error) {
+	return m.ApplyEditsWithUndo(true, ops...)
+}
+
+// ApplyEditsWithUndo applies declarative EditOps to the current editor spec,
+// recording an undo snapshot only when recordUndo is true (allowing live
+// slider scrubbing to coalesce into a single undo entry per drag gesture).
+func (m *Model) ApplyEditsWithUndo(recordUndo bool, ops ...nodegraph.EditOp) (tea.Cmd, error) {
 	candidate, err := nodegraph.ApplyEdits(m.spec, ops...)
 	if err != nil {
 		m.lastErr = err
 		m.statusMsg = err.Error()
 		return nil, err
 	}
-	return m.commitCandidate(candidate, true)
+	return m.commitCandidate(candidate, recordUndo)
 }
 
 // ReplaceSpec transactionally commits next into the editor (validating, pushing
@@ -662,7 +1111,7 @@ func (m *Model) SetLayoutOptions(opts LayoutOptions) {
 // to Sugiyama/Kahn left-to-right columns with card-height-aware spacing and
 // port-aware barycentric wire crossing reduction).
 func (m *Model) AutoLayout() (tea.Cmd, error) {
-	ops := AutoLayoutOpsWith(m.spec, m.registry, m.layoutOpts)
+	ops := AutoLayoutOpsWithScene(m.spec, m.registry, m.currentSceneOptions())
 	if len(ops) == 0 {
 		return nil, nil
 	}
@@ -1150,6 +1599,7 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 		}
 	}
 
+	m.maybeNotifySelectionChange()
 	return m, tea.Batch(cmds...)
 }
 
@@ -1338,13 +1788,23 @@ func (m *Model) renderCanvasArea(cols, rows int) string {
 	return grid.Render(image.Rect(0, 0, cols, rows))
 }
 
+func (m *Model) currentSceneOptions() SceneOptions {
+	return SceneOptions{
+		Layout:          m.layoutOpts,
+		ParamsExpanded:  m.paramsExpanded,
+		PreviewExpanded: m.previewExpanded,
+		NodePreviews:    m.nodePreviews,
+		ViewerNodeID:    m.viewerNodeID,
+	}
+}
+
 func (m *Model) rebuildScene() {
 	t0 := time.Now()
 	var preview *WireDragPreview
 	if m.drag.kind == dragWire && m.drag.wire.Active {
 		preview = &m.drag.wire
 	}
-	m.scene = BuildSceneWithLayout(m.spec, m.registry, m.sel, preview, m.layoutOpts)
+	m.scene = BuildSceneWithOptions(m.spec, m.registry, m.sel, preview, m.currentSceneOptions())
 	if m.drag.kind == dragMarquee {
 		r := NormalizedRect(m.drag.startWorld, m.drag.curWorld)
 		m.scene.Marquee = &r
@@ -1375,6 +1835,26 @@ func (m *Model) rebuildScene() {
 		m.perf.MaxSceneBuild = dur
 	}
 	m.perf.TotalSceneBuild += dur
+
+	if !sameSelection(m.lastNotifiedSel, m.sel) {
+		m.lastNotifiedSel = m.Selection()
+		if m.onSelChange != nil {
+			m.onSelChange(m.Selection())
+		}
+	}
+}
+
+func sameSelection(a, b Selection) bool {
+	if a.Group != b.Group || !slices.Equal(a.Nodes, b.Nodes) {
+		return false
+	}
+	if (a.Edge == nil) != (b.Edge == nil) {
+		return false
+	}
+	if a.Edge != nil && *a.Edge != *b.Edge {
+		return false
+	}
+	return true
 }
 
 func (m *Model) fitCameraInitial() {
@@ -1438,6 +1918,32 @@ func (m *Model) sanitizeSelection() {
 		if _, ok := m.spec.Groups[m.sel.Group]; !ok {
 			m.sel.Group = ""
 		}
+	}
+	watchChanged := false
+	for id := range m.paramsExpanded {
+		if _, ok := m.spec.Nodes[id]; !ok {
+			delete(m.paramsExpanded, id)
+		}
+	}
+	for id := range m.previewExpanded {
+		if _, ok := m.spec.Nodes[id]; !ok {
+			delete(m.previewExpanded, id)
+			watchChanged = true
+		}
+	}
+	for id := range m.nodePreviews {
+		if _, ok := m.spec.Nodes[id]; !ok {
+			delete(m.nodePreviews, id)
+		}
+	}
+	if m.viewerNodeID != "" {
+		if _, ok := m.spec.Nodes[m.viewerNodeID]; !ok {
+			m.viewerNodeID = ""
+			watchChanged = true
+		}
+	}
+	if watchChanged {
+		m.notifyWatchChange()
 	}
 }
 
@@ -1605,7 +2111,8 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 		absInt((localRow-1)-m.lastPureClickRow) <= 1
 
 	hit := m.hitTestAt(worldPt)
-	if isDoubleClick {
+	isInlineCtrl := hit.Kind == HitNode && (hit.ToggleCollapse || hit.ToggleParams || hit.TogglePreview || hit.ToggleViewer || hit.ParamAction != ParamActionNone)
+	if isDoubleClick && !isInlineCtrl {
 		m.lastPureClickAt = time.Time{}
 		m.pendingPureClick = false
 		return tea.Batch(modalCloseCmd, m.handleCanvasDoubleClick(hit, worldPt))
@@ -1679,6 +2186,34 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 			}
 			cmd, _ := m.ApplyEdits(nodegraph.SetNodeCollapsed(hit.NodeID, !cur))
 			return tea.Batch(modalCloseCmd, cmd)
+		}
+		if hit.ToggleParams {
+			m.pendingPureClick = false
+			if !m.sel.HasNode(hit.NodeID) {
+				m.sel = Selection{Nodes: []string{hit.NodeID}}
+			}
+			return tea.Batch(modalCloseCmd, m.ToggleNodeParams(hit.NodeID))
+		}
+		if hit.TogglePreview {
+			m.pendingPureClick = false
+			if !m.sel.HasNode(hit.NodeID) {
+				m.sel = Selection{Nodes: []string{hit.NodeID}}
+			}
+			return tea.Batch(modalCloseCmd, m.ToggleNodePreview(hit.NodeID))
+		}
+		if hit.ToggleViewer {
+			m.pendingPureClick = false
+			if !m.sel.HasNode(hit.NodeID) {
+				m.sel = Selection{Nodes: []string{hit.NodeID}}
+			}
+			return tea.Batch(modalCloseCmd, m.ToggleViewerNode(hit.NodeID))
+		}
+		if hit.ParamAction != ParamActionNone && hit.ParamRow != nil {
+			m.pendingPureClick = false
+			if !m.sel.HasNode(hit.NodeID) {
+				m.sel = Selection{Nodes: []string{hit.NodeID}}
+			}
+			return tea.Batch(modalCloseCmd, m.handleInlineParamClick(hit, worldPt))
 		}
 		if ev.Mod&tea.ModShift != 0 {
 			if m.sel.HasNode(hit.NodeID) {
@@ -1900,8 +2435,19 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 				}
 				nextText = fmt.Sprintf("Wire %s -> %s [%s] — double-click to splice, right-click for menu", nextHit.Edge.From, nextHit.Edge.To, kind)
 			case HitNode:
-				if ns, ok := m.spec.Nodes[nextHit.NodeID]; ok {
-					nextText = fmt.Sprintf("Node %s (%s) — drag to move, double-click to inspect, right-click for menu", nextHit.NodeID, ns.Type)
+				switch {
+				case nextHit.ToggleViewer:
+					nextText = fmt.Sprintf("Tap %s outlet into Studio Viewer (t)", nextHit.NodeID)
+				case nextHit.ToggleParams:
+					nextText = fmt.Sprintf("Toggle inline parameter drawer on %s (w)", nextHit.NodeID)
+				case nextHit.TogglePreview:
+					nextText = fmt.Sprintf("Toggle live output preview on %s (o)", nextHit.NodeID)
+				case nextHit.ParamKey != "":
+					nextText = fmt.Sprintf("Param %s.%s — click or drag slider to adjust", nextHit.NodeID, nextHit.ParamKey)
+				default:
+					if ns, ok := m.spec.Nodes[nextHit.NodeID]; ok {
+						nextText = fmt.Sprintf("Node %s (%s) — drag to move, double-click to inspect, right-click for menu", nextHit.NodeID, ns.Type)
+					}
 				}
 			case HitGroup:
 				if g, ok := m.spec.Groups[nextHit.GroupID]; ok {
@@ -1919,11 +2465,26 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 	}
 
 	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
-	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragZoom && m.drag.kind != dragMarquee {
+	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragZoom && m.drag.kind != dragMarquee && m.drag.kind != dragParamSlider {
 		return nil
 	}
 
 	switch m.drag.kind {
+	case dragParamSlider:
+		if !inCanvas {
+			localCol := ev.X - m.offsetX
+			canvasCols, _ := m.splitColumns()
+			if m.mode == RenderGrid {
+				worldPt = m.cam.GridToWorld(float64(localCol), 0)
+			} else {
+				pxW, _ := m.canvasVectorPixelSize(max(1, canvasCols), max(4, m.rows-2))
+				sx := (float64(localCol) + 0.5) * (float64(pxW) / float64(max(1, canvasCols)))
+				worldPt = m.cam.ScreenToWorld(sx, 0)
+			}
+		}
+		m.drag.moved = true
+		return m.scrubInlineSliderAt(worldPt.X)
+
 	case dragZoom:
 		// Compute continuous screen-space delta even if cursor drags past canvas edge.
 		localCol := ev.X - m.offsetX
@@ -2134,6 +2695,9 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 	}()
 
 	switch m.drag.kind {
+	case dragParamSlider:
+		return nil
+
 	case dragPan:
 		if m.drag.rightClickCandidate && !m.drag.moved {
 			m.openContextMenuAt(m.drag.rightClickCol, m.drag.rightClickRow, m.drag.startWorld)
@@ -2306,7 +2870,13 @@ func sameHoverTarget(a, b HitResult) bool {
 	case HitPort:
 		return a.Port.NodeID == b.Port.NodeID && a.Port.Name == b.Port.Name && a.Port.IsOutlet == b.Port.IsOutlet
 	case HitNode:
-		return a.NodeID == b.NodeID
+		return a.NodeID == b.NodeID &&
+			a.ToggleCollapse == b.ToggleCollapse &&
+			a.ToggleParams == b.ToggleParams &&
+			a.TogglePreview == b.TogglePreview &&
+			a.ToggleViewer == b.ToggleViewer &&
+			a.ParamKey == b.ParamKey &&
+			a.ParamAction == b.ParamAction
 	case HitWire:
 		return a.Edge == b.Edge
 	case HitGroup:
@@ -2424,6 +2994,12 @@ func buildDefaultNodeSpec(def nodegraph.TypeDef, x, y float64) nodegraph.NodeSpe
 			Y: math.Round(y),
 		},
 	}
+}
+
+// ParseParamInput parses a user-entered string according to def.Type, returning
+// deleteParam=true when raw is blank for an optional parameter (reverting to default).
+func ParseParamInput(def nodegraph.ParamDef, raw string) (any, bool, error) {
+	return parseParamInput(def, raw)
 }
 
 func parseParamInput(def nodegraph.ParamDef, raw string) (any, bool, error) {

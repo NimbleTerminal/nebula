@@ -69,6 +69,8 @@ func (k activeDragKind) String() string {
 		return "wire"
 	case dragMarquee:
 		return "marquee"
+	case dragParamSlider:
+		return "param_slider"
 	default:
 		return "none"
 	}

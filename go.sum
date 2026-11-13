@@ -138,6 +138,8 @@ nimbleterminal.dev/ntgpuimage v0.6.0 h1:qXFZNrRSou//oO48AfdLvtOeb1bpP3OjOAxVZb16
 nimbleterminal.dev/ntgpuimage v0.6.0/go.mod h1:7CoWlPnRbzwhf28Xy4QB3oXTiIx8yGPpKNiruj5NqJ4=
 nimbleterminal.dev/nthtml v0.5.0 h1:5AF85MTBdd0B5QMLknXWxxzWeZkzz7MZDrPoIfkZHZE=
 nimbleterminal.dev/nthtml v0.5.0/go.mod h1:QINC5j1EqErrjnVTpn3pu6xnc/Q8e/t34n4j9DvdRjA=
+nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9 h1:CtbYtjEhuWVtDy0ahrqyeKMmE6gRs8X0ou3kAce+J2w=
+nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9/go.mod h1:fAldxVl/qtMf3OenjuVeTF5lapaCwEeK9qYDWM+gtIk=
 nimbleterminal.dev/ntmediabox v0.2.0 h1:NTbk3DKZ+cD3fzQvEQ3qnF3ZxrlfXhY2ZV+P1tLDcag=
 nimbleterminal.dev/ntmediabox v0.2.0/go.mod h1:uW9BF/dDszKo+QtOp7n1ZX7UzBqh/HCQ3G3J19CnAs0=
 nimbleterminal.dev/ntmediabox/pkg/mediabox v0.2.0 h1:ZgVXiPkIiXZT/S9NnjgfXhrceDKNbgTLsOF6JWgWUCE=

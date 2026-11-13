@@ -17,6 +17,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/nodegraph"
@@ -378,5 +379,483 @@ edges:
 	}
 	if !strings.Contains(st.View().Content, "StudioWireframe3D") {
 		t.Fatalf("expected wireframe caption in Studio View(), got:\n%s", st.View().Content)
+	}
+}
+
+func TestStudioParamDockIntermediateTapAndABCompare(t *testing.T) {
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: studio-tap-inspector
+nodes:
+  video:
+    type: source/video@1
+    params:
+      source: synth:greenscreen
+      width: 96
+      height: 54
+      fps: 0
+    ui: {x: 40, y: 100}
+  stage1:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: grade
+      strength: 0.8
+      threshold: 0.5
+    ui: {x: 340, y: 100}
+  stage2:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: invert
+      strength: 1.0
+      threshold: 0.5
+    ui: {x: 640, y: 100}
+  monitor:
+    type: surface/video@1
+    capabilities: [gpu]
+    params:
+      columns: 32
+      max_rows: 10
+      title: FinalBroadcastOut
+    ui: {x: 940, y: 100}
+edges:
+  - from: video.frame
+    to: stage1.texture
+  - from: stage1.texture
+    to: stage2.texture
+  - from: stage2.texture
+    to: monitor.texture
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec:         spec,
+		Catalog:             nodes.DefaultCatalog(),
+		Policy:              nebula.Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("gpu")}},
+		Clock:               clk,
+		Mode:                editor.RenderGrid,
+		Layout:              LayoutSplit,
+		Width:               144,
+		Height:              38,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	stepCmd := func(cmd tea.Cmd) {
+		var walk func(tea.Cmd, int)
+		walk = func(c tea.Cmd, depth int) {
+			if c == nil || depth > 6 {
+				return
+			}
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if _, isPump := msg.(pumpTickMsg); isPump {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					walk(sub, depth+1)
+				}
+				return
+			}
+			_, next := st.Update(msg)
+			walk(next, depth+1)
+		}
+		walk(cmd, 0)
+	}
+	stepCmd(st.Init())
+
+	pumpFrame := func() {
+		t.Helper()
+		if err := st.Engine().SendInput(ctx, "video", "trigger", nebula.BangValue()); err != nil {
+			t.Fatalf("SendInput(video.trigger): %v", err)
+		}
+		_ = st.Engine().Barrier(ctx)
+		_, _ = clk.Advance(ctx, 16*time.Millisecond)
+		_ = st.Engine().Barrier(ctx)
+		stepCmd(st.DrainEngineEvents())
+	}
+
+	// 1. Render initial frame and verify ntimgui Parameter & Tap Dock renders for stage1.
+	st.Editor().SelectNode("stage1")
+	pumpFrame()
+
+	view0 := st.View().Content
+	if !strings.Contains(view0, "INSPECTOR & TAP DOCK") || !strings.Contains(view0, "Parameters · stage1") {
+		t.Fatalf("expected ntimgui Parameter Dock for stage1 in Studio View(), got:\n%s", view0)
+	}
+	initialEdges := len(st.Editor().Spec().Edges)
+
+	// 2. Verify 'n' / 'p' still cycle canvas selection, while Ctrl+P pins Parameter Dock to stage1!
+	st.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	afterNext := st.Editor().Selection().PrimaryNode()
+	if afterNext == "stage1" {
+		t.Fatalf("expected 'n' to advance selection from stage1, still got %q", afterNext)
+	}
+	st.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	if got := st.Editor().Selection().PrimaryNode(); got != "stage1" {
+		t.Fatalf("expected 'p' on canvas to cycle back to stage1, got %q", got)
+	}
+	st.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	if st.PinnedParamNode() != "stage1" {
+		t.Fatalf("expected PinnedParamNode() == stage1 after Ctrl+P, got %q", st.PinnedParamNode())
+	}
+	st.Editor().SelectNode("stage2")
+	viewPinned := st.View().Content
+	if !strings.Contains(viewPinned, "INSPECTOR [PINNED: stage1]") || !strings.Contains(viewPinned, "Parameters · stage1") {
+		t.Fatalf("expected dock to stay pinned on stage1 after selecting stage2, got:\n%s", viewPinned)
+	}
+
+	// 3. Tap intermediate node stage1 into Studio Viewer AND open on-card live preview on stage1!
+	// Note: because Engine caches lastOutlets and SetTap sets ReplayCached: true, tapping stage1
+	// immediately replays its cached GPU texture without needing another source trigger!
+	stepCmd(st.Editor().SetViewerNode("stage1"))
+	stepCmd(st.Editor().SetNodePreviewExpanded("stage1", true))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = st.Engine().Barrier(ctx)
+		stepCmd(st.DrainEngineEvents())
+		if _, ok := st.LastTappedEvent("stage1"); ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tapEv, hasTap := st.LastTappedEvent("stage1")
+	if !hasTap || tapEv.Frame == nil {
+		t.Fatalf("expected cached replay OutletTapEvent with non-nil Frame for stage1, got hasTap=%v ev=%+v", hasTap, tapEv)
+	}
+	if len(st.Editor().Spec().Edges) != initialEdges {
+		t.Fatalf("intermediate tap must never mutate graph edges: got %d, want %d", len(st.Editor().Spec().Edges), initialEdges)
+	}
+	if st.Engine().GPUStats().PreviewReads == 0 {
+		t.Fatalf("expected GPUStats().PreviewReads > 0 for intermediate GPU texture tap")
+	}
+
+	// Verify on-card live thumbnail preview was populated on stage1!
+	cardPrev, hasCardPrev := st.Editor().NodePreview("stage1")
+	if !hasCardPrev || !cardPrev.Active || cardPrev.Image == nil {
+		t.Fatalf("expected on-card live thumbnail preview on stage1, got has=%v prev=%+v", hasCardPrev, cardPrev)
+	}
+
+	viewTap := st.View().Content
+	if !strings.Contains(viewTap, "TAP VIEWER · stage1.texture") {
+		t.Fatalf("expected TAP VIEWER header for stage1.texture, got:\n%s", viewTap)
+	}
+
+	// 4. Enable A/B Split-Screen Wipe Compare ('m') between intermediate stage1 and final monitor!
+	_, cmdAB := st.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	stepCmd(cmdAB)
+	if !st.ABCompare() {
+		t.Fatal("expected ABCompare() == true after pressing 'm'")
+	}
+	viewAB := st.View().Content
+	if !strings.Contains(viewAB, "A/B COMPARE · stage1.texture ⇄ monitor") {
+		t.Fatalf("expected A/B COMPARE header, got:\n%s", viewAB)
+	}
+
+	// Verify composeABFrame pixel layout directly: stage1 (graded) vs final surface (inverted) + cyan divider!
+	abImg := composeABFrame(tapEv.Frame.RGBA(), st.lastSurfaceRGBA)
+	if abImg == nil || abImg.Bounds().Empty() {
+		t.Fatal("expected non-empty A/B composite frame")
+	}
+	midX := abImg.Bounds().Dx() / 2
+	midY := abImg.Bounds().Dy() / 2
+	divPx := abImg.RGBAAt(midX, midY)
+	if divPx.R != 56 || divPx.G != 189 || divPx.B != 248 {
+		t.Fatalf("expected cyan #38BDF8 divider at splitX=%d, got %+v", midX, divPx)
+	}
+	leftSample := abImg.RGBAAt(midX/2, midY)
+	rightSample := abImg.RGBAAt(midX+midX/2, midY)
+	if leftSample == rightSample {
+		t.Fatalf("expected A (stage1 graded) and B (stage2 inverted) halves to differ, both were %+v", leftSample)
+	}
+
+	// 5. Follow-Selection Tap ('T'): clear explicit tap, enable Follow-Selection, and verify clicking
+	// upstream nodes switches the active tap while clicking the surface node returns to Live Surface!
+	stepCmd(st.Editor().SetViewerNode(""))
+	_, cmdFollow := st.Update(tea.KeyPressMsg{Code: 'T', Text: "T"})
+	stepCmd(cmdFollow)
+	if !st.FollowSelectionTap() {
+		t.Fatal("expected FollowSelectionTap() == true after pressing 'T'")
+	}
+	st.Editor().SelectNode("video")
+	if got := st.ActiveViewerTap(); got != "video" {
+		t.Fatalf("expected Follow-Selection on 'video' to set ActiveViewerTap='video', got %q", got)
+	}
+	st.Editor().SelectNode("monitor") // surface/video@1 has 0 outlets -> shows Live Surface!
+	if got := st.ActiveViewerTap(); got != "" {
+		t.Fatalf("expected Follow-Selection on surface 'monitor' to return to Live Surface (''), got %q", got)
+	}
+
+	// 6. Click the [Reset] button directly inside the ntimgui dock to reset pinned stage1 parameters!
+	dx, dy, dw, dh, ok := st.dockScreenBounds()
+	if !ok {
+		t.Fatal("expected visible ntimgui dock bounds")
+	}
+	dockLines := strings.Split(st.renderParamsDock(dw, dh), "\n")
+	if len(dockLines) < 2 {
+		t.Fatalf("expected at least 2 dock lines, got %d", len(dockLines))
+	}
+	plainRow1 := ansi.Strip(dockLines[1])
+	idx := strings.Index(plainRow1, "Reset")
+	if idx < 0 {
+		t.Fatalf("expected Reset button on dock action row 1, got %q", plainRow1)
+	}
+	// Use rune offset for terminal column X!
+	resetX := dx + len([]rune(plainRow1[:idx])) + 1
+	_, clickCmd := st.Update(tea.MouseClickMsg{X: resetX, Y: dy + 1, Button: tea.MouseLeft})
+	stepCmd(clickCmd)
+	_, relCmd := st.Update(tea.MouseReleaseMsg{X: resetX, Y: dy + 1, Button: tea.MouseLeft})
+	stepCmd(relCmd)
+
+	if len(st.Editor().Spec().Nodes["stage1"].Params) != 0 {
+		t.Fatalf("expected clicking ntimgui [Reset] to clear overridden optional params on pinned stage1, got %+v",
+			st.Editor().Spec().Nodes["stage1"].Params)
+	}
+
+	// 7. Toggle hiding and restoring the Parameter Dock ('D').
+	_, hideCmd := st.Update(tea.KeyPressMsg{Code: 'D', Text: "D"})
+	stepCmd(hideCmd)
+	if st.ParamsDockVisible() {
+		t.Fatal("expected ParamsDockVisible() == false after pressing 'D'")
+	}
+	if !strings.Contains(st.View().Content, "HOT-RELOAD & DIAGNOSTICS") {
+		t.Fatal("expected fallback compact telemetry block when Parameter Dock is hidden")
+	}
+}
+
+func TestStudioNoFreezeRegressions(t *testing.T) {
+	spec, err := nodegraph.ParseYAML([]byte(`
+version: 1
+name: studio_freeze_regressions
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: ["net:example.com"]
+    params:
+      url: "https://example.com/feed.json"
+      poll: "30s"
+    ui: {x: 80, y: 80}
+  vid:
+    type: source/video@1
+    params:
+      source: "synth:smpte"
+      width: 64
+      height: 36
+    ui: {x: 80, y: 240}
+  fx:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: grade
+      strength: 0.65
+    ui: {x: 360, y: 240}
+  out_log:
+    type: surface/log@1
+    ui: {x: 360, y: 80}
+edges:
+  - from: hn.body
+    to: out_log.in
+  - from: vid.frame
+    to: fx.texture
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 13, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec: spec,
+		Catalog:     nodes.DefaultCatalog(),
+		Policy: nebula.Policy{
+			Grants: []nodegraph.Capability{
+				nodegraph.MustParseCapability("net:example.com"),
+				nodegraph.MustParseCapability("gpu"),
+			},
+			HTTPTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader([]byte(`[{"id":1}]`))),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		},
+		Clock:               clk,
+		Mode:                editor.RenderGrid,
+		Layout:              LayoutSplit,
+		Width:               112,
+		Height:              32,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	// Render once so topButtons and dock widgets have valid screen coordinates.
+	_ = st.View()
+
+	// 1. Focus TextInput in ntimgui dock ("poll" on node "hn"), then click top-bar "Graph" pill:
+	// keyboard MUST NOT stay permanently captured by hidden dock!
+	st.Editor().SelectNode("hn")
+	_ = st.View()
+	dx, dy, dw, dh, ok := st.dockScreenBounds()
+	if !ok {
+		t.Fatal("expected visible dock bounds")
+	}
+	dockPlain := strings.Split(ansi.Strip(st.renderParamsDock(dw, dh)), "\n")
+	pollRow := -1
+	for r, line := range dockPlain {
+		if strings.Contains(line, "poll") {
+			pollRow = r
+			break
+		}
+	}
+	if pollRow < 0 {
+		t.Fatalf("expected 'poll' TextInput row in dock, got:\n%s", strings.Join(dockPlain, "\n"))
+	}
+	st.Update(tea.MouseClickMsg{X: dx + 4, Y: dy + pollRow, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: dx + 4, Y: dy + pollRow, Button: tea.MouseLeft})
+	if !st.WantCaptureKeyboard() {
+		t.Fatal("expected clicking 'poll' TextInput to capture keyboard while dock is focused")
+	}
+
+	// Click top-bar "Graph" pill (row 0) while TextInput is active.
+	var graphBtn *topBarButton
+	for i := range st.topButtons {
+		if st.topButtons[i].id == "graph" {
+			graphBtn = &st.topButtons[i]
+			break
+		}
+	}
+	if graphBtn == nil {
+		t.Fatal("expected 'graph' pill in topButtons")
+	}
+	st.Update(tea.MouseClickMsg{X: graphBtn.startCol + 1, Y: 0, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: graphBtn.startCol + 1, Y: 0, Button: tea.MouseLeft})
+	if st.WantCaptureKeyboard() {
+		t.Fatal("regression: dock WantCaptureKeyboard() stayed true after switching to Graph Full layout!")
+	}
+
+	// Return to Split layout via keyboard ('F') — proves keyboard shortcuts are responsive!
+	st.Update(tea.KeyPressMsg{Code: 'F', Text: "F"}) // OUTPUT FULL
+	st.Update(tea.KeyPressMsg{Code: 'F', Text: "F"}) // SPLIT
+	if st.layout != LayoutSplit {
+		t.Fatalf("expected 'F' shortcut to cycle back to LayoutSplit, got %v", st.layout)
+	}
+
+	// Focus TextInput again and verify 'Esc' immediately exits keyboard capture!
+	_ = st.View()
+	dx, dy, _, _, _ = st.dockScreenBounds()
+	st.Update(tea.MouseClickMsg{X: dx + 4, Y: dy + pollRow, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: dx + 4, Y: dy + pollRow, Button: tea.MouseLeft})
+	if !st.WantCaptureKeyboard() {
+		t.Fatal("expected 'poll' TextInput to capture keyboard")
+	}
+	st.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if st.WantCaptureKeyboard() {
+		t.Fatal("expected Esc to exit dock TextInput keyboard capture immediately")
+	}
+
+	// 2. View() purity: holding MouseDown on SliderFloat ("strength" on node "fx") and calling View()
+	// repeatedly must NEVER trigger Engine.Reload storms!
+	st.Editor().SelectNode("fx")
+	_ = st.View()
+	dx, dy, dw, dh, ok = st.dockScreenBounds()
+	if !ok {
+		t.Fatal("expected visible dock bounds for fx")
+	}
+	dockPlain = strings.Split(ansi.Strip(st.renderParamsDock(dw, dh)), "\n")
+	strengthRow := -1
+	for r, line := range dockPlain {
+		if strings.Contains(line, "strength") {
+			strengthRow = r
+			break
+		}
+	}
+	if strengthRow < 0 {
+		t.Fatalf("expected 'strength' SliderFloat row in dock, got:\n%s", strings.Join(dockPlain, "\n"))
+	}
+	// Press and hold mouse on SliderFloat without releasing yet.
+	st.Update(tea.MouseClickMsg{X: dx + dw/2, Y: dy + strengthRow, Button: tea.MouseLeft})
+	reloadsAfterPress := st.Engine().Stats().Reloads
+	for range 20 {
+		st.dockDirty = true
+		_ = st.View()
+	}
+	if got := st.Engine().Stats().Reloads; got != reloadsAfterPress {
+		t.Fatalf("regression: View() mutated engine state / triggered reloads while slider held: got %d reloads, want %d",
+			got, reloadsAfterPress)
+	}
+	// Release mouse outside dock (over left canvas) -> dock MouseDown & Active must still clear!
+	st.Update(tea.MouseReleaseMsg{X: 5, Y: 5, Button: tea.MouseLeft})
+	if st.dockUI.Input.MouseDown || st.dockUI.Active != 0 {
+		t.Fatalf("regression: cross-pane MouseRelease left dock stuck: MouseDown=%v Active=%d",
+			st.dockUI.Input.MouseDown, st.dockUI.Active)
+	}
+
+	// 3. Cross-pane canvas drag released over dock must clear editor.IsDragging()!
+	// Right-drag pan on canvas starting at (10, 6), moving into dock, and releasing inside dock.
+	st.Update(tea.MouseClickMsg{X: 10, Y: 6, Button: tea.MouseRight})
+	st.Update(tea.MouseMotionMsg{X: dx + 4, Y: dy + 2, Button: tea.MouseRight})
+	if !st.Editor().IsDragging() {
+		t.Fatal("expected canvas pan drag to be active before release")
+	}
+	st.Update(tea.MouseReleaseMsg{X: dx + 4, Y: dy + 2, Button: tea.MouseRight})
+	if st.Editor().IsDragging() {
+		t.Fatal("regression: canvas drag stayed stuck when released over right-pane dock!")
+	}
+
+	// 4. Exact-row viewport invariant across narrow & wide terminal sizes (no soft-wrap overflow).
+	st.abCompare = true
+	_ = st.Editor().SetViewerNode("fx")
+	sizes := [][2]int{
+		{44, 14},
+		{76, 20},
+		{80, 24},
+		{96, 28},
+		{118, 34},
+		{160, 45},
+	}
+	for _, layout := range []LayoutMode{LayoutSplit, LayoutGraphFull, LayoutOutputFull} {
+		st.layout = layout
+		for _, sz := range sizes {
+			w, h := sz[0], sz[1]
+			st.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			lines := strings.Split(st.View().Content, "\n")
+			if len(lines) != h {
+				t.Fatalf("layout=%v size=%dx%d produced %d lines (want exact %d — causes terminal scroll corruption!)",
+					layout, w, h, len(lines), h)
+			}
+			for rowIdx, line := range lines {
+				if sw := ansi.StringWidth(line); sw > w {
+					t.Fatalf("layout=%v size=%dx%d row %d exceeded width: got %d cols > %d",
+						layout, w, h, rowIdx, sw, w)
+				}
+			}
+		}
+	}
+
+	// 5. Pressing 'q' cleanly emits tea.QuitMsg!
+	_, quitCmd := st.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
+	if quitCmd == nil {
+		t.Fatal("expected 'q' to return non-nil quit command")
 	}
 }

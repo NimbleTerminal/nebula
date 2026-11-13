@@ -49,13 +49,13 @@ func studioHelpBindings(capturing bool) helpKeys {
 	return helpKeys{
 		bindAction("Layout", "F"),
 		bindAction("Vector/Grid", "v"),
+		bindAction("Params", "w"),
+		bindAction("Preview", "o"),
+		bindAction("Tap", "t"),
+		bindAction("A/B", "m"),
 		bindAction("Trigger", "b"),
 		bindAction("Add node", "a"),
 		bindAction("Inspector", "i"),
-		bindAction("Connect", "c"),
-		bindAction("Auto-layout", "L"),
-		bindAction("Undo", "u"),
-		bindAction("Redo", "U"),
 		bindAction("Export YAML", "ctrl+s"),
 		bindAction("Help", "?"),
 		bindAction("Quit", "q"),
@@ -150,7 +150,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 
 	wrapped, err := bubblehelp.NewModelWithFallback(st, func(inner tea.Model) bubblehelp.Description {
 		m := inner.(*studio.Model)
-		capturing := m.Editor() != nil && m.Editor().WantCaptureKeyboard()
+		capturing := m.WantCaptureKeyboard()
 		stats := m.Engine().Stats()
 		gpuStats := m.Engine().GPUStats()
 		summary := fmt.Sprintf("%s · deliveries=%d reloads=%d", preset.ID, stats.Delivered, stats.Reloads)

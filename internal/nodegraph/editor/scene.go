@@ -6,8 +6,11 @@ package editor
 import (
 	"cmp"
 	"fmt"
+	"image"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 
 	"nimbleterminal.dev/nebula/internal/nodegraph"
 )
@@ -15,19 +18,24 @@ import (
 // World-space layout constants (1.0 zoom = 1 world unit per pixel in vector
 // mode, and 10x20 world units per terminal cell in grid mode).
 const (
-	DefaultNodeWidth    = 216.0
-	HeaderHeight        = 30.0
-	PortRowHeight       = 22.0
-	SummaryRowHeight    = 20.0
-	CardBottomPad       = 10.0
-	CollapsedNodeHeight = 36.0
-	PortSocketRadius    = 6.0
-	PortHitRadius       = 13.0
-	WireHitThreshold    = 9.0
-	GroupPadX           = 24.0
-	GroupPadTop         = 36.0
-	GroupPadBottom      = 20.0
-	GroupHeaderHeight   = 26.0
+	DefaultNodeWidth     = 216.0
+	ExpandedNodeWidth    = 244.0
+	HeaderHeight         = 30.0
+	PortRowHeight        = 22.0
+	SummaryRowHeight     = 20.0
+	DrawerHeaderHeight   = 20.0
+	InlineParamRowHeight = 22.0
+	MaxInlineParamRows   = 8
+	PreviewBoxHeight     = 100.0
+	CardBottomPad        = 10.0
+	CollapsedNodeHeight  = 36.0
+	PortSocketRadius     = 6.0
+	PortHitRadius        = 13.0
+	WireHitThreshold     = 9.0
+	GroupPadX            = 24.0
+	GroupPadTop          = 36.0
+	GroupPadBottom       = 20.0
+	GroupHeaderHeight    = 26.0
 
 	MinZoom = 0.15
 	MaxZoom = 4.00
@@ -289,6 +297,74 @@ const (
 	PortCompatInvalid
 )
 
+// NodePreview holds a host-supplied live output preview for a single node card
+// (an RGBA thumbnail for frame/texture outlets and/or formatted text lines for
+// table, document, JSON, or scalar outlets).
+type NodePreview struct {
+	Image   *image.RGBA
+	Lines   []string
+	Summary string
+	Outlet  string
+	Active  bool
+}
+
+// InlineParamKind classifies the interactive control rendered inside a node's
+// collapsible inline parameter drawer.
+type InlineParamKind uint8
+
+const (
+	InlineParamText InlineParamKind = iota
+	InlineParamEnum
+	InlineParamBool
+	InlineParamFloat
+	InlineParamInt
+)
+
+// InlineParamAction identifies which sub-control of an InlineParamRow was hit.
+type InlineParamAction uint8
+
+const (
+	ParamActionNone InlineParamAction = iota
+	ParamActionToggleBool
+	ParamActionEnumPrev
+	ParamActionEnumNext
+	ParamActionStepDec
+	ParamActionStepInc
+	ParamActionScrubSlider
+	ParamActionEditInspector
+)
+
+// InlineParamRow describes a single parameter row inside a node card's
+// collapsible inline parameter drawer.
+type InlineParamRow struct {
+	Key          string
+	Label        string
+	DisplayValue string
+	Kind         InlineParamKind
+	Fraction     float64
+	HasRange     bool
+	Min          float64
+	Max          float64
+	BoolVal      bool
+	EnumValues   []string
+	ParamDef     nodegraph.ParamDef
+	Bounds       Rect
+	ControlRect  Rect
+	TrackRect    Rect
+	DecRect      Rect
+	IncRect      Rect
+}
+
+// SceneOptions configures layout, expanded inline drawers, and live previews
+// when building a Scene.
+type SceneOptions struct {
+	Layout          LayoutOptions
+	ParamsExpanded  map[string]bool
+	PreviewExpanded map[string]bool
+	NodePreviews    map[string]NodePreview
+	ViewerNodeID    string
+}
+
 // NodeBox is the computed visual geometry of a single node or collapsed group proxy.
 type NodeBox struct {
 	ID           string
@@ -304,6 +380,23 @@ type NodeBox struct {
 	ParamSummary []string
 	Inlets       []PortAnchor
 	Outlets      []PortAnchor
+
+	HasParams        bool
+	ParamsOpen       bool
+	ParamRows        []InlineParamRow
+	ParamsHeaderRect Rect
+
+	HasOutlets         bool
+	PreviewOpen        bool
+	Preview            *NodePreview
+	PreviewHeaderRect  Rect
+	PreviewContentRect Rect
+
+	ViewerActive      bool
+	ViewerBadgeRect   Rect
+	ParamsBadgeRect   Rect
+	PreviewBadgeRect  Rect
+	CollapseBadgeRect Rect
 }
 
 // GroupBox is the computed visual geometry of an editor UI group.
@@ -461,6 +554,18 @@ func BuildSceneWithLayout(
 	drag *WireDragPreview,
 	layoutOpts LayoutOptions,
 ) *Scene {
+	return BuildSceneWithOptions(spec, reg, sel, drag, SceneOptions{Layout: layoutOpts})
+}
+
+// BuildSceneWithOptions computes a deterministic Scene including any expanded
+// inline parameter drawers, live output preview drawers, and viewer tap badges.
+func BuildSceneWithOptions(
+	spec *nodegraph.Spec,
+	reg *nodegraph.Registry,
+	sel Selection,
+	drag *WireDragPreview,
+	sceneOpts SceneOptions,
+) *Scene {
 	sc := &Scene{
 		NodeByID: make(map[string]int),
 	}
@@ -491,7 +596,7 @@ func BuildSceneWithLayout(
 	}
 
 	// Deterministic fallback coordinates when UI is nil.
-	fallbackPos := computeLayeredPositions(spec, reg, layoutOpts)
+	fallbackPos := computeLayeredPositionsWithScene(spec, reg, sceneOpts)
 
 	nodeIDs := spec.SortedNodeIDs()
 	// Render selected nodes last so they sit cleanly on top of overlapping cards.
@@ -535,33 +640,103 @@ func BuildSceneWithLayout(
 		slices.Sort(capBadges)
 
 		paramSummary := formatParamSummaries(nspec, def)
-
-		portRows := max(len(def.Inlets), len(def.Outlets))
-		extraRows := 0
-		if !collapsed {
-			if len(capBadges) > 0 {
-				extraRows++
-			}
-			extraRows += min(2, len(paramSummary))
-		}
+		hasParams := len(def.Params) > 0
+		hasOutlets := len(def.Outlets) > 0
+		paramsOpen := !collapsed && hasParams && sceneOpts.ParamsExpanded != nil && sceneOpts.ParamsExpanded[id]
+		previewOpen := !collapsed && hasOutlets && sceneOpts.PreviewExpanded != nil && sceneOpts.PreviewExpanded[id]
+		viewerActive := sceneOpts.ViewerNodeID != "" && sceneOpts.ViewerNodeID == id
 
 		cardW := DefaultNodeWidth
+		if paramsOpen || previewOpen {
+			cardW = ExpandedNodeWidth
+		}
+
+		portRows := max(len(def.Inlets), len(def.Outlets))
+		var (
+			paramRows          []InlineParamRow
+			paramsHeaderRect   Rect
+			previewHeaderRect  Rect
+			previewContentRect Rect
+			previewPtr         *NodePreview
+		)
+
+		if sceneOpts.NodePreviews != nil {
+			if pv, ok := sceneOpts.NodePreviews[id]; ok {
+				cp := pv
+				if len(pv.Lines) > 0 {
+					cp.Lines = slices.Clone(pv.Lines)
+				}
+				previewPtr = &cp
+			}
+		}
+
 		cardH := CollapsedNodeHeight
 		if !collapsed {
-			cardH = HeaderHeight + float64(max(1, portRows))*PortRowHeight + float64(extraRows)*SummaryRowHeight + CardBottomPad
+			curY := pos.Y + HeaderHeight + float64(max(1, portRows))*PortRowHeight
+			if len(capBadges) > 0 {
+				curY += SummaryRowHeight
+			}
+			if paramsOpen {
+				paramsHeaderRect = Rect{X: pos.X + 6, Y: curY + 2, W: cardW - 12, H: DrawerHeaderHeight - 2}
+				curY += DrawerHeaderHeight
+				paramRows = buildInlineParamRows(nspec, def, pos.X, curY, cardW)
+				curY += float64(len(paramRows)) * InlineParamRowHeight
+			} else {
+				curY += float64(min(2, len(paramSummary))) * SummaryRowHeight
+			}
+			if previewOpen {
+				previewHeaderRect = Rect{X: pos.X + 6, Y: curY + 2, W: cardW - 12, H: DrawerHeaderHeight - 2}
+				curY += DrawerHeaderHeight
+				previewContentRect = Rect{X: pos.X + 8, Y: curY + 2, W: cardW - 16, H: PreviewBoxHeight - 4}
+				curY += PreviewBoxHeight
+			}
+			cardH = (curY - pos.Y) + CardBottomPad
+		}
+
+		// Compute right-aligned header badge rects (leaving [pos.X .. pos.X+138] open for title & dragging).
+		badgeRight := pos.X + cardW - 4
+		collapseRect := Rect{X: badgeRight - 16, Y: pos.Y + 4, W: 16, H: HeaderHeight - 8}
+		badgeRight -= 18
+		var previewBadgeRect, paramsBadgeRect, viewerBadgeRect Rect
+		if !collapsed {
+			if hasOutlets {
+				previewBadgeRect = Rect{X: badgeRight - 16, Y: pos.Y + 4, W: 16, H: HeaderHeight - 8}
+				badgeRight -= 18
+			}
+			if hasParams {
+				paramsBadgeRect = Rect{X: badgeRight - 16, Y: pos.Y + 4, W: 16, H: HeaderHeight - 8}
+				badgeRight -= 18
+			}
+			if hasOutlets {
+				viewerBadgeRect = Rect{X: badgeRight - 16, Y: pos.Y + 4, W: 16, H: HeaderHeight - 8}
+			}
 		}
 
 		nb := NodeBox{
-			ID:           id,
-			Title:        title,
-			Subtitle:     subtitle,
-			Namespace:    nspec.Type.Namespace,
-			Bounds:       Rect{X: pos.X, Y: pos.Y, W: cardW, H: cardH},
-			Collapsed:    collapsed,
-			Selected:     sel.HasNode(id),
-			GroupHidden:  collapsedGroupByNode[id] != "",
-			CapBadges:    capBadges,
-			ParamSummary: paramSummary,
+			ID:                 id,
+			Title:              title,
+			Subtitle:           subtitle,
+			Namespace:          nspec.Type.Namespace,
+			Bounds:             Rect{X: pos.X, Y: pos.Y, W: cardW, H: cardH},
+			Collapsed:          collapsed,
+			Selected:           sel.HasNode(id),
+			GroupHidden:        collapsedGroupByNode[id] != "",
+			CapBadges:          capBadges,
+			ParamSummary:       paramSummary,
+			HasParams:          hasParams,
+			ParamsOpen:         paramsOpen,
+			ParamRows:          paramRows,
+			ParamsHeaderRect:   paramsHeaderRect,
+			HasOutlets:         hasOutlets,
+			PreviewOpen:        previewOpen,
+			Preview:            previewPtr,
+			PreviewHeaderRect:  previewHeaderRect,
+			PreviewContentRect: previewContentRect,
+			ViewerActive:       viewerActive,
+			ViewerBadgeRect:    viewerBadgeRect,
+			ParamsBadgeRect:    paramsBadgeRect,
+			PreviewBadgeRect:   previewBadgeRect,
+			CollapseBadgeRect:  collapseRect,
 		}
 
 		for i, in := range def.Inlets {
@@ -809,6 +984,12 @@ type HitResult struct {
 	GroupID        string
 	InHeader       bool
 	ToggleCollapse bool
+	ToggleParams   bool
+	TogglePreview  bool
+	ToggleViewer   bool
+	ParamKey       string
+	ParamAction    InlineParamAction
+	ParamRow       *InlineParamRow
 }
 
 // HitTest finds the topmost interactive element at (wx, wy) in world space.
@@ -871,12 +1052,60 @@ func (sc *Scene) HitTestScaled(wx, wy, portRadius, wireRadius float64) HitResult
 		}
 		if nb.Bounds.Contains(wx, wy) {
 			inHeader := wy <= nb.Bounds.Y+HeaderHeight
-			toggleCollapse := inHeader && wx >= nb.Bounds.X+nb.Bounds.W-26
+			if inHeader {
+				toggleCollapse := wx >= nb.Bounds.X+nb.Bounds.W-22 || (nb.CollapseBadgeRect.W > 0 && nb.CollapseBadgeRect.Contains(wx, wy))
+				togglePreview := !toggleCollapse && nb.PreviewBadgeRect.W > 0 && nb.PreviewBadgeRect.Contains(wx, wy)
+				toggleParams := !toggleCollapse && !togglePreview && nb.ParamsBadgeRect.W > 0 && nb.ParamsBadgeRect.Contains(wx, wy)
+				toggleViewer := !toggleCollapse && !togglePreview && !toggleParams && nb.ViewerBadgeRect.W > 0 && nb.ViewerBadgeRect.Contains(wx, wy)
+				return HitResult{
+					Kind:           HitNode,
+					NodeID:         nb.ID,
+					InHeader:       true,
+					ToggleCollapse: toggleCollapse,
+					ToggleParams:   toggleParams,
+					TogglePreview:  togglePreview,
+					ToggleViewer:   toggleViewer,
+				}
+			}
+			if !nb.Collapsed {
+				if nb.ParamsOpen && nb.ParamsHeaderRect.W > 0 && nb.ParamsHeaderRect.Contains(wx, wy) {
+					return HitResult{
+						Kind:         HitNode,
+						NodeID:       nb.ID,
+						ToggleParams: true,
+					}
+				}
+				if nb.PreviewOpen && nb.PreviewHeaderRect.W > 0 && nb.PreviewHeaderRect.Contains(wx, wy) {
+					return HitResult{
+						Kind:          HitNode,
+						NodeID:        nb.ID,
+						TogglePreview: true,
+					}
+				}
+				if nb.ParamsOpen {
+					for rIdx := range nb.ParamRows {
+						row := nb.ParamRows[rIdx]
+						if !row.ControlRect.Contains(wx, wy) {
+							continue
+						}
+						act := classifyInlineParamHit(row, wx, wy)
+						if act != ParamActionNone {
+							cp := row
+							return HitResult{
+								Kind:        HitNode,
+								NodeID:      nb.ID,
+								ParamKey:    row.Key,
+								ParamAction: act,
+								ParamRow:    &cp,
+							}
+						}
+					}
+				}
+			}
 			return HitResult{
-				Kind:           HitNode,
-				NodeID:         nb.ID,
-				InHeader:       inHeader,
-				ToggleCollapse: toggleCollapse,
+				Kind:     HitNode,
+				NodeID:   nb.ID,
+				InHeader: false,
 			}
 		}
 	}
@@ -931,10 +1160,16 @@ func AutoLayoutOps(spec *nodegraph.Spec) []nodegraph.EditOp {
 // using card-height-aware spacing, port-aware barycentric crossing reduction,
 // and configurable LayoutOptions.
 func AutoLayoutOpsWith(spec *nodegraph.Spec, reg *nodegraph.Registry, opts LayoutOptions) []nodegraph.EditOp {
+	return AutoLayoutOpsWithScene(spec, reg, SceneOptions{Layout: opts})
+}
+
+// AutoLayoutOpsWithScene computes deterministic Sugiyama/Kahn layered MoveNode
+// edits accounting for any expanded inline parameter or preview drawers.
+func AutoLayoutOpsWithScene(spec *nodegraph.Spec, reg *nodegraph.Registry, sceneOpts SceneOptions) []nodegraph.EditOp {
 	if spec == nil || len(spec.Nodes) == 0 {
 		return nil
 	}
-	positions := computeLayeredPositions(spec, reg, opts)
+	positions := computeLayeredPositionsWithScene(spec, reg, sceneOpts)
 	ids := spec.SortedNodeIDs()
 	ops := make([]nodegraph.EditOp, 0, len(ids))
 	for _, id := range ids {
@@ -944,22 +1179,37 @@ func AutoLayoutOpsWith(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Layou
 	return ops
 }
 
-func estimateNodeCardHeight(spec *nodegraph.Spec, reg *nodegraph.Registry, id string) float64 {
+func estimateNodeCardDims(spec *nodegraph.Spec, reg *nodegraph.Registry, id string, sceneOpts SceneOptions) (float64, float64) {
 	nspec, ok := spec.Nodes[id]
 	if !ok {
-		return 118.0
+		return DefaultNodeWidth, 118.0
 	}
 	if nspec.UI != nil && nspec.UI.Collapsed {
-		return CollapsedNodeHeight
+		return DefaultNodeWidth, CollapsedNodeHeight
 	}
 	def, _ := lookupTypeDef(reg, nspec.Type, spec, id)
-	portRows := max(1, max(len(def.Inlets), len(def.Outlets)))
-	extraRows := 0
-	if len(nspec.Capabilities) > 0 {
-		extraRows++
+	paramsOpen := len(def.Params) > 0 && sceneOpts.ParamsExpanded != nil && sceneOpts.ParamsExpanded[id]
+	previewOpen := len(def.Outlets) > 0 && sceneOpts.PreviewExpanded != nil && sceneOpts.PreviewExpanded[id]
+
+	cardW := DefaultNodeWidth
+	if paramsOpen || previewOpen {
+		cardW = ExpandedNodeWidth
 	}
-	extraRows += min(2, len(formatParamSummaries(nspec, def)))
-	return HeaderHeight + float64(portRows)*PortRowHeight + float64(extraRows)*SummaryRowHeight + CardBottomPad
+
+	portRows := max(1, max(len(def.Inlets), len(def.Outlets)))
+	h := HeaderHeight + float64(portRows)*PortRowHeight
+	if len(nspec.Capabilities) > 0 {
+		h += SummaryRowHeight
+	}
+	if paramsOpen {
+		h += DrawerHeaderHeight + float64(min(MaxInlineParamRows, len(def.Params)))*InlineParamRowHeight
+	} else {
+		h += float64(min(2, len(formatParamSummaries(nspec, def)))) * SummaryRowHeight
+	}
+	if previewOpen {
+		h += DrawerHeaderHeight + PreviewBoxHeight
+	}
+	return cardW, h + CardBottomPad
 }
 
 func outletPortIndex(spec *nodegraph.Spec, reg *nodegraph.Registry, nodeID, portName string) int {
@@ -976,8 +1226,8 @@ func outletPortIndex(spec *nodegraph.Spec, reg *nodegraph.Registry, nodeID, port
 	return 0
 }
 
-func computeLayeredPositions(spec *nodegraph.Spec, reg *nodegraph.Registry, opts LayoutOptions) map[string]Point {
-	opts = opts.normalized()
+func computeLayeredPositionsWithScene(spec *nodegraph.Spec, reg *nodegraph.Registry, sceneOpts SceneOptions) map[string]Point {
+	opts := sceneOpts.Layout.normalized()
 	ids := spec.SortedNodeIDs()
 	out := make(map[string]Point, len(ids))
 	if len(ids) == 0 {
@@ -1106,6 +1356,11 @@ func computeLayeredPositions(spec *nodegraph.Spec, reg *nodegraph.Registry, opts
 	// Pass 3: Card-height-aware stacking and rank centering.
 	if opts.Direction == LayoutTopToBottom {
 		rowPitchX := DefaultNodeWidth + opts.ColumnGap*0.65
+		for _, id := range ids {
+			if w, _ := estimateNodeCardDims(spec, reg, id, sceneOpts); w+opts.ColumnGap*0.65 > rowPitchX {
+				rowPitchX = w + opts.ColumnGap*0.65
+			}
+		}
 		maxSpanW := 0.0
 		spanByLayer := make([]float64, maxLayer+1)
 		for r := 0; r <= maxLayer; r++ {
@@ -1131,7 +1386,7 @@ func computeLayeredPositions(spec *nodegraph.Spec, reg *nodegraph.Registry, opts
 					X: math.Round(offsetX + float64(i)*rowPitchX),
 					Y: math.Round(curY),
 				}
-				if h := estimateNodeCardHeight(spec, reg, id); h > tallest {
+				if _, h := estimateNodeCardDims(spec, reg, id, sceneOpts); h > tallest {
 					tallest = h
 				}
 			}
@@ -1140,37 +1395,253 @@ func computeLayeredPositions(spec *nodegraph.Spec, reg *nodegraph.Registry, opts
 		return out
 	}
 
-	colStepX := DefaultNodeWidth + opts.ColumnGap
+	colWidths := make([]float64, maxLayer+1)
 	colHeights := make([]float64, maxLayer+1)
 	maxColH := 0.0
 	for col := 0; col <= maxLayer; col++ {
 		members := columns[col]
 		var totalH float64
+		colW := DefaultNodeWidth
 		for i, id := range members {
 			if i > 0 {
 				totalH += opts.RowGap
 			}
-			totalH += estimateNodeCardHeight(spec, reg, id)
+			w, h := estimateNodeCardDims(spec, reg, id, sceneOpts)
+			if w > colW {
+				colW = w
+			}
+			totalH += h
 		}
+		colWidths[col] = colW
 		colHeights[col] = totalH
 		if totalH > maxColH {
 			maxColH = totalH
 		}
 	}
 
+	colX := opts.OriginX
 	for col := 0; col <= maxLayer; col++ {
 		members := columns[col]
 		curY := opts.OriginY
 		if !opts.DisableCenterY && maxColH > colHeights[col] {
 			curY += math.Round((maxColH - colHeights[col]) * 0.5)
 		}
-		colX := math.Round(opts.OriginX + float64(col)*colStepX)
+		x := math.Round(colX)
 		for _, id := range members {
-			out[id] = Point{X: colX, Y: math.Round(curY)}
-			curY += estimateNodeCardHeight(spec, reg, id) + opts.RowGap
+			out[id] = Point{X: x, Y: math.Round(curY)}
+			_, h := estimateNodeCardDims(spec, reg, id, sceneOpts)
+			curY += h + opts.RowGap
 		}
+		colX += colWidths[col] + opts.ColumnGap
 	}
 	return out
+}
+
+func buildInlineParamRows(nspec nodegraph.NodeSpec, def nodegraph.TypeDef, cardX, startY, cardW float64) []InlineParamRow {
+	limit := min(MaxInlineParamRows, len(def.Params))
+	if limit == 0 {
+		return nil
+	}
+	rows := make([]InlineParamRow, 0, limit)
+	for i := range limit {
+		pdef := def.Params[i]
+		ry := startY + float64(i)*InlineParamRowHeight
+		rowRect := Rect{X: cardX + 6, Y: ry + 1, W: cardW - 12, H: InlineParamRowHeight - 2}
+		ctrlX := cardX + 94
+		ctrlW := max(48.0, (cardX+cardW-8)-ctrlX)
+		ctrlRect := Rect{X: ctrlX, Y: ry + 2, W: ctrlW, H: InlineParamRowHeight - 4}
+
+		raw, has := nspec.Params[pdef.Name]
+		if !has {
+			raw = pdef.Default
+		}
+
+		row := InlineParamRow{
+			Key:         pdef.Name,
+			Label:       pdef.Name,
+			ParamDef:    pdef,
+			Bounds:      rowRect,
+			ControlRect: ctrlRect,
+		}
+
+		switch {
+		case len(pdef.Enum) > 0:
+			row.Kind = InlineParamEnum
+			row.EnumValues = slices.Clone(pdef.Enum)
+			s, _ := raw.(string)
+			if s == "" && len(pdef.Enum) > 0 {
+				s = pdef.Enum[0]
+			}
+			row.DisplayValue = s
+			btnW := min(16.0, ctrlW*0.22)
+			row.DecRect = Rect{X: ctrlRect.X, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.IncRect = Rect{X: ctrlRect.X + ctrlRect.W - btnW, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.TrackRect = Rect{X: ctrlRect.X + btnW, Y: ctrlRect.Y, W: max(4, ctrlRect.W-2*btnW), H: ctrlRect.H}
+
+		case pdef.Type == nodegraph.ParamBool:
+			row.Kind = InlineParamBool
+			b, _ := raw.(bool)
+			row.BoolVal = b
+			if b {
+				row.DisplayValue = "ON"
+				row.Fraction = 1.0
+			} else {
+				row.DisplayValue = "OFF"
+				row.Fraction = 0.0
+			}
+			row.TrackRect = ctrlRect
+
+		case pdef.Type == nodegraph.ParamInt:
+			row.Kind = InlineParamInt
+			cur := inlineAnyToInt(raw)
+			lo, hi := resolveInlineNumericSpan(pdef, float64(cur), true)
+			row.HasRange = hi > lo
+			row.Min = lo
+			row.Max = hi
+			if hi > lo {
+				row.Fraction = clampFloat((float64(cur)-lo)/(hi-lo), 0, 1)
+			}
+			row.DisplayValue = strconv.FormatInt(cur, 10)
+			btnW := min(15.0, ctrlW*0.20)
+			row.DecRect = Rect{X: ctrlRect.X, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.IncRect = Rect{X: ctrlRect.X + ctrlRect.W - btnW, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.TrackRect = Rect{X: ctrlRect.X + btnW + 2, Y: ctrlRect.Y, W: max(8, ctrlRect.W-2*btnW-4), H: ctrlRect.H}
+
+		case pdef.Type == nodegraph.ParamNumber:
+			row.Kind = InlineParamFloat
+			cur := inlineAnyToFloat(raw)
+			lo, hi := resolveInlineNumericSpan(pdef, cur, false)
+			row.HasRange = hi > lo
+			row.Min = lo
+			row.Max = hi
+			if hi > lo {
+				row.Fraction = clampFloat((cur-lo)/(hi-lo), 0, 1)
+			}
+			row.DisplayValue = formatCompactFloat(cur)
+			btnW := min(15.0, ctrlW*0.20)
+			row.DecRect = Rect{X: ctrlRect.X, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.IncRect = Rect{X: ctrlRect.X + ctrlRect.W - btnW, Y: ctrlRect.Y, W: btnW, H: ctrlRect.H}
+			row.TrackRect = Rect{X: ctrlRect.X + btnW + 2, Y: ctrlRect.Y, W: max(8, ctrlRect.W-2*btnW-4), H: ctrlRect.H}
+
+		default:
+			row.Kind = InlineParamText
+			s := ""
+			if raw != nil {
+				s = fmt.Sprintf("%v", raw)
+			}
+			s = strings.ReplaceAll(s, "\n", " ")
+			if runes := []rune(s); len(runes) > 16 {
+				s = string(runes[:14]) + "..."
+			}
+			row.DisplayValue = s
+			row.TrackRect = ctrlRect
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func classifyInlineParamHit(row InlineParamRow, wx, wy float64) InlineParamAction {
+	switch row.Kind {
+	case InlineParamBool:
+		return ParamActionToggleBool
+	case InlineParamEnum:
+		if row.DecRect.Contains(wx, wy) {
+			return ParamActionEnumPrev
+		}
+		return ParamActionEnumNext
+	case InlineParamFloat, InlineParamInt:
+		if row.DecRect.Contains(wx, wy) {
+			return ParamActionStepDec
+		}
+		if row.IncRect.Contains(wx, wy) {
+			return ParamActionStepInc
+		}
+		if row.TrackRect.Contains(wx, wy) {
+			return ParamActionScrubSlider
+		}
+		return ParamActionEditInspector
+	default:
+		return ParamActionEditInspector
+	}
+}
+
+// ResolveNumericSpan derives finite slider [lo, hi] bounds for pdef around cur
+// when pdef.Min or pdef.Max is omitted.
+func ResolveNumericSpan(pdef nodegraph.ParamDef, cur float64, isInt bool) (float64, float64) {
+	return resolveInlineNumericSpan(pdef, cur, isInt)
+}
+
+func resolveInlineNumericSpan(pdef nodegraph.ParamDef, cur float64, isInt bool) (float64, float64) {
+	if pdef.Min != nil && pdef.Max != nil && *pdef.Max > *pdef.Min {
+		return *pdef.Min, *pdef.Max
+	}
+	if pdef.Min != nil {
+		lo := *pdef.Min
+		ref := math.Max(math.Abs(cur), math.Abs(inlineAnyToFloat(pdef.Default)))
+		if isInt {
+			hi := math.Max(lo+100, math.Ceil(ref*2.0))
+			return lo, hi
+		}
+		if ref <= 2.0 {
+			return lo, math.Max(lo+2.0, 2.0)
+		}
+		return lo, math.Max(lo+10.0, ref*2.0)
+	}
+	if pdef.Max != nil {
+		hi := *pdef.Max
+		if isInt {
+			return math.Min(0, hi-100), hi
+		}
+		return math.Min(0, hi-2.0), hi
+	}
+	if isInt {
+		span := math.Max(50, math.Abs(cur)*2)
+		return math.Min(0, cur-span), math.Max(100, cur+span)
+	}
+	if math.Abs(cur) <= 2.0 {
+		return 0.0, 2.0
+	}
+	return cur - math.Abs(cur), cur + math.Abs(cur)
+}
+
+func inlineAnyToFloat(raw any) float64 {
+	switch v := raw.(type) {
+	case float64:
+		return v
+	case int64:
+		return float64(v)
+	case int:
+		return float64(v)
+	case string:
+		f, _ := strconv.ParseFloat(v, 64)
+		return f
+	default:
+		return 0
+	}
+}
+
+func inlineAnyToInt(raw any) int64 {
+	switch v := raw.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(math.Round(v))
+	case string:
+		n, _ := strconv.ParseInt(v, 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
+
+func formatCompactFloat(v float64) string {
+	if math.Abs(v) >= 100 {
+		return strconv.FormatFloat(v, 'f', 1, 64)
+	}
+	return strconv.FormatFloat(math.Round(v*100)/100, 'g', 4, 64)
 }
 
 func lookupTypeDef(reg *nodegraph.Registry, tid nodegraph.TypeID, spec *nodegraph.Spec, nodeID string) (nodegraph.TypeDef, bool) {

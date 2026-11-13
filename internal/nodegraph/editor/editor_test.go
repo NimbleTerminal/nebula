@@ -5,6 +5,7 @@ package editor
 
 import (
 	"errors"
+	"image"
 	"image/color"
 	"math"
 	"slices"
@@ -775,7 +776,7 @@ func FuzzEditorInteractions(f *testing.F) {
 			}
 		}()
 
-		keys := []string{"a", "c", "d", "i", "v", "G", "z", "L", "0", "+", "-", "n", "e", "x", "u", "U", "?"}
+		keys := []string{"a", "c", "d", "i", "v", "w", "o", "t", "G", "z", "L", "0", "+", "-", "n", "e", "x", "u", "U", "?"}
 
 		for idx, b := range ops {
 			x := int(b) % 96
@@ -1283,5 +1284,226 @@ func TestEditorCanvasZoomControls(t *testing.T) {
 	ed.Update(tea.MouseReleaseMsg{X: c0 + 3, Y: r0 + 2 + 1 + 1, Button: tea.MouseLeft})
 	if ed.Camera().Zoom <= zCtxBefore {
 		t.Fatalf("expected clicking 'Zoom In (+)' in canvas context menu to increase zoom (%.3f -> %.3f)", zCtxBefore, ed.Camera().Zoom)
+	}
+}
+
+func TestInlineParamDrawerPreviewAndViewerTap(t *testing.T) {
+	reg := nodegraph.NewRegistry()
+	profile := nodegraph.BackendProfile{Name: "nebula", EdgeKinds: []string{"frame", "event"}}
+
+	minZero := 0.0
+	maxTwo := 2.0
+	minInt := 1.0
+	maxInt := 20.0
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:          nodegraph.MustParseTypeID("gpu/filter@1"),
+		Description: "Cinema GPU filter.",
+		Inlets:      []nodegraph.PortDef{{Name: "texture", Type: nodegraph.MustParseDataType("texture<rgba8>"), Required: true}},
+		Outlets:     []nodegraph.PortDef{{Name: "texture", Type: nodegraph.MustParseDataType("texture<rgba8>")}},
+		Params: []nodegraph.ParamDef{
+			{Name: "preset", Type: nodegraph.ParamString, Default: "passthrough", Enum: []string{"passthrough", "cyberpunk", "noir"}},
+			{Name: "intensity", Type: nodegraph.ParamNumber, Default: 1.0, Min: &minZero, Max: &maxTwo},
+			{Name: "radius", Type: nodegraph.ParamInt, Default: int64(4), Min: &minInt, Max: &maxInt},
+			{Name: "bypass", Type: nodegraph.ParamBool, Default: false},
+		},
+		Backends: []string{"nebula"},
+	})
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:       nodegraph.MustParseTypeID("source/video@1"),
+		Outlets:  []nodegraph.PortDef{{Name: "texture", Type: nodegraph.MustParseDataType("texture<rgba8>")}},
+		Backends: []string{"nebula"},
+	})
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:       nodegraph.MustParseTypeID("surface/video@1"),
+		Inlets:   []nodegraph.PortDef{{Name: "texture", Type: nodegraph.MustParseDataType("texture<rgba8>"), Required: true}},
+		Backends: []string{"nebula"},
+	})
+
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: m12-inline-drawer-test
+nodes:
+  src:
+    type: source/video@1
+  grade:
+    type: gpu/filter@1
+    params:
+      preset: passthrough
+      intensity: 1.0
+      radius: 4
+      bypass: false
+  out:
+    type: surface/video@1
+edges:
+  - from: src.texture
+    to: grade.texture
+    kind: frame
+  - from: grade.texture
+    to: out.texture
+    kind: frame
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	var watchedPreviews []string
+	var watchedViewer string
+	var commits int
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Mode:           RenderVector,
+		Width:          180,
+		Height:         48,
+		Commit: func(_ *nodegraph.Spec, _ nodegraph.SpecDiff) error {
+			commits++
+			return nil
+		},
+		OnWatchChange: func(previewNodes []string, viewerNode string) {
+			watchedPreviews = slices.Clone(previewNodes)
+			watchedViewer = viewerNode
+		},
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	ed.SelectNode("grade")
+	ed.SetZoom(1.0)
+	_ = ed.FocusSelection()
+
+	worldToCell := func(wx, wy float64) (int, int) {
+		t.Helper()
+		col, row, ok := ed.WorldToTerminalCell(wx, wy)
+		if !ok {
+			t.Fatalf("world (%0.1f, %0.1f) outside viewport", wx, wy)
+		}
+		return col, row
+	}
+	clickWorld := func(wx, wy float64) {
+		t.Helper()
+		cx, cy := worldToCell(wx, wy)
+		ed.Update(tea.MouseClickMsg{X: cx, Y: cy, Button: tea.MouseLeft})
+		ed.Update(tea.MouseReleaseMsg{X: cx, Y: cy, Button: tea.MouseLeft})
+	}
+
+	// 1. Toggle inline parameter drawer via 'w' key and verify card expands + builds 4 InlineParamRows.
+	ed.Update(tea.KeyPressMsg{Code: 'w', Text: "w"})
+	if !ed.IsNodeParamsExpanded("grade") {
+		t.Fatal("expected 'w' to expand inline parameter drawer on 'grade'")
+	}
+	nb := ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	if !nb.ParamsOpen || nb.Bounds.W != ExpandedNodeWidth || len(nb.ParamRows) != 4 {
+		t.Fatalf("expected ExpandedNodeWidth & 4 param rows, got open=%v W=%.1f rows=%d", nb.ParamsOpen, nb.Bounds.W, len(nb.ParamRows))
+	}
+
+	findRow := func(key string) InlineParamRow {
+		t.Helper()
+		box := ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+		for _, r := range box.ParamRows {
+			if r.Key == key {
+				return r
+			}
+		}
+		t.Fatalf("param row %q not found", key)
+		return InlineParamRow{}
+	}
+
+	// 2. Click enum next ('▸') on "preset" -> cycles passthrough -> cyberpunk!
+	presetRow := findRow("preset")
+	clickWorld(presetRow.IncRect.X+presetRow.IncRect.W*0.5, presetRow.IncRect.Y+presetRow.IncRect.H*0.5)
+	if got := ed.CommittedSpec().Nodes["grade"].Params["preset"]; got != "cyberpunk" {
+		t.Fatalf("expected inline enum click to set preset=cyberpunk, got %v", got)
+	}
+
+	// 3. Click bool toggle on "bypass" -> toggles false -> true!
+	bypassRow := findRow("bypass")
+	clickWorld(bypassRow.ControlRect.X+bypassRow.ControlRect.W*0.5, bypassRow.ControlRect.Y+bypassRow.ControlRect.H*0.5)
+	if got := ed.CommittedSpec().Nodes["grade"].Params["bypass"]; got != true {
+		t.Fatalf("expected inline bool click to set bypass=true, got %v", got)
+	}
+
+	// 4. Scrub horizontal slider on "intensity" across 4 motion steps -> commits live on every step,
+	// yet Undo ('u') reverts the entire drag gesture in ONE undo step!
+	intRow := findRow("intensity")
+	x25, yMid := worldToCell(intRow.TrackRect.X+intRow.TrackRect.W*0.25, intRow.TrackRect.Y+intRow.TrackRect.H*0.5)
+	x85, _ := worldToCell(intRow.TrackRect.X+intRow.TrackRect.W*0.85, intRow.TrackRect.Y+intRow.TrackRect.H*0.5)
+	commitsBeforeDrag := commits
+	ed.Update(tea.MouseClickMsg{X: x25, Y: yMid, Button: tea.MouseLeft})
+	for step := 1; step <= 4; step++ {
+		mx := x25 + ((x85-x25)*step)/4
+		ed.Update(tea.MouseMotionMsg{X: mx, Y: yMid, Button: tea.MouseLeft})
+	}
+	ed.Update(tea.MouseReleaseMsg{X: x85, Y: yMid, Button: tea.MouseLeft})
+	if commits <= commitsBeforeDrag+1 {
+		t.Fatalf("expected live slider drag to commit multiple intermediate updates (before=%d after=%d)", commitsBeforeDrag, commits)
+	}
+	scrubbedVal, _ := ed.CommittedSpec().Nodes["grade"].Params["intensity"].(float64)
+	if scrubbedVal < 1.45 || scrubbedVal > 1.95 {
+		t.Fatalf("expected scrubbed intensity near 85%% of [0,2] (~1.7), got %v", scrubbedVal)
+	}
+	ed.Update(tea.KeyPressMsg{Code: 'u', Text: "u"})
+	revertedVal := inlineAnyToFloat(ed.CommittedSpec().Nodes["grade"].Params["intensity"])
+	if math.Abs(revertedVal-1.0) > 1e-6 {
+		t.Fatalf("expected single Undo after slider scrub to restore intensity=1.0, got %v", revertedVal)
+	}
+
+	// 5. Open on-card live preview ('o') and tap Viewer ('t') -> verify OnWatchChange fires and both Vector & Grid render live thumbnails!
+	ed.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	ed.Update(tea.KeyPressMsg{Code: 't', Text: "t"})
+	if !slices.Equal(watchedPreviews, []string{"grade"}) || watchedViewer != "grade" {
+		t.Fatalf("expected OnWatchChange(previews=[grade], viewer=grade), got previews=%v viewer=%q", watchedPreviews, watchedViewer)
+	}
+
+	// Supply a bright magenta 32x20 RGBA thumbnail for "grade".
+	thumb := image.NewRGBA(image.Rect(0, 0, 32, 20))
+	for y := 0; y < 20; y++ {
+		for x := 0; x < 32; x++ {
+			thumb.SetRGBA(x, y, color.RGBA{R: 236, G: 38, B: 190, A: 255})
+		}
+	}
+	_ = ed.SetNodePreview("grade", NodePreview{
+		Image:   thumb,
+		Summary: "32x20 texture",
+		Outlet:  "texture",
+		Active:  true,
+	})
+
+	nb = ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	if !nb.PreviewOpen || !nb.ViewerActive || nb.Preview == nil || nb.Preview.Image == nil {
+		t.Fatalf("expected grade NodeBox to have PreviewOpen & ViewerActive & Image, got %+v", nb)
+	}
+
+	// Verify RenderSceneVector blits the bright magenta thumbnail inside PreviewContentRect!
+	vecImg := RenderSceneVector(ed.Scene(), ed.Camera(), 960, 640, DefaultTheme(), "PREVIEW TEST")
+	midPreview := ed.Camera().WorldToScreen(
+		nb.PreviewContentRect.X+nb.PreviewContentRect.W*0.5,
+		nb.PreviewContentRect.Y+nb.PreviewContentRect.H*0.45,
+	)
+	gotPx := vecImg.RGBAAt(int(math.Round(midPreview.X)), int(math.Round(midPreview.Y)))
+	if gotPx.R < 200 || gotPx.B < 150 || gotPx.G > 80 {
+		t.Fatalf("expected magenta preview pixel at center of PreviewContentRect, got RGBA=%+v", gotPx)
+	}
+
+	// Verify RenderSceneGrid renders truecolor half-blocks ('▄') and header badges ('◉', '≡', '▣')!
+	grid := RenderSceneGrid(ed.Scene(), ed.Camera(), 120, 42, DefaultTheme(), "GRID PREVIEW")
+	gridStr := grid.Render(image.Rect(0, 0, 120, 42))
+	for _, want := range []string{"▾ params", "▾ preview·texture", "▄", "◉"} {
+		if !strings.Contains(gridStr, want) {
+			t.Fatalf("expected RenderSceneGrid output to contain %q", want)
+		}
+	}
+
+	// Verify text-line preview (for table/JSON/scalar outlets) also renders cleanly in both Vector & Grid!
+	_ = ed.SetNodePreview("grade", NodePreview{
+		Lines:   []string{"table (2 rows)", "id | score", "a  | 98.4"},
+		Summary: "2 rows",
+		Outlet:  "rows",
+		Active:  true,
+	})
+	_ = RenderSceneVector(ed.Scene(), ed.Camera(), 960, 640, DefaultTheme(), "TEXT PREVIEW")
+	gridText := RenderSceneGrid(ed.Scene(), ed.Camera(), 120, 42, DefaultTheme(), "GRID TEXT").Render(image.Rect(0, 0, 120, 42))
+	if !strings.Contains(gridText, "id | score") {
+		t.Fatalf("expected RenderSceneGrid text preview to contain 'id | score'")
 	}
 }
