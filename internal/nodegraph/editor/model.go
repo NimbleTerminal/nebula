@@ -48,19 +48,21 @@ type EditCommittedMsg struct {
 
 // Options configures an editor.Model.
 type Options struct {
-	BackendProfile    nodegraph.BackendProfile
-	Mode              RenderMode
-	Theme             *Theme
-	Layout            LayoutOptions
-	PictureSession    *ntpicture.TerminalSession
-	Commit            CommitFunc
-	OnPerfEvent       func(PerfEvent)
-	OnWatchChange     func(previewNodes []string, viewerNode string)
-	OnSelectionChange func(sel Selection)
-	ShowPerfHUD       bool
-	Width             int
-	Height            int
-	ShowInspector     bool
+	BackendProfile      nodegraph.BackendProfile
+	Library             *nodegraph.Library
+	OnRegisterComponent func(comp *nodegraph.Spec) (nodegraph.TypeDef, error)
+	Mode                RenderMode
+	Theme               *Theme
+	Layout              LayoutOptions
+	PictureSession      *ntpicture.TerminalSession
+	Commit              CommitFunc
+	OnPerfEvent         func(PerfEvent)
+	OnWatchChange       func(previewNodes []string, viewerNode string)
+	OnSelectionChange   func(sel Selection)
+	ShowPerfHUD         bool
+	Width               int
+	Height              int
+	ShowInspector       bool
 }
 
 type focusArea uint8
@@ -134,19 +136,37 @@ type contextMenuState struct {
 
 type vectorRefreshTickMsg struct{}
 
-// Model is the reusable Bubble Tea v2 ntnodegraph visual editor component.
-type Model struct {
+type navFrame struct {
 	spec            *nodegraph.Spec
 	committedSpec   *nodegraph.Spec
-	registry        *nodegraph.Registry
-	profile         nodegraph.BackendProfile
-	commitFn        CommitFunc
-	theme           Theme
-	layoutOpts      LayoutOptions
-	mode            RenderMode
+	undoStack       []*nodegraph.Spec
+	redoStack       []*nodegraph.Spec
 	cam             Camera
 	userMovedCamera bool
-	scene           *Scene
+	sel             Selection
+	paramsExpanded  map[string]bool
+	previewExpanded map[string]bool
+	instanceID      string
+	componentID     nodegraph.TypeID
+}
+
+// Model is the reusable Bubble Tea v2 ntnodegraph visual editor component.
+type Model struct {
+	spec                *nodegraph.Spec
+	committedSpec       *nodegraph.Spec
+	registry            *nodegraph.Registry
+	library             *nodegraph.Library
+	onRegisterComponent func(comp *nodegraph.Spec) (nodegraph.TypeDef, error)
+	navStack            []navFrame
+	activeComponent     nodegraph.TypeID
+	profile             nodegraph.BackendProfile
+	commitFn            CommitFunc
+	theme               Theme
+	layoutOpts          LayoutOptions
+	mode                RenderMode
+	cam                 Camera
+	userMovedCamera     bool
+	scene               *Scene
 
 	cols, rows    int
 	offsetX       int
@@ -266,30 +286,37 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 		},
 	})
 
+	lib := opts.Library
+	if lib == nil {
+		lib = nodegraph.NewLibrary()
+	}
+
 	m := &Model{
-		spec:            spec,
-		committedSpec:   spec.Clone(),
-		registry:        reg,
-		profile:         opts.BackendProfile,
-		commitFn:        opts.Commit,
-		onPerfEvent:     opts.OnPerfEvent,
-		onWatchChange:   opts.OnWatchChange,
-		onSelChange:     opts.OnSelectionChange,
-		paramsExpanded:  make(map[string]bool),
-		previewExpanded: make(map[string]bool),
-		nodePreviews:    make(map[string]NodePreview),
-		showPerfHUD:     opts.ShowPerfHUD,
-		genSubmittedAt:  make(map[uint64]time.Time, 16),
-		theme:           theme,
-		layoutOpts:      opts.Layout.normalized(),
-		mode:            opts.Mode,
-		cam:             DefaultCamera(),
-		cols:            cols,
-		rows:            rows,
-		showInspector:   opts.ShowInspector,
-		pic:             pic,
-		picAutoMode:     true,
-		vectorDirty:     true,
+		spec:                spec,
+		committedSpec:       spec.Clone(),
+		registry:            reg,
+		library:             lib,
+		onRegisterComponent: opts.OnRegisterComponent,
+		profile:             opts.BackendProfile,
+		commitFn:            opts.Commit,
+		onPerfEvent:         opts.OnPerfEvent,
+		onWatchChange:       opts.OnWatchChange,
+		onSelChange:         opts.OnSelectionChange,
+		paramsExpanded:      make(map[string]bool),
+		previewExpanded:     make(map[string]bool),
+		nodePreviews:        make(map[string]NodePreview),
+		showPerfHUD:         opts.ShowPerfHUD,
+		genSubmittedAt:      make(map[uint64]time.Time, 16),
+		theme:               theme,
+		layoutOpts:          opts.Layout.normalized(),
+		mode:                opts.Mode,
+		cam:                 DefaultCamera(),
+		cols:                cols,
+		rows:                rows,
+		showInspector:       opts.ShowInspector,
+		pic:                 pic,
+		picAutoMode:         true,
+		vectorDirty:         true,
 	}
 
 	// Seed UI coordinates if none of the nodes have explicit coordinates yet.
@@ -316,6 +343,9 @@ func (m *Model) validateOpts() nodegraph.ValidateOptions {
 		return nodegraph.ValidateOptions{}
 	}
 	p := m.profile
+	if len(p.Namespaces) > 0 && !slices.Contains(p.Namespaces, nodegraph.NamespaceGraph) {
+		p.Namespaces = append(append([]string(nil), p.Namespaces...), nodegraph.NamespaceGraph)
+	}
 	return nodegraph.ValidateOptions{Backend: &p}
 }
 
@@ -349,8 +379,58 @@ func (m *Model) Close() tea.Cmd {
 }
 
 // Spec returns a defensive copy of the current editor Spec (including draft edits).
+// When drilled into a graph/* component (Depth() > 0), Spec returns that component's Spec;
+// call RootSpec to read the top-level root graph Spec regardless of drill depth.
 func (m *Model) Spec() *nodegraph.Spec {
 	return m.spec.Clone()
+}
+
+// RootSpec returns a defensive copy of the top-level root graph Spec even when
+// the user is drilled into a nested graph/* component.
+func (m *Model) RootSpec() *nodegraph.Spec {
+	if len(m.navStack) > 0 {
+		return m.navStack[0].spec.Clone()
+	}
+	return m.spec.Clone()
+}
+
+// Library returns the active reusable graph/* component Library.
+func (m *Model) Library() *nodegraph.Library {
+	return m.library
+}
+
+// Depth returns the current subgraph drill-in depth (0 at the root graph).
+func (m *Model) Depth() int {
+	return len(m.navStack)
+}
+
+// ActiveComponent returns the TypeID of the currently drilled-in graph/* component,
+// or a zero TypeID when editing at the root graph.
+func (m *Model) ActiveComponent() nodegraph.TypeID {
+	return m.activeComponent
+}
+
+// Breadcrumbs returns the human-readable navigation trail from root graph to the
+// active canvas (e.g. ["main", "stage (graph/cinema-stage@1)"]).
+func (m *Model) Breadcrumbs() []string {
+	if len(m.navStack) == 0 {
+		return []string{m.spec.Name}
+	}
+	crumbs := make([]string, 0, len(m.navStack)+1)
+	crumbs = append(crumbs, m.navStack[0].spec.Name)
+	for i := 0; i < len(m.navStack); i++ {
+		compID := m.activeComponent
+		if i+1 < len(m.navStack) {
+			compID = m.navStack[i+1].componentID
+		}
+		inst := m.navStack[i].instanceID
+		if inst != "" {
+			crumbs = append(crumbs, fmt.Sprintf("%s (%s)", inst, compID))
+		} else {
+			crumbs = append(crumbs, compID.String())
+		}
+	}
+	return crumbs
 }
 
 // IsDragging reports whether a mouse drag gesture (node, group, wire, marquee,
@@ -1005,7 +1085,57 @@ func (m *Model) ReplaceSpec(next *nodegraph.Spec) (tea.Cmd, error) {
 	return m.commitCandidate(next.Clone().Canonicalize(), true)
 }
 
+// ReplaceRootSpec transactionally replaces the root graph Spec (returning to
+// the root graph first if the user was drilled into a graph/* component).
+func (m *Model) ReplaceRootSpec(next *nodegraph.Spec) (tea.Cmd, error) {
+	if next == nil {
+		return nil, fmt.Errorf("%w: nil spec", nodegraph.ErrInvalidSpec)
+	}
+	navCmd := m.NavigateToRoot()
+	cmd, err := m.commitCandidate(next.Clone().Canonicalize(), true)
+	if err != nil {
+		return navCmd, err
+	}
+	return tea.Batch(navCmd, cmd), nil
+}
+
+func (m *Model) registerComponentSpec(comp *nodegraph.Spec) (nodegraph.TypeDef, error) {
+	if comp == nil {
+		return nodegraph.TypeDef{}, fmt.Errorf("%w: nil component spec", nodegraph.ErrInvalidSpec)
+	}
+	canon := comp.Canonicalize()
+	if m.onRegisterComponent != nil {
+		def, err := m.onRegisterComponent(canon)
+		if err != nil {
+			return nodegraph.TypeDef{}, err
+		}
+		_ = m.registry.Upsert(def)
+		return def, nil
+	}
+	if m.library == nil {
+		m.library = nodegraph.NewLibrary()
+	}
+	def, err := nodegraph.SynthesizeTypeDef(canon, m.registry, m.validateOpts())
+	if err != nil {
+		return nodegraph.TypeDef{}, err
+	}
+	if _, err := m.library.Put(canon, "editor"); err != nil {
+		return nodegraph.TypeDef{}, err
+	}
+	if err := m.registry.Upsert(def); err != nil {
+		return nodegraph.TypeDef{}, err
+	}
+	return def, nil
+}
+
 func (m *Model) commitCandidate(candidate *nodegraph.Spec, recordUndo bool) (tea.Cmd, error) {
+	if !m.activeComponent.IsZero() && candidate != nil {
+		candidate = candidate.Clone()
+		candidate.Name = m.activeComponent.Name
+		candidate.ComponentVersion = m.activeComponent.Major
+		candidate = candidate.Canonicalize()
+	}
+
 	_, valErr := nodegraph.Validate(candidate, m.registry, m.validateOpts())
 	if valErr != nil && !isPermissibleDraftError(valErr) {
 		m.lastErr = valErr
@@ -1016,7 +1146,13 @@ func (m *Model) commitCandidate(candidate *nodegraph.Spec, recordUndo bool) (tea
 	var diff nodegraph.SpecDiff
 	if valErr == nil {
 		diff = nodegraph.Diff(m.committedSpec, candidate)
-		if m.commitFn != nil {
+		if !m.activeComponent.IsZero() {
+			if _, regErr := m.registerComponentSpec(candidate.Clone()); regErr != nil {
+				m.lastErr = regErr
+				m.statusMsg = "Component rejected: " + firstLine(regErr.Error())
+				return nil, regErr
+			}
+		} else if m.commitFn != nil {
 			if err := m.commitFn(candidate.Clone(), diff); err != nil {
 				m.lastErr = err
 				m.statusMsg = "Host rejected edit: " + firstLine(err.Error())
@@ -1461,6 +1597,409 @@ func (m *Model) GroupSelectedNodes(label string) (string, tea.Cmd, error) {
 		cmd = tea.Batch(cmd, m.refreshVectorPicture())
 	}
 	return gid, cmd, nil
+}
+
+// CanDrillIntoNode reports whether nodeID is a graph/* subgraph instance whose
+// component definition is available in the editor's Library.
+func (m *Model) CanDrillIntoNode(nodeID string) bool {
+	if m.library == nil || m.spec == nil {
+		return false
+	}
+	nspec, ok := m.spec.Nodes[nodeID]
+	if !ok || nspec.Type.Namespace != nodegraph.NamespaceGraph {
+		return false
+	}
+	_, ok = m.library.LookupSpec(nspec.Type)
+	return ok
+}
+
+// DrillIntoSelectedSubgraph drills into the currently selected graph/* node's
+// component definition, pushing the parent canvas onto the breadcrumb stack.
+func (m *Model) DrillIntoSelectedSubgraph() (tea.Cmd, error) {
+	id := m.sel.PrimaryNode()
+	if id == "" {
+		err := fmt.Errorf("%w: no graph/* node selected", nodegraph.ErrUnknownNode)
+		m.lastErr = err
+		return nil, err
+	}
+	return m.DrillIntoSubgraph(id)
+}
+
+// DrillIntoSubgraph opens nodeID's graph/* component Spec on the canvas and
+// pushes the current canvas state onto the breadcrumb navigation stack.
+func (m *Model) DrillIntoSubgraph(nodeID string) (tea.Cmd, error) {
+	nspec, ok := m.spec.Nodes[nodeID]
+	if !ok {
+		err := fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, nodeID)
+		m.lastErr = err
+		return nil, err
+	}
+	if nspec.Type.Namespace != nodegraph.NamespaceGraph {
+		err := fmt.Errorf("%w: node %q (%s) is a primitive node, not a graph/* subgraph", nodegraph.ErrInvalidSpec, nodeID, nspec.Type)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nil, err
+	}
+	if len(m.navStack) >= nodegraph.DefaultMaxSubgraphDepth {
+		err := fmt.Errorf("%w: max depth %d", nodegraph.ErrSubgraphDepthExceeded, nodegraph.DefaultMaxSubgraphDepth)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nil, err
+	}
+	if nspec.Type == m.activeComponent {
+		err := fmt.Errorf("%w: %s", nodegraph.ErrSubgraphCycle, nspec.Type)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nil, err
+	}
+	for _, fr := range m.navStack {
+		if !fr.componentID.IsZero() && fr.componentID == nspec.Type {
+			err := fmt.Errorf("%w: %s", nodegraph.ErrSubgraphCycle, nspec.Type)
+			m.lastErr = err
+			m.statusMsg = err.Error()
+			return nil, err
+		}
+	}
+	if m.library == nil {
+		err := fmt.Errorf("%w: %s (no component library configured)", nodegraph.ErrUnknownNodeType, nspec.Type)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nil, err
+	}
+	compSpec, ok := m.library.LookupSpec(nspec.Type)
+	if !ok {
+		err := fmt.Errorf("%w: %s", nodegraph.ErrUnknownNodeType, nspec.Type)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nil, err
+	}
+	compSpec = compSpec.Canonicalize()
+	if len(compSpec.Nodes) > 0 && allNodesMissingUI(compSpec) {
+		if laidOut, err := nodegraph.ApplyEdits(compSpec, AutoLayoutOpsWith(compSpec, m.registry, m.layoutOpts)...); err == nil {
+			compSpec = laidOut
+		}
+	}
+
+	m.navStack = append(m.navStack, navFrame{
+		spec:            m.spec.Clone(),
+		committedSpec:   m.committedSpec.Clone(),
+		undoStack:       append([]*nodegraph.Spec(nil), m.undoStack...),
+		redoStack:       append([]*nodegraph.Spec(nil), m.redoStack...),
+		cam:             m.cam,
+		userMovedCamera: m.userMovedCamera,
+		sel:             cloneSelection(m.sel),
+		paramsExpanded:  mapsCloneBool(m.paramsExpanded),
+		previewExpanded: mapsCloneBool(m.previewExpanded),
+		instanceID:      nodeID,
+		componentID:     m.activeComponent,
+	})
+
+	m.activeComponent = nspec.Type
+	m.spec = compSpec
+	m.committedSpec = compSpec.Clone()
+	m.undoStack = nil
+	m.redoStack = nil
+	m.paramsExpanded = make(map[string]bool)
+	m.previewExpanded = make(map[string]bool)
+	m.nodePreviews = make(map[string]NodePreview)
+	m.viewerNodeID = ""
+	m.editingField = false
+	m.ctxMenu = nil
+	m.lastErr = nil
+
+	if ids := m.spec.SortedNodeIDs(); len(ids) > 0 {
+		m.sel = Selection{Nodes: []string{ids[0]}}
+	} else {
+		m.sel = Selection{}
+	}
+	_, m.validationErr = nodegraph.Validate(m.spec, m.registry, m.validateOpts())
+	m.rebuildScene()
+	m.FitToView()
+	m.notifyWatchChange()
+	m.statusMsg = fmt.Sprintf("Drilled into %s (%s) — Backspace/Esc or ◂ Back to return", nodeID, nspec.Type)
+	if m.mode == RenderVector {
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture()), nil
+	}
+	return nil, nil
+}
+
+// NavigateUp pops one level from the subgraph breadcrumb stack and restores the
+// parent canvas state. Returns nil when already at the root graph.
+func (m *Model) NavigateUp() tea.Cmd {
+	if len(m.navStack) == 0 {
+		return nil
+	}
+	top := m.navStack[len(m.navStack)-1]
+	m.navStack = m.navStack[:len(m.navStack)-1]
+
+	m.activeComponent = top.componentID
+	m.spec = top.spec
+	m.committedSpec = top.committedSpec
+	m.undoStack = top.undoStack
+	m.redoStack = top.redoStack
+	m.cam = top.cam
+	m.userMovedCamera = top.userMovedCamera
+	m.sel = top.sel
+	if top.instanceID != "" {
+		if _, ok := m.spec.Nodes[top.instanceID]; ok {
+			m.sel = Selection{Nodes: []string{top.instanceID}}
+		}
+	}
+	m.paramsExpanded = top.paramsExpanded
+	if m.paramsExpanded == nil {
+		m.paramsExpanded = make(map[string]bool)
+	}
+	m.previewExpanded = top.previewExpanded
+	if m.previewExpanded == nil {
+		m.previewExpanded = make(map[string]bool)
+	}
+	m.nodePreviews = make(map[string]NodePreview)
+	m.viewerNodeID = ""
+	m.editingField = false
+	m.ctxMenu = nil
+	m.lastErr = nil
+
+	_, m.validationErr = nodegraph.Validate(m.spec, m.registry, m.validateOpts())
+	if m.validationErr == nil {
+		m.committedSpec = m.spec.Clone()
+	}
+	m.sanitizeSelection()
+	m.rebuildScene()
+	m.vectorDirty = true
+	m.notifyWatchChange()
+	m.statusMsg = fmt.Sprintf("Returned to %s", m.spec.Name)
+	if m.mode == RenderVector {
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+	}
+	return nil
+}
+
+// NavigateToRoot pops all subgraph breadcrumb frames back to the root graph.
+func (m *Model) NavigateToRoot() tea.Cmd {
+	var cmd tea.Cmd
+	for len(m.navStack) > 0 {
+		cmd = m.NavigateUp()
+	}
+	return cmd
+}
+
+func (m *Model) selectedPromotableGroupID() string {
+	if m.sel.Group != "" {
+		if _, ok := m.spec.Groups[m.sel.Group]; ok {
+			return m.sel.Group
+		}
+	}
+	if len(m.sel.Nodes) == 0 {
+		return ""
+	}
+	selSorted := append([]string(nil), m.sel.Nodes...)
+	slices.Sort(selSorted)
+	selSorted = slices.Compact(selSorted)
+	for _, gid := range m.spec.SortedGroupIDs() {
+		g := m.spec.Groups[gid]
+		mem := append([]string(nil), g.Nodes...)
+		slices.Sort(mem)
+		mem = slices.Compact(mem)
+		if slices.Equal(selSorted, mem) {
+			return gid
+		}
+	}
+	return ""
+}
+
+// PromoteSelectedGroupToSubgraph promotes the currently selected group (or the
+// group whose exact member set is selected) into a reusable graph/* component.
+func (m *Model) PromoteSelectedGroupToSubgraph(componentName string) (nodegraph.TypeDef, tea.Cmd, error) {
+	gid := m.selectedPromotableGroupID()
+	if gid == "" {
+		err := fmt.Errorf("%w: select a group to promote", nodegraph.ErrUnknownGroup)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nodegraph.TypeDef{}, nil, err
+	}
+	return m.PromoteGroupToSubgraph(gid, componentName)
+}
+
+// PromoteGroupToSubgraph promotes groupID into a reusable graph/* component Spec,
+// registers it in the editor's Library + Registry (and OnRegisterComponent), and
+// commits the updated parent Spec with a single replacement graph/* instance node.
+func (m *Model) PromoteGroupToSubgraph(groupID, componentName string) (nodegraph.TypeDef, tea.Cmd, error) {
+	group, ok := m.spec.Groups[groupID]
+	if !ok {
+		err := fmt.Errorf("%w: %q", nodegraph.ErrUnknownGroup, groupID)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nodegraph.TypeDef{}, nil, err
+	}
+	compName := strings.TrimSpace(componentName)
+	if compName == "" {
+		base := group.Label
+		if base == "" {
+			base = groupID
+		}
+		compName = m.uniqueComponentName(base)
+	}
+
+	var backendPtr *nodegraph.BackendProfile
+	if m.profile.Name != "" {
+		p := m.profile
+		backendPtr = &p
+	}
+	beforeNodes := make(map[string]bool, len(m.spec.Nodes))
+	for id := range m.spec.Nodes {
+		beforeNodes[id] = true
+	}
+
+	comp, nextParent, _, err := nodegraph.PromoteGroupToSubgraph(m.spec, groupID, m.registry, nodegraph.ExtractOptions{
+		ComponentName: compName,
+		Backend:       backendPtr,
+	})
+	if err != nil {
+		m.lastErr = err
+		m.statusMsg = firstLine(err.Error())
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	def, err := m.registerComponentSpec(comp)
+	if err != nil {
+		m.lastErr = err
+		m.statusMsg = firstLine(err.Error())
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	cmd, err := m.commitCandidate(nextParent, true)
+	if err != nil {
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	instID := ""
+	for _, nid := range m.spec.SortedNodeIDs() {
+		if !beforeNodes[nid] && m.spec.Nodes[nid].Type == def.ID {
+			instID = nid
+			break
+		}
+	}
+	if instID != "" {
+		m.SelectNode(instID)
+	}
+	m.statusMsg = fmt.Sprintf("Promoted group %q -> %s (Enter to drill in)", groupID, def.ID)
+	if m.mode == RenderVector {
+		cmd = tea.Batch(cmd, m.refreshVectorPicture())
+	}
+	return def, cmd, nil
+}
+
+// ExtractSelectedNodesToSubgraph extracts the currently selected nodes into a
+// reusable graph/* component Spec, registers it, and replaces them with a single
+// component instance node.
+func (m *Model) ExtractSelectedNodesToSubgraph(componentName string) (nodegraph.TypeDef, tea.Cmd, error) {
+	if len(m.sel.Nodes) == 0 {
+		err := fmt.Errorf("%w: select one or more nodes to extract", nodegraph.ErrInvalidSpec)
+		m.lastErr = err
+		m.statusMsg = err.Error()
+		return nodegraph.TypeDef{}, nil, err
+	}
+	compName := strings.TrimSpace(componentName)
+	if compName == "" {
+		compName = m.uniqueComponentName(m.sel.Nodes[0] + "-sub")
+	}
+	var backendPtr *nodegraph.BackendProfile
+	if m.profile.Name != "" {
+		p := m.profile
+		backendPtr = &p
+	}
+	beforeNodes := make(map[string]bool, len(m.spec.Nodes))
+	for id := range m.spec.Nodes {
+		beforeNodes[id] = true
+	}
+
+	comp, nextParent, _, err := nodegraph.ExtractSubgraph(m.spec, m.sel.Nodes, m.registry, nodegraph.ExtractOptions{
+		ComponentName: compName,
+		Backend:       backendPtr,
+	})
+	if err != nil {
+		m.lastErr = err
+		m.statusMsg = firstLine(err.Error())
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	def, err := m.registerComponentSpec(comp)
+	if err != nil {
+		m.lastErr = err
+		m.statusMsg = firstLine(err.Error())
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	cmd, err := m.commitCandidate(nextParent, true)
+	if err != nil {
+		return nodegraph.TypeDef{}, nil, err
+	}
+
+	instID := ""
+	for _, nid := range m.spec.SortedNodeIDs() {
+		if !beforeNodes[nid] && m.spec.Nodes[nid].Type == def.ID {
+			instID = nid
+			break
+		}
+	}
+	if instID != "" {
+		m.SelectNode(instID)
+	}
+	m.statusMsg = fmt.Sprintf("Extracted %s (Enter to drill in)", def.ID)
+	if m.mode == RenderVector {
+		cmd = tea.Batch(cmd, m.refreshVectorPicture())
+	}
+	return def, cmd, nil
+}
+
+func (m *Model) uniqueComponentName(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	var b strings.Builder
+	prevSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevSep = false
+			continue
+		}
+		if b.Len() > 0 && !prevSep {
+			b.WriteByte('-')
+			prevSep = true
+		}
+	}
+	base := strings.Trim(b.String(), "-_")
+	if base == "" {
+		base = "component"
+	}
+	if len(base) > 48 {
+		base = strings.Trim(base[:48], "-_")
+	}
+	cand := base
+	for n := 2; n < 10000; n++ {
+		tid := nodegraph.TypeID{Namespace: nodegraph.NamespaceGraph, Name: cand, Major: 1}
+		_, inReg := m.registry.Lookup(tid)
+		inLib := false
+		if m.library != nil {
+			_, inLib = m.library.Get(tid)
+		}
+		if !inReg && !inLib {
+			return cand
+		}
+		cand = fmt.Sprintf("%s-%d", base, n)
+	}
+	return fmt.Sprintf("%s-x", base)
+}
+
+func mapsCloneBool(src map[string]bool) map[string]bool {
+	if len(src) == 0 {
+		return make(map[string]bool)
+	}
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // DeleteSelected removes the currently selected node(s), edge, or group.
@@ -2439,6 +2978,10 @@ func (m *Model) handleCanvasDoubleClick(hit HitResult, worldPt Point) tea.Cmd {
 	switch hit.Kind {
 	case HitNode:
 		m.SelectNode(hit.NodeID)
+		if m.CanDrillIntoNode(hit.NodeID) {
+			cmd, _ := m.DrillIntoSubgraph(hit.NodeID)
+			return cmd
+		}
 		m.showInspector = true
 		m.focus = focusInspector
 		items := m.buildInspectorItems()
@@ -2557,7 +3100,11 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 					nextText = fmt.Sprintf("Param %s.%s — click or drag slider to adjust", nextHit.NodeID, nextHit.ParamKey)
 				default:
 					if ns, ok := m.spec.Nodes[nextHit.NodeID]; ok {
-						nextText = fmt.Sprintf("Node %s (%s) — drag to move, double-click to inspect, right-click for menu", nextHit.NodeID, ns.Type)
+						if m.CanDrillIntoNode(nextHit.NodeID) {
+							nextText = fmt.Sprintf("Subgraph %s (%s) — Enter or double-click to drill in, drag to move, right-click for menu", nextHit.NodeID, ns.Type)
+						} else {
+							nextText = fmt.Sprintf("Node %s (%s) — drag to move, double-click to inspect, right-click for menu", nextHit.NodeID, ns.Type)
+						}
 					}
 				}
 			case HitGroup:

@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-func testNebulaRegistryAndBackend(t *testing.T) (*Registry, *BackendProfile) {
-	t.Helper()
+func testNebulaRegistryAndBackend(tb testing.TB) (*Registry, *BackendProfile) {
+	tb.Helper()
 	reg := NewRegistry()
 
 	reg.MustRegister(TypeDef{

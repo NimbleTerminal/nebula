@@ -96,7 +96,7 @@ func DefaultTheme() Theme {
 			nodegraph.NamespaceSurface:   rgb(194, 65, 12),
 			nodegraph.NamespaceWASM:      rgb(126, 34, 206),
 			nodegraph.NamespaceGPU:       rgb(190, 24, 93),
-			nodegraph.NamespaceGraph:     rgb(15, 118, 110),
+			nodegraph.NamespaceGraph:     rgb(13, 148, 136),
 		},
 		TypeColors: map[nodegraph.BaseType]color.NRGBA{
 			nodegraph.BaseBytes:    rgb(56, 189, 248),

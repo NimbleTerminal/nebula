@@ -367,19 +367,21 @@ type SceneOptions struct {
 
 // NodeBox is the computed visual geometry of a single node or collapsed group proxy.
 type NodeBox struct {
-	ID           string
-	Title        string
-	Subtitle     string
-	Namespace    string
-	Bounds       Rect
-	Collapsed    bool
-	Selected     bool
-	Hovered      bool
-	GroupHidden  bool
-	CapBadges    []string
-	ParamSummary []string
-	Inlets       []PortAnchor
-	Outlets      []PortAnchor
+	ID             string
+	Title          string
+	Subtitle       string
+	Namespace      string
+	IsSubgraph     bool
+	Bounds         Rect
+	Collapsed      bool
+	Selected       bool
+	Hovered        bool
+	GroupHidden    bool
+	CapBadges      []string
+	BoundaryBadges []string
+	ParamSummary   []string
+	Inlets         []PortAnchor
+	Outlets        []PortAnchor
 
 	HasParams        bool
 	ParamsOpen       bool
@@ -588,12 +590,20 @@ func BuildSceneWithOptions(
 		}
 	}
 
-	// Count connected ports so sockets render filled vs hollow.
-	inletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges))
-	outletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges))
+	// Count connected ports so sockets render filled vs hollow (including internal
+	// ports fed by exposed component boundary inlets/outlets).
+	boundaryBadgesByNode, boundaryFedInlets, boundarySourcedOutlets := computeNodeBoundaryBadges(spec)
+	inletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges)+len(boundaryFedInlets))
+	outletConnected := make(map[nodegraph.PortRef]bool, len(spec.Edges)+len(boundarySourcedOutlets))
 	for _, e := range spec.Edges {
 		outletConnected[e.From] = true
 		inletConnected[e.To] = true
+	}
+	for ref := range boundaryFedInlets {
+		inletConnected[ref] = true
+	}
+	for ref := range boundarySourcedOutlets {
+		outletConnected[ref] = true
 	}
 
 	// Deterministic fallback coordinates when UI is nil.
@@ -629,7 +639,11 @@ func BuildSceneWithOptions(
 		if label != "" {
 			title = fmt.Sprintf("%s (%s)", label, id)
 		}
+		isSubgraph := nspec.Type.Namespace == nodegraph.NamespaceGraph
 		subtitle := nspec.Type.String()
+		if isSubgraph {
+			subtitle = "◈ " + subtitle
+		}
 		if !hasDef {
 			subtitle += " [unregistered]"
 		}
@@ -639,6 +653,7 @@ func BuildSceneWithOptions(
 			capBadges = append(capBadges, c.String())
 		}
 		slices.Sort(capBadges)
+		boundaryBadges := boundaryBadgesByNode[id]
 
 		paramSummary := formatParamSummaries(nspec, def)
 		hasParams := len(def.Params) > 0
@@ -675,6 +690,9 @@ func BuildSceneWithOptions(
 		if !collapsed {
 			curY := pos.Y + HeaderHeight + float64(max(1, portRows))*PortRowHeight
 			if len(capBadges) > 0 {
+				curY += SummaryRowHeight
+			}
+			if len(boundaryBadges) > 0 {
 				curY += SummaryRowHeight
 			}
 			if paramsOpen {
@@ -718,11 +736,13 @@ func BuildSceneWithOptions(
 			Title:              title,
 			Subtitle:           subtitle,
 			Namespace:          nspec.Type.Namespace,
+			IsSubgraph:         isSubgraph,
 			Bounds:             Rect{X: pos.X, Y: pos.Y, W: cardW, H: cardH},
 			Collapsed:          collapsed,
 			Selected:           sel.HasNode(id),
 			GroupHidden:        collapsedGroupByNode[id] != "",
 			CapBadges:          capBadges,
+			BoundaryBadges:     boundaryBadges,
 			ParamSummary:       paramSummary,
 			HasParams:          hasParams,
 			ParamsOpen:         paramsOpen,
@@ -1657,6 +1677,9 @@ func estimateNodeCardDims(spec *nodegraph.Spec, reg *nodegraph.Registry, id stri
 	if len(nspec.Capabilities) > 0 {
 		h += SummaryRowHeight
 	}
+	if nodeHasBoundaryBadges(spec, id) {
+		h += SummaryRowHeight
+	}
 	if paramsOpen {
 		h += DrawerHeaderHeight + float64(min(MaxInlineParamRows, len(def.Params)))*InlineParamRowHeight
 	} else {
@@ -1666,6 +1689,84 @@ func estimateNodeCardDims(spec *nodegraph.Spec, reg *nodegraph.Registry, id stri
 		h += DrawerHeaderHeight + PreviewBoxHeight
 	}
 	return cardW, h + CardBottomPad
+}
+
+func computeNodeBoundaryBadges(spec *nodegraph.Spec) (map[string][]string, map[nodegraph.PortRef]bool, map[nodegraph.PortRef]bool) {
+	if spec == nil || (len(spec.Inlets) == 0 && len(spec.Outlets) == 0 && len(spec.Params) == 0) {
+		return nil, nil, nil
+	}
+	badges := make(map[string][]string)
+	fedInlets := make(map[nodegraph.PortRef]bool)
+	sourcedOutlets := make(map[nodegraph.PortRef]bool)
+
+	inlets := slices.Clone(spec.Inlets)
+	slices.SortFunc(inlets, func(a, b nodegraph.ExposedPortSpec) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	for _, in := range inlets {
+		for _, ref := range in.ResolvedTargets() {
+			fedInlets[ref] = true
+			lbl := "⇢ in:" + in.Name
+			if !slices.Contains(badges[ref.Node], lbl) {
+				badges[ref.Node] = append(badges[ref.Node], lbl)
+			}
+		}
+	}
+
+	outlets := slices.Clone(spec.Outlets)
+	slices.SortFunc(outlets, func(a, b nodegraph.ExposedPortSpec) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	for _, out := range outlets {
+		if out.Target.Node != "" {
+			sourcedOutlets[out.Target] = true
+			lbl := "⇠ out:" + out.Name
+			if !slices.Contains(badges[out.Target.Node], lbl) {
+				badges[out.Target.Node] = append(badges[out.Target.Node], lbl)
+			}
+		}
+	}
+
+	params := slices.Clone(spec.Params)
+	slices.SortFunc(params, func(a, b nodegraph.ExposedParamSpec) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	for _, pm := range params {
+		for _, ref := range pm.ResolvedTargets() {
+			lbl := "⇢ param:" + pm.Name
+			if !slices.Contains(badges[ref.Node], lbl) {
+				badges[ref.Node] = append(badges[ref.Node], lbl)
+			}
+		}
+	}
+
+	return badges, fedInlets, sourcedOutlets
+}
+
+func nodeHasBoundaryBadges(spec *nodegraph.Spec, nodeID string) bool {
+	if spec == nil {
+		return false
+	}
+	for _, in := range spec.Inlets {
+		for _, ref := range in.ResolvedTargets() {
+			if ref.Node == nodeID {
+				return true
+			}
+		}
+	}
+	for _, out := range spec.Outlets {
+		if out.Target.Node == nodeID {
+			return true
+		}
+	}
+	for _, pm := range spec.Params {
+		for _, ref := range pm.ResolvedTargets() {
+			if ref.Node == nodeID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func outletPortIndex(spec *nodegraph.Spec, reg *nodegraph.Registry, nodeID, portName string) int {

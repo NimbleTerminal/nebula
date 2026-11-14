@@ -1,0 +1,87 @@
+version: 1
+name: lyric-overlay
+component_version: 1
+description: "PTS-locked subtitle cue synchronizer paired with tuiffects terminal caption animation."
+nodes:
+  sync:
+    type: transform/cue-sync@1
+    ui:
+      x: 80
+      y: 100
+      label: "Cue Sync"
+  fx:
+    type: transform/tuiffects@1
+    ui:
+      x: 420
+      y: 100
+      label: "Tuiffects Animator"
+edges:
+  - from: sync.cue
+    to: fx.cue
+inlets:
+  - name: meta
+    type: json
+    target: sync.meta
+    description: "Upstream source/video@1 telemetry JSON carrying pts_sec."
+  - name: pts
+    type: number
+    target: sync.pts
+    description: "Direct playback timestamp in seconds >= 0."
+  - name: cues
+    type: table
+    target: sync.cues
+    description: "Subtitle cue sheet table from source/subtitles@1."
+  - name: offset_ms
+    type: number
+    target: sync.offset_ms
+    description: "Live subtitle sync offset override in milliseconds."
+  - name: columns
+    type: number
+    target: fx.columns
+    description: "Optional caption box width override in terminal columns."
+outlets:
+  - name: overlay
+    type: json
+    target: fx.overlay
+    description: "Viewport-independent CellOverlay JSON consumed by surface/video@1."
+  - name: tty
+    type: string
+    target: fx.tty
+    description: "Styled truecolor ANSI preview of the animated caption band."
+  - name: cue
+    type: json
+    target: sync.cue
+    description: "Active cue progress JSON from transform/cue-sync@1."
+  - name: text
+    type: string
+    target: sync.text
+    description: "Active plain-text lyric or caption string."
+  - name: cue_enter
+    type: event
+    target: sync.cue_enter
+    description: "Fires on each CueEnter transition."
+params:
+  - name: lead_ms
+    type: number
+    target: sync.lead_ms
+    description: "Subtitle sync offset in milliseconds."
+  - name: loop
+    type: bool
+    target: sync.loop
+    description: "Treat backward PTS jumps without an explicit seek as loop wraparound."
+  - name: preset
+    type: string
+    target: fx.preset
+    description: "Entrance animation preset (cycle_ntrick or fixed tuiffects preset)."
+  - name: palette
+    type: string
+    target: fx.palette
+    description: "Horizontal final gradient palette."
+  - name: box_width
+    type: int
+    target: fx.box_width
+    description: "Caption animation canvas width in terminal cells."
+  - name: box_height
+    type: int
+    target: fx.box_height
+    description: "Caption animation canvas height in terminal rows."

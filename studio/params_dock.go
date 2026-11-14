@@ -222,11 +222,11 @@ func (m *Model) activeViewerTapNode() string {
 }
 
 func (m *Model) activeViewerTapNodeWithSpec(spec *nodegraph.Spec) string {
-	if m.editor == nil {
+	if m.editor == nil || m.editor.Depth() > 0 {
 		return ""
 	}
 	if spec == nil {
-		spec = m.editor.Spec()
+		spec = m.editor.RootSpec()
 	}
 	if explicit := m.editor.ViewerNode(); explicit != "" {
 		if _, ok := spec.Nodes[explicit]; ok {
@@ -236,7 +236,7 @@ func (m *Model) activeViewerTapNodeWithSpec(spec *nodegraph.Spec) string {
 	if m.followSelectionTap {
 		selID := m.editor.Selection().PrimaryNode()
 		if nspec, ok := spec.Nodes[selID]; ok && nspec.Type.Namespace != nodegraph.NamespaceSurface {
-			if def, found := m.catalog.Registry().Lookup(nspec.Type); found && len(def.Outlets) > 0 {
+			if def, found := m.catalog.SharedRegistry().Lookup(nspec.Type); found && len(def.Outlets) > 0 {
 				return selID
 			}
 		}
@@ -471,7 +471,7 @@ func (m *Model) buildParamsDockWidgets(allowMutations bool) []tea.Cmd {
 			if !hasNode {
 				ctx.LabelMuted("Select a node on canvas to edit parameters.")
 			} else {
-				def, hasDef := m.catalog.Registry().Lookup(nspec.Type)
+				def, hasDef := m.catalog.SharedRegistry().Lookup(nspec.Type)
 				if !hasDef || len(def.Params) == 0 {
 					ctx.LabelMuted("No configurable parameters on this node.")
 				} else {
@@ -657,7 +657,7 @@ func (m *Model) resetNodeParams(nodeID string) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	def, hasDef := m.catalog.Registry().Lookup(nspec.Type)
+	def, hasDef := m.catalog.SharedRegistry().Lookup(nspec.Type)
 	if !hasDef || len(nspec.Params) == 0 {
 		m.statusBanner = fmt.Sprintf("No overridden parameters on %q", nodeID)
 		return nil

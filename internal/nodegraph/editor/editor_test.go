@@ -1762,3 +1762,149 @@ edges:
 		}
 	}
 }
+
+func TestEditorSubgraphPromoteDrillInEditAndUndo(t *testing.T) {
+	reg, profile := newTestRegistry()
+	spec := newSampleSpec(t)
+	lib := nodegraph.NewLibrary()
+
+	var rootCommits []*nodegraph.Spec
+	var registeredComps []nodegraph.TypeID
+
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Library:        lib,
+		Mode:           RenderGrid,
+		Width:          120,
+		Height:         32,
+		ShowInspector:  false,
+		Commit: func(next *nodegraph.Spec, _ nodegraph.SpecDiff) error {
+			rootCommits = append(rootCommits, next)
+			return nil
+		},
+		OnRegisterComponent: func(comp *nodegraph.Spec) (nodegraph.TypeDef, error) {
+			vOpts := nodegraph.ValidateOptions{Backend: &profile}
+			vOpts.Backend.Namespaces = append(append([]string(nil), profile.Namespaces...), nodegraph.NamespaceGraph)
+			def, err := nodegraph.SynthesizeTypeDef(comp, reg, vOpts)
+			if err != nil {
+				return nodegraph.TypeDef{}, err
+			}
+			if _, err := lib.Put(comp, "editor-test"); err != nil {
+				return nodegraph.TypeDef{}, err
+			}
+			if err := reg.Upsert(def); err != nil {
+				return nodegraph.TypeDef{}, err
+			}
+			registeredComps = append(registeredComps, def.ID)
+			return def, nil
+		},
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	// 1. Select group "pipeline" and press G to promote it to a reusable graph/* component.
+	ed.SelectGroup("pipeline")
+	ed.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+
+	compID := nodegraph.MustParseTypeID("graph/core-pipeline@1")
+	if len(registeredComps) != 1 || registeredComps[0] != compID {
+		t.Fatalf("registeredComps = %v, want [%s]", registeredComps, compID)
+	}
+	if len(rootCommits) != 1 {
+		t.Fatalf("rootCommits count = %d, want 1", len(rootCommits))
+	}
+	promotedRoot := ed.Spec()
+	if len(promotedRoot.Nodes) != 2 {
+		t.Fatalf("promoted root node count = %d, want 2 (pipeline, view)", len(promotedRoot.Nodes))
+	}
+	pipeNode, ok := promotedRoot.Nodes["pipeline"]
+	if !ok || pipeNode.Type != compID {
+		t.Fatalf("pipeline node = %+v (ok=%v), want type %s", pipeNode, ok, compID)
+	}
+	scRoot := ed.Scene()
+	idxPipe, hasPipeBox := scRoot.NodeByID["pipeline"]
+	if !hasPipeBox || !scRoot.Nodes[idxPipe].IsSubgraph || !strings.HasPrefix(scRoot.Nodes[idxPipe].Subtitle, "◈ ") {
+		t.Fatalf("subgraph NodeBox = %+v, expected IsSubgraph=true and ◈ subtitle", scRoot.Nodes[idxPipe])
+	}
+	// Verify both Vector and Grid renderers draw subgraph cards cleanly.
+	vecImg := RenderSceneVector(scRoot, ed.Camera(), 640, 360, DefaultTheme(), "TEST")
+	if vecImg.Bounds().Dx() != 640 {
+		t.Fatalf("unexpected vector image width %d", vecImg.Bounds().Dx())
+	}
+	gridOut := RenderSceneGrid(scRoot, ed.Camera(), 90, 26, DefaultTheme(), "TEST").Render(image.Rect(0, 0, 90, 26))
+	if !strings.Contains(gridOut, "◈") {
+		t.Fatalf("grid render missing ◈ subgraph marker:\n%s", gridOut)
+	}
+
+	// 2. Undo restores original primitive nodes and group; Redo re-applies promotion.
+	if _, err := ed.Undo(); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if len(ed.Spec().Nodes) != 3 || len(ed.Spec().Groups) != 1 {
+		t.Fatalf("after Undo: nodes=%d groups=%d, want 3 nodes and 1 group", len(ed.Spec().Nodes), len(ed.Spec().Groups))
+	}
+	if _, err := ed.Redo(); err != nil {
+		t.Fatalf("Redo: %v", err)
+	}
+	if len(ed.Spec().Nodes) != 2 {
+		t.Fatalf("after Redo: nodes=%d, want 2", len(ed.Spec().Nodes))
+	}
+
+	// 3. Select the graph/* instance node and press Enter to drill into the component.
+	ed.SelectNode("pipeline")
+	ed.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if ed.Depth() != 1 || ed.ActiveComponent() != compID {
+		t.Fatalf("after Enter: depth=%d active=%s, want depth=1 active=%s", ed.Depth(), ed.ActiveComponent(), compID)
+	}
+	crumbs := ed.Breadcrumbs()
+	if len(crumbs) != 2 || crumbs[0] != "editor-test" || !strings.Contains(crumbs[1], "graph/core-pipeline@1") {
+		t.Fatalf("Breadcrumbs = %v, want [editor-test, pipeline (graph/core-pipeline@1)]", crumbs)
+	}
+	viewHeader := strings.Split(ed.View(), "\n")[0]
+	if !strings.Contains(viewHeader, "Back") {
+		t.Fatalf("drilled-in header missing Back button: %q", viewHeader)
+	}
+
+	// Check boundary badge on internal "typeset" node (⇠ out:document).
+	scInner := ed.Scene()
+	tsIdx, ok := scInner.NodeByID["typeset"]
+	if !ok || !slices.Contains(scInner.Nodes[tsIdx].BoundaryBadges, "⇠ out:document") {
+		t.Fatalf("typeset BoundaryBadges = %v, want to contain '⇠ out:document'", scInner.Nodes[tsIdx].BoundaryBadges)
+	}
+	_ = RenderSceneVector(scInner, ed.Camera(), 640, 360, DefaultTheme(), "INNER")
+	innerGrid := RenderSceneGrid(scInner, ed.Camera(), 90, 26, DefaultTheme(), "INNER").Render(image.Rect(0, 0, 90, 26))
+	if !strings.Contains(innerGrid, "out:document") {
+		t.Fatalf("inner grid render missing boundary badge out:document:\n%s", innerGrid)
+	}
+
+	// 4. Edit an internal node parameter while drilled in: updates Library without corrupting RootSpec.
+	rootCommitCountBefore := len(rootCommits)
+	if _, err := ed.ApplyEdits(nodegraph.SetParam("typeset", "limit", int64(42))); err != nil {
+		t.Fatalf("inner ApplyEdits: %v", err)
+	}
+	if len(rootCommits) != rootCommitCountBefore {
+		t.Fatalf("inner component edit unexpectedly invoked root Commit (%d -> %d)", rootCommitCountBefore, len(rootCommits))
+	}
+	updatedComp, ok := lib.LookupSpec(compID)
+	if !ok {
+		t.Fatalf("LookupSpec(%s) missing", compID)
+	}
+	if got := updatedComp.Nodes["typeset"].Params["limit"]; got != int64(42) {
+		t.Fatalf("updatedComp typeset.limit = %v (%T), want int64(42)", got, got)
+	}
+	if _, hasPipe := ed.RootSpec().Nodes["pipeline"]; !hasPipe {
+		t.Fatalf("RootSpec lost pipeline node while drilled in: %+v", ed.RootSpec().Nodes)
+	}
+
+	// 5. Press Backspace on canvas to navigate back to the root graph.
+	ed.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if ed.Depth() != 0 || !ed.ActiveComponent().IsZero() {
+		t.Fatalf("after Backspace: depth=%d active=%s, want depth=0", ed.Depth(), ed.ActiveComponent())
+	}
+	if ed.Selection().PrimaryNode() != "pipeline" {
+		t.Fatalf("selection after NavigateUp = %q, want \"pipeline\"", ed.Selection().PrimaryNode())
+	}
+}

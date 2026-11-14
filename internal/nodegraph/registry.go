@@ -287,6 +287,46 @@ func (r *Registry) MustRegister(def TypeDef) {
 	}
 }
 
+// Upsert validates and inserts or replaces def in r. Used when live-updating
+// reusable graph/* component definitions.
+func (r *Registry) Upsert(def TypeDef) error {
+	if err := ValidateTypeDef(def); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.types[def.ID] = cloneTypeDef(def)
+	return nil
+}
+
+// Delete removes id from r, returning true if it was present.
+func (r *Registry) Delete(id TypeID) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.types[id]; !ok {
+		return false
+	}
+	delete(r.types, id)
+	return true
+}
+
+// Clone returns an independent deep copy of r.
+func (r *Registry) Clone() *Registry {
+	out := NewRegistry()
+	if r == nil {
+		return out
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for id, def := range r.types {
+		out.types[id] = cloneTypeDef(def)
+	}
+	return out
+}
+
 // Lookup returns a copy of the TypeDef registered under id.
 func (r *Registry) Lookup(id TypeID) (TypeDef, bool) {
 	if r == nil {

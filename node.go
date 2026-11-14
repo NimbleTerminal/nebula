@@ -52,12 +52,14 @@ func (d NodeDescriptor) IsInletHot(inlet string) bool {
 	return len(d.TypeDef.Inlets) > 0 && d.TypeDef.Inlets[0].Name == inlet
 }
 
-// Catalog stores registered NodeDescriptors and exposes a synchronized
-// nodegraph.Registry view for static validation and schema inspection.
+// Catalog stores registered NodeDescriptors and reusable graph/* subgraph
+// components, exposing a synchronized nodegraph.Registry view for static
+// validation, palettes, and LLM/MCP schema inspection.
 type Catalog struct {
 	mu    sync.RWMutex
 	descs map[nodegraph.TypeID]NodeDescriptor
 	reg   *nodegraph.Registry
+	lib   *nodegraph.Library
 }
 
 // NewCatalog creates an empty Nebula node Catalog.
@@ -65,13 +67,28 @@ func NewCatalog() *Catalog {
 	return &Catalog{
 		descs: make(map[nodegraph.TypeID]NodeDescriptor),
 		reg:   nodegraph.NewRegistry(),
+		lib:   nodegraph.NewLibrary(),
 	}
+}
+
+// Library returns the Catalog's reusable graph/* component Library.
+func (c *Catalog) Library() *nodegraph.Library {
+	c.mu.Lock()
+	if c.lib == nil {
+		c.lib = nodegraph.NewLibrary()
+	}
+	lib := c.lib
+	c.mu.Unlock()
+	return lib
 }
 
 // Register validates and inserts desc into the Catalog.
 func (c *Catalog) Register(desc NodeDescriptor) error {
 	if desc.Factory == nil {
 		return fmt.Errorf("%w: nil Factory for %q", nodegraph.ErrInvalidTypeDef, desc.TypeDef.ID)
+	}
+	if desc.TypeDef.ID.Namespace == nodegraph.NamespaceGraph {
+		return fmt.Errorf("%w: use RegisterSubgraph for %q", nodegraph.ErrInvalidTypeDef, desc.TypeDef.ID)
 	}
 	for inletName := range desc.InletHot {
 		found := false
@@ -111,6 +128,203 @@ func (c *Catalog) MustRegister(desc NodeDescriptor) {
 	}
 }
 
+// RegisterSubgraph validates spec as a reusable graph/* component, stores it
+// in c.Library(), and upserts its synthesized TypeDef and execution hints into
+// the Catalog. If validation or dependency synthesis fails, the Catalog is left
+// unchanged.
+func (c *Catalog) RegisterSubgraph(spec *nodegraph.Spec, origin string) (nodegraph.TypeDef, error) {
+	if spec == nil {
+		return nodegraph.TypeDef{}, fmt.Errorf("%w: nil subgraph spec", nodegraph.ErrInvalidSpec)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lib == nil {
+		c.lib = nodegraph.NewLibrary()
+	}
+
+	tid, err := spec.ComponentTypeID()
+	if err != nil {
+		return nodegraph.TypeDef{}, err
+	}
+	prevEntry, hadPrev := c.lib.Get(tid)
+
+	if _, err := c.lib.Put(spec, origin); err != nil {
+		return nodegraph.TypeDef{}, err
+	}
+	if err := c.syncSubgraphsLocked(); err != nil {
+		if hadPrev {
+			_, _ = c.lib.Put(prevEntry.Spec, prevEntry.Origin)
+		} else {
+			c.lib.Delete(tid)
+		}
+		_ = c.syncSubgraphsLocked()
+		return nodegraph.TypeDef{}, err
+	}
+	def, _ := c.reg.Lookup(tid)
+	return def, nil
+}
+
+// SubgraphSource pairs a reusable component Spec with its human-readable origin
+// (for example "stdlib" or a workspace library file path).
+type SubgraphSource struct {
+	Spec   *nodegraph.Spec
+	Origin string
+}
+
+// RegisterSubgraphs atomically validates and registers a batch of reusable
+// graph/* components (resolving cross-component dependencies regardless of
+// input order). If any component fails validation or creates a cycle, the
+// Catalog is restored unchanged.
+func (c *Catalog) RegisterSubgraphs(items []SubgraphSource) ([]nodegraph.TypeDef, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lib == nil {
+		c.lib = nodegraph.NewLibrary()
+	}
+
+	backup := c.lib.Clone()
+	seenBatch := make(map[nodegraph.TypeID]string, len(items))
+	orderedIDs := make([]nodegraph.TypeID, 0, len(items))
+
+	for _, item := range items {
+		if item.Spec == nil {
+			c.lib = backup
+			return nil, fmt.Errorf("%w: nil subgraph spec", nodegraph.ErrInvalidSpec)
+		}
+		tid, err := item.Spec.ComponentTypeID()
+		if err != nil {
+			c.lib = backup
+			return nil, err
+		}
+		if prevOrigin, dup := seenBatch[tid]; dup {
+			c.lib = backup
+			return nil, fmt.Errorf("%w: duplicate component %q in batch (%q and %q)", nodegraph.ErrDuplicateNodeType, tid, prevOrigin, item.Origin)
+		}
+		seenBatch[tid] = item.Origin
+		if _, err := c.lib.Put(item.Spec, item.Origin); err != nil {
+			c.lib = backup
+			return nil, err
+		}
+		orderedIDs = append(orderedIDs, tid)
+	}
+
+	if err := c.syncSubgraphsLocked(); err != nil {
+		c.lib = backup
+		_ = c.syncSubgraphsLocked()
+		return nil, err
+	}
+
+	defs := make([]nodegraph.TypeDef, 0, len(orderedIDs))
+	for _, tid := range orderedIDs {
+		if def, ok := c.reg.Lookup(tid); ok {
+			defs = append(defs, def)
+		}
+	}
+	return defs, nil
+}
+
+// MustRegisterSubgraph calls RegisterSubgraph and panics on error.
+func (c *Catalog) MustRegisterSubgraph(spec *nodegraph.Spec, origin string) nodegraph.TypeDef {
+	def, err := c.RegisterSubgraph(spec, origin)
+	if err != nil {
+		panic(err)
+	}
+	return def
+}
+
+// DeleteSubgraph removes id from the Catalog's component Library and Registry,
+// failing if another registered component still depends on id.
+func (c *Catalog) DeleteSubgraph(id nodegraph.TypeID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lib == nil {
+		return nil
+	}
+	prevEntry, existed := c.lib.Get(id)
+	if !existed {
+		return nil
+	}
+	c.lib.Delete(id)
+	if err := c.syncSubgraphsLocked(); err != nil {
+		_, _ = c.lib.Put(prevEntry.Spec, prevEntry.Origin)
+		_ = c.syncSubgraphsLocked()
+		return err
+	}
+	return nil
+}
+
+func (c *Catalog) syncSubgraphsLocked() error {
+	defs, err := c.lib.SyncRegistry(c.reg, nodegraph.ValidateOptions{Backend: BackendProfile()})
+	if err != nil {
+		return err
+	}
+	activeGraphIDs := make(map[nodegraph.TypeID]bool, len(defs))
+	for _, def := range defs {
+		activeGraphIDs[def.ID] = true
+	}
+	for id := range c.descs {
+		if id.Namespace == nodegraph.NamespaceGraph && !activeGraphIDs[id] {
+			delete(c.descs, id)
+		}
+	}
+	// Synthesize execution hints across multiple passes so nested subgraphs see
+	// inner component hints cleanly.
+	entries := c.lib.List()
+	for pass := 0; pass <= len(entries); pass++ {
+		for _, entry := range entries {
+			def, ok := c.reg.Lookup(entry.ID)
+			if !ok {
+				continue
+			}
+			hotInlets, frameBound := nodegraph.SynthesizeExecutionHints(
+				entry.Spec,
+				func(tid nodegraph.TypeID) map[string]bool {
+					d, found := c.descs[tid]
+					if !found {
+						return nil
+					}
+					hm := make(map[string]bool, len(d.TypeDef.Inlets))
+					for _, in := range d.TypeDef.Inlets {
+						hm[in.Name] = d.IsInletHot(in.Name)
+					}
+					return hm
+				},
+				func(tid nodegraph.TypeID) bool {
+					return c.descs[tid].FrameBound
+				},
+			)
+			compID := entry.ID
+			c.descs[compID] = NodeDescriptor{
+				TypeDef:    def,
+				InletHot:   hotInlets,
+				FrameBound: frameBound,
+				Factory: func(NodeInit) (Node, error) {
+					return nil, fmt.Errorf("%w: %s must be flattened before construction", nodegraph.ErrUnresolvedSubgraph, compID)
+				},
+			}
+		}
+	}
+	return nil
+}
+
+// BaseRegistry returns a snapshot nodegraph.Registry containing only concrete
+// (non-graph/*) node TypeDefs registered in c.
+func (c *Catalog) BaseRegistry() *nodegraph.Registry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	snap := nodegraph.NewRegistry()
+	for _, td := range c.reg.Types() {
+		if td.ID.Namespace == nodegraph.NamespaceGraph {
+			continue
+		}
+		snap.MustRegister(td)
+	}
+	return snap
+}
+
 // Lookup retrieves a registered NodeDescriptor by TypeID.
 func (c *Catalog) Lookup(id nodegraph.TypeID) (NodeDescriptor, bool) {
 	c.mu.RLock()
@@ -137,6 +351,16 @@ func (c *Catalog) Descriptors() []NodeDescriptor {
 		return cmp.Compare(a.TypeDef.ID.Major, b.TypeDef.ID.Major)
 	})
 	return out
+}
+
+// SharedRegistry returns the Catalog's live concurrency-safe nodegraph.Registry
+// so attached visual editors and MCP servers immediately observe newly
+// registered or updated graph/* components.
+func (c *Catalog) SharedRegistry() *nodegraph.Registry {
+	c.mu.RLock()
+	reg := c.reg
+	c.mu.RUnlock()
+	return reg
 }
 
 // Registry returns a snapshot nodegraph.Registry containing all TypeDefs in c.

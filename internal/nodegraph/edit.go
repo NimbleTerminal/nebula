@@ -6,6 +6,7 @@ package nodegraph
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -131,12 +132,44 @@ func RemoveNode(id string) EditOp {
 			})
 			spec.Groups[gid] = g
 		}
-		spec.Inlets = slices.DeleteFunc(spec.Inlets, func(p ExposedPortSpec) bool {
-			return p.Target.Node == id
-		})
+		keptInlets := spec.Inlets[:0]
+		for _, p := range spec.Inlets {
+			rem := slices.DeleteFunc(p.ResolvedTargets(), func(ref PortRef) bool {
+				return ref.Node == id
+			})
+			if len(rem) == 0 {
+				continue
+			}
+			p.Target, p.Targets = canonicalizeTargets(PortRef{}, rem)
+			keptInlets = append(keptInlets, p)
+		}
+		if len(keptInlets) == 0 {
+			spec.Inlets = nil
+		} else {
+			spec.Inlets = keptInlets
+		}
 		spec.Outlets = slices.DeleteFunc(spec.Outlets, func(p ExposedPortSpec) bool {
 			return p.Target.Node == id
 		})
+		if len(spec.Outlets) == 0 {
+			spec.Outlets = nil
+		}
+		keptParams := spec.Params[:0]
+		for _, p := range spec.Params {
+			rem := slices.DeleteFunc(p.ResolvedTargets(), func(ref PortRef) bool {
+				return ref.Node == id
+			})
+			if len(rem) == 0 {
+				continue
+			}
+			p.Target, p.Targets = canonicalizeTargets(PortRef{}, rem)
+			keptParams = append(keptParams, p)
+		}
+		if len(keptParams) == 0 {
+			spec.Params = nil
+		} else {
+			spec.Params = keptParams
+		}
 		return nil
 	})
 }
@@ -405,6 +438,211 @@ func RemoveGroup(groupID string) EditOp {
 		delete(spec.Groups, groupID)
 		if len(spec.Groups) == 0 {
 			spec.Groups = nil
+		}
+		return nil
+	})
+}
+
+// SetComponentVersion sets the optional component_version major number on spec
+// (pass 0 to omit and default to 1).
+func SetComponentVersion(major int) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		if major < 0 {
+			return fmt.Errorf("%w: component_version must be >= 0, got %d", ErrInvalidSpec, major)
+		}
+		spec.ComponentVersion = major
+		return nil
+	})
+}
+
+// ExposeInlet adds or replaces a subgraph boundary inlet by Name.
+func ExposeInlet(inlet ExposedPortSpec) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		if !IsValidID(inlet.Name) {
+			return fmt.Errorf("exposed inlet: %w %q", ErrInvalidID, inlet.Name)
+		}
+		if !inlet.Type.Valid() {
+			return fmt.Errorf("exposed inlet %q: %w %q", inlet.Name, ErrInvalidDataType, inlet.Type)
+		}
+		targets := inlet.ResolvedTargets()
+		if len(targets) == 0 {
+			return fmt.Errorf("%w: exposed inlet %q requires at least one target", ErrInvalidSpec, inlet.Name)
+		}
+		for _, ref := range targets {
+			if !ref.Valid() {
+				return fmt.Errorf("exposed inlet %q: %w %q", inlet.Name, ErrInvalidPortRef, ref)
+			}
+			if _, ok := spec.Nodes[ref.Node]; !ok {
+				return fmt.Errorf("exposed inlet %q: %w %q", inlet.Name, ErrUnknownNode, ref.Node)
+			}
+		}
+		cp := cloneExposedPort(inlet)
+		cp.Target, cp.Targets = canonicalizeTargets(cp.Target, cp.Targets)
+		for i := range spec.Inlets {
+			if spec.Inlets[i].Name == cp.Name {
+				spec.Inlets[i] = cp
+				return nil
+			}
+		}
+		spec.Inlets = append(spec.Inlets, cp)
+		return nil
+	})
+}
+
+// RemoveInlet deletes a subgraph boundary inlet by Name.
+func RemoveInlet(name string) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		idx := slices.IndexFunc(spec.Inlets, func(p ExposedPortSpec) bool {
+			return p.Name == name
+		})
+		if idx < 0 {
+			return fmt.Errorf("%w: exposed inlet %q", ErrUnknownPort, name)
+		}
+		spec.Inlets = slices.Delete(spec.Inlets, idx, idx+1)
+		if len(spec.Inlets) == 0 {
+			spec.Inlets = nil
+		}
+		return nil
+	})
+}
+
+// ExposeOutlet adds or replaces a subgraph boundary outlet by Name.
+func ExposeOutlet(outlet ExposedPortSpec) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		if !IsValidID(outlet.Name) {
+			return fmt.Errorf("exposed outlet: %w %q", ErrInvalidID, outlet.Name)
+		}
+		if !outlet.Type.Valid() {
+			return fmt.Errorf("exposed outlet %q: %w %q", outlet.Name, ErrInvalidDataType, outlet.Type)
+		}
+		targets := outlet.ResolvedTargets()
+		if len(targets) != 1 || len(outlet.Targets) > 1 {
+			return fmt.Errorf("%w: exposed outlet %q must specify exactly one target", ErrInvalidSpec, outlet.Name)
+		}
+		ref := targets[0]
+		if !ref.Valid() {
+			return fmt.Errorf("exposed outlet %q: %w %q", outlet.Name, ErrInvalidPortRef, ref)
+		}
+		if _, ok := spec.Nodes[ref.Node]; !ok {
+			return fmt.Errorf("exposed outlet %q: %w %q", outlet.Name, ErrUnknownNode, ref.Node)
+		}
+		cp := ExposedPortSpec{
+			Name:        outlet.Name,
+			Type:        outlet.Type,
+			Target:      ref,
+			Description: outlet.Description,
+		}
+		for i := range spec.Outlets {
+			if spec.Outlets[i].Name == cp.Name {
+				spec.Outlets[i] = cp
+				return nil
+			}
+		}
+		spec.Outlets = append(spec.Outlets, cp)
+		return nil
+	})
+}
+
+// RemoveOutlet deletes a subgraph boundary outlet by Name.
+func RemoveOutlet(name string) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		idx := slices.IndexFunc(spec.Outlets, func(p ExposedPortSpec) bool {
+			return p.Name == name
+		})
+		if idx < 0 {
+			return fmt.Errorf("%w: exposed outlet %q", ErrUnknownPort, name)
+		}
+		spec.Outlets = slices.Delete(spec.Outlets, idx, idx+1)
+		if len(spec.Outlets) == 0 {
+			spec.Outlets = nil
+		}
+		return nil
+	})
+}
+
+// ExposeParam adds or replaces a subgraph boundary parameter by Name.
+func ExposeParam(param ExposedParamSpec) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		if !IsValidID(param.Name) {
+			return fmt.Errorf("exposed param: %w %q", ErrInvalidID, param.Name)
+		}
+		if !param.Type.Valid() {
+			return fmt.Errorf("%w: exposed param %q has invalid type %q", ErrInvalidParam, param.Name, param.Type)
+		}
+		targets := param.ResolvedTargets()
+		if len(targets) == 0 {
+			return fmt.Errorf("%w: exposed param %q requires at least one target", ErrInvalidSpec, param.Name)
+		}
+		for _, ref := range targets {
+			if !ref.Valid() {
+				return fmt.Errorf("exposed param %q: %w %q", param.Name, ErrInvalidPortRef, ref)
+			}
+			if _, ok := spec.Nodes[ref.Node]; !ok {
+				return fmt.Errorf("exposed param %q: %w %q", param.Name, ErrUnknownNode, ref.Node)
+			}
+		}
+		cp := cloneExposedParam(param)
+		cp.Target, cp.Targets = canonicalizeTargets(cp.Target, cp.Targets)
+		if cp.Default != nil {
+			nv, err := normalizeParamValue(cp.Default, 0, DefaultMaxDepth)
+			if err != nil {
+				return fmt.Errorf("exposed param %q default: %w", param.Name, err)
+			}
+			cp.Default = nv
+		}
+		if cp.Min != nil && (math.IsNaN(*cp.Min) || math.IsInf(*cp.Min, 0)) {
+			return fmt.Errorf("%w: exposed param %q non-finite min", ErrInvalidParam, param.Name)
+		}
+		if cp.Max != nil && (math.IsNaN(*cp.Max) || math.IsInf(*cp.Max, 0)) {
+			return fmt.Errorf("%w: exposed param %q non-finite max", ErrInvalidParam, param.Name)
+		}
+		if cp.Min != nil && cp.Max != nil && *cp.Min > *cp.Max {
+			return fmt.Errorf("%w: exposed param %q min > max", ErrInvalidParam, param.Name)
+		}
+		for i := range spec.Params {
+			if spec.Params[i].Name == cp.Name {
+				spec.Params[i] = cp
+				return nil
+			}
+		}
+		spec.Params = append(spec.Params, cp)
+		return nil
+	})
+}
+
+// RemoveParam deletes a subgraph boundary parameter by Name.
+func RemoveParam(name string) EditOp {
+	return EditFunc(func(spec *Spec) error {
+		if spec == nil {
+			return fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+		}
+		idx := slices.IndexFunc(spec.Params, func(p ExposedParamSpec) bool {
+			return p.Name == name
+		})
+		if idx < 0 {
+			return fmt.Errorf("%w: exposed param %q", ErrInvalidParam, name)
+		}
+		spec.Params = slices.Delete(spec.Params, idx, idx+1)
+		if len(spec.Params) == 0 {
+			spec.Params = nil
 		}
 		return nil
 	})

@@ -64,6 +64,8 @@ type Config struct {
 	SpecPath            string
 	OnSave              func(spec *nodegraph.Spec, canonicalYAML []byte) (string, error)
 	Catalog             *nebula.Catalog
+	LibraryDirs         []string
+	PersistLibraryDir   string
 	Policy              nebula.Policy
 	Clock               nebula.Clock
 	NodeHost            nebula.NodeHost
@@ -271,6 +273,14 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 	if cat == nil {
 		cat = nodes.DefaultCatalog()
 	}
+	for _, dir := range cfg.LibraryDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if _, err := nodes.LoadLibraryDir(cat, dir); err != nil {
+			return nil, err
+		}
+	}
 	cols := cfg.Width
 	if cols <= 0 {
 		cols = 128
@@ -336,8 +346,9 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 	}
 	m.initParamsDock(max(28, cols/3), 12)
 
-	ed := editor.New(eng.Spec(), cat.Registry(), editor.Options{
+	ed := editor.New(eng.Spec(), cat.SharedRegistry(), editor.Options{
 		BackendProfile: *nebula.BackendProfile(),
+		Library:        cat.Library(),
 		Mode:           cfg.Mode,
 		Layout:         cfg.GraphLayout,
 		PictureSession: picSession,
@@ -353,6 +364,49 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		OnSelectionChange: func(_ editor.Selection) {
 			m.dockDirty = true
 			m.syncEngineTap()
+		},
+		OnRegisterComponent: func(comp *nodegraph.Spec) (nodegraph.TypeDef, error) {
+			tid, tidErr := comp.ComponentTypeID()
+			if tidErr != nil {
+				return nodegraph.TypeDef{}, tidErr
+			}
+			var prevComp *nodegraph.Spec
+			var prevOrigin string
+			if existing, ok := cat.Library().Get(tid); ok {
+				prevComp = existing.Spec
+				prevOrigin = existing.Origin
+			}
+			td, regErr := cat.RegisterSubgraph(comp, prevOrigin)
+			if regErr != nil {
+				return nodegraph.TypeDef{}, regErr
+			}
+			if m.editor != nil && m.editor.Depth() > 0 {
+				rootSpec := m.editor.RootSpec()
+				rep, reloadErr := eng.Reload(runCtx, rootSpec)
+				if reloadErr != nil {
+					if prevComp != nil {
+						_, _ = cat.RegisterSubgraph(prevComp, prevOrigin)
+					}
+					return nodegraph.TypeDef{}, reloadErr
+				}
+				m.lastReport = &rep
+				m.dockDirty = true
+				m.statusBanner = formatReloadSummary(rep)
+				m.syncEngineTapWithSpec(rootSpec)
+				if cfg.AutoTriggerOnReload && rep.RuntimeChanged {
+					m.TriggerSources()
+				}
+			}
+			if strings.TrimSpace(cfg.PersistLibraryDir) != "" {
+				savedPath, saveErr := nodes.SaveComponentToDir(cfg.PersistLibraryDir, comp)
+				if saveErr != nil {
+					return nodegraph.TypeDef{}, saveErr
+				}
+				td, _ = cat.RegisterSubgraph(comp, savedPath)
+			} else if m.editor != nil && m.editor.Depth() > 0 {
+				m.dirtyDisk = true
+			}
+			return td, nil
 		},
 		Commit: func(next *nodegraph.Spec, _ nodegraph.SpecDiff) error {
 			rep, reloadErr := eng.Reload(runCtx, next)
@@ -429,8 +483,12 @@ func (m *Model) syncEngineTapWithSpec(spec *nodegraph.Spec) {
 	if m.engine == nil || m.editor == nil {
 		return
 	}
+	if m.editor.Depth() > 0 {
+		m.engine.ClearTap()
+		return
+	}
 	if spec == nil {
-		spec = m.editor.Spec()
+		spec = m.editor.RootSpec()
 	}
 	watched := make(map[string]string)
 	fullRes := make(map[string]bool)
@@ -640,7 +698,7 @@ func (m *Model) TriggerSources() {
 	if spec == nil {
 		return
 	}
-	reg := m.catalog.Registry()
+	reg := m.catalog.SharedRegistry()
 	for _, id := range spec.SortedNodeIDs() {
 		nspec := spec.Nodes[id]
 		def, ok := reg.Lookup(nspec.Type)
@@ -665,12 +723,18 @@ func (m *Model) SaveSpec() error {
 	if m.cfg.OnSave == nil && m.cfg.SpecPath == "" {
 		return fmt.Errorf("studio: no spec file path configured")
 	}
-	data, err := nodegraph.MarshalYAML(m.editor.Spec())
+	if m.editor.Depth() > 0 && strings.TrimSpace(m.cfg.PersistLibraryDir) != "" {
+		if _, err := nodes.SaveComponentToDir(m.cfg.PersistLibraryDir, m.editor.Spec()); err != nil {
+			return err
+		}
+	}
+	rootSpec := m.editor.RootSpec()
+	data, err := nodegraph.MarshalYAML(rootSpec)
 	if err != nil {
 		return err
 	}
 	if m.cfg.OnSave != nil {
-		banner, saveErr := m.cfg.OnSave(m.editor.Spec(), data)
+		banner, saveErr := m.cfg.OnSave(rootSpec, data)
 		if saveErr != nil {
 			return saveErr
 		}
@@ -1342,7 +1406,7 @@ func (m *Model) renderStudioBar(width int) string {
 	if rem := width - curCol; rem > 4 {
 		fileLabel := m.cfg.SpecPath
 		if fileLabel == "" {
-			fileLabel = m.editor.Spec().Name + ".yaml"
+			fileLabel = m.editor.RootSpec().Name + ".yaml"
 		}
 		telemetry := fmt.Sprintf("  %s%s │ frames:%d reloads:%d renders:%d faults:%d",
 			filepath.Base(fileLabel), dirtyMark, stats.Frames, stats.Reloads, stats.SurfaceRenders, stats.FaultedNodes)

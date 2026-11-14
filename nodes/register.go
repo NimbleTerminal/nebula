@@ -40,10 +40,14 @@ func RegisterCore(cat *nebula.Catalog) error {
 	return nil
 }
 
-// DefaultCatalog constructs a new Catalog populated with RegisterCore.
+// DefaultCatalog constructs a new Catalog populated with RegisterCore and
+// Nebula's embedded standard component library (RegisterStdlib).
 func DefaultCatalog() *nebula.Catalog {
 	cat := nebula.NewCatalog()
 	if err := RegisterCore(cat); err != nil {
+		panic(err)
+	}
+	if err := RegisterStdlib(cat); err != nil {
 		panic(err)
 	}
 	return cat

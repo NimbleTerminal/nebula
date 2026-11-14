@@ -25,11 +25,13 @@ const (
 	inspLabel inspectorFieldKind = iota
 	inspCollapsed
 	inspCapabilities
+	inspNodeDrillIn
 	inspParam
 	inspEdgeKind
 	inspEdgeDelete
 	inspGroupLabel
 	inspGroupCollapsed
+	inspGroupPromote
 	inspGroupUngroup
 )
 
@@ -199,6 +201,10 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		return nil
 
 	case "G", "ctrl+g":
+		if m.selectedPromotableGroupID() != "" {
+			_, cmd, _ := m.PromoteSelectedGroupToSubgraph("")
+			return cmd
+		}
 		_, cmd, _ := m.GroupSelectedNodes("")
 		return cmd
 
@@ -281,9 +287,22 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		m.cycleEdgeSelection()
 		return nil
 
-	case "x", "delete", "backspace":
+	case "x", "delete":
 		cmd, _ := m.DeleteSelected()
 		return cmd
+
+	case "backspace":
+		if m.Depth() > 0 {
+			return m.NavigateUp()
+		}
+		cmd, _ := m.DeleteSelected()
+		return cmd
+
+	case "esc", "escape":
+		if m.Depth() > 0 {
+			return m.NavigateUp()
+		}
+		return nil
 
 	case "u", "ctrl+z":
 		cmd, _ := m.Undo()
@@ -294,6 +313,10 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case "enter":
+		if m.focus == focusCanvas && len(m.sel.Nodes) == 1 && m.CanDrillIntoNode(m.sel.Nodes[0]) {
+			cmd, _ := m.DrillIntoSubgraph(m.sel.Nodes[0])
+			return cmd
+		}
 		if m.showInspector || len(m.sel.Nodes) > 0 || m.sel.Edge != nil || m.sel.Group != "" {
 			if !m.showInspector {
 				m.showInspector = true
@@ -303,6 +326,10 @@ func (m *Model) handleKeyPress(ev tea.KeyPressMsg) tea.Cmd {
 			m.vectorDirty = true
 			return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
 		}
+	}
+
+	if ev.Code == tea.KeyEscape && m.Depth() > 0 {
+		return m.NavigateUp()
 	}
 
 	return nil
@@ -608,6 +635,7 @@ func (m *Model) buildInspectorItems() []inspectorItem {
 		return []inspectorItem{
 			{kind: inspGroupLabel, label: "Label", value: g.Label},
 			{kind: inspGroupCollapsed, label: "Collapsed", value: fmt.Sprintf("%v", g.Collapsed)},
+			{kind: inspGroupPromote, label: "Component", value: "[Promote to Subgraph (G)]"},
 			{kind: inspGroupUngroup, label: "Action", value: "[Ungroup Nodes]"},
 		}
 	}
@@ -636,6 +664,13 @@ func (m *Model) buildInspectorItems() []inspectorItem {
 		{kind: inspLabel, label: "Label", value: label},
 		{kind: inspCollapsed, label: "Collapsed", value: fmt.Sprintf("%v", collapsed)},
 		{kind: inspCapabilities, label: "Capabilities", value: strings.Join(capStrs, ", ")},
+	}
+	if m.CanDrillIntoNode(id) {
+		items = append(items, inspectorItem{
+			kind:  inspNodeDrillIn,
+			label: "Subgraph",
+			value: "[Drill Into Component (Enter)]",
+		})
 	}
 
 	for _, p := range def.Params {
@@ -738,6 +773,14 @@ func (m *Model) activateInspectorItem(item inspectorItem) tea.Cmd {
 		m.fieldBuffer = strings.Join(parts, ", ")
 		return nil
 
+	case inspNodeDrillIn:
+		if id := m.sel.PrimaryNode(); id != "" {
+			m.focus = focusCanvas
+			cmd, _ := m.DrillIntoSubgraph(id)
+			return cmd
+		}
+		return nil
+
 	case inspParam:
 		id := m.sel.PrimaryNode()
 		nspec := m.spec.Nodes[id]
@@ -807,6 +850,11 @@ func (m *Model) activateInspectorItem(item inspectorItem) tea.Cmd {
 		g := m.spec.Groups[m.sel.Group]
 		g.Collapsed = !g.Collapsed
 		cmd, _ := m.ApplyEdits(nodegraph.PutGroup(m.sel.Group, g))
+		return cmd
+
+	case inspGroupPromote:
+		m.focus = focusCanvas
+		_, cmd, _ := m.PromoteSelectedGroupToSubgraph("")
 		return cmd
 
 	case inspGroupUngroup:
@@ -923,10 +971,15 @@ func (m *Model) renderHeaderBar(width int) string {
 			Render("DRAFT")
 	}
 
+	titleText := truncateASCII(m.spec.Name, 15)
+	if m.Depth() > 0 {
+		crumbs := m.Breadcrumbs()
+		titleText = truncateASCII(crumbs[0]+" ▸ "+m.spec.Name, 22)
+	}
 	title := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#F8FAFC")).
-		Render(fmt.Sprintf(" %s ", truncateASCII(m.spec.Name, 15)))
+		Render(fmt.Sprintf(" %s ", titleText))
 
 	type btnSpec struct {
 		id    string
@@ -936,26 +989,34 @@ func (m *Model) renderHeaderBar(width int) string {
 	if m.mode == RenderGrid {
 		modeLabel = "Grid"
 	}
-	zoomLabel := fmt.Sprintf("%d%%", int(math.Round(m.cam.normalized().Zoom*100)))
-	buttons := []btnSpec{
-		{id: "add", label: "+Add"},
-		{id: "connect", label: "Wire"},
-		{id: "zoom_out", label: "−"},
-		{id: "zoom_reset", label: zoomLabel},
-		{id: "zoom_in", label: "+"},
-		{id: "fit", label: "Fit"},
-		{id: "layout", label: "Layout"},
-		{id: "mode", label: modeLabel},
-		{id: "inspect", label: "Inspect"},
-		{id: "params", label: "Params"},
-		{id: "preview", label: "Preview"},
-		{id: "tap", label: "Tap"},
-		{id: "group", label: "Group"},
-		{id: "delete", label: "Del"},
-		{id: "undo", label: "Undo"},
-		{id: "redo", label: "Redo"},
-		{id: "help", label: "?"},
+	groupLabel := "Group"
+	if m.selectedPromotableGroupID() != "" {
+		groupLabel = "◈Promote"
 	}
+	zoomLabel := fmt.Sprintf("%d%%", int(math.Round(m.cam.normalized().Zoom*100)))
+	buttons := make([]btnSpec, 0, 18)
+	if m.Depth() > 0 {
+		buttons = append(buttons, btnSpec{id: "nav_up", label: "◂ Back"})
+	}
+	buttons = append(buttons,
+		btnSpec{id: "add", label: "+Add"},
+		btnSpec{id: "connect", label: "Wire"},
+		btnSpec{id: "zoom_out", label: "−"},
+		btnSpec{id: "zoom_reset", label: zoomLabel},
+		btnSpec{id: "zoom_in", label: "+"},
+		btnSpec{id: "fit", label: "Fit"},
+		btnSpec{id: "layout", label: "Layout"},
+		btnSpec{id: "mode", label: modeLabel},
+		btnSpec{id: "inspect", label: "Inspect"},
+		btnSpec{id: "params", label: "Params"},
+		btnSpec{id: "preview", label: "Preview"},
+		btnSpec{id: "tap", label: "Tap"},
+		btnSpec{id: "group", label: groupLabel},
+		btnSpec{id: "delete", label: "Del"},
+		btnSpec{id: "undo", label: "Undo"},
+		btnSpec{id: "redo", label: "Redo"},
+		btnSpec{id: "help", label: "?"},
+	)
 
 	curCol := ansi.StringWidth(syncBadge) + ansi.StringWidth(title)
 	m.headerButtons = m.headerButtons[:0]
@@ -971,10 +1032,15 @@ func (m *Model) renderHeaderBar(width int) string {
 		fg := "#CBD5E1"
 		bold := false
 		selID := m.sel.PrimaryNode()
-		if (b.id == "inspect" && m.showInspector) ||
+		if b.id == "nav_up" {
+			bg = "#0D9488"
+			fg = "#F8FAFC"
+			bold = true
+		} else if (b.id == "inspect" && m.showInspector) ||
 			(b.id == "params" && selID != "" && m.IsNodeParamsExpanded(selID)) ||
 			(b.id == "preview" && selID != "" && m.IsNodePreviewExpanded(selID)) ||
 			(b.id == "tap" && selID != "" && m.ViewerNode() == selID) ||
+			(b.id == "group" && m.selectedPromotableGroupID() != "") ||
 			(b.id == "add" && m.focus == focusPalette) ||
 			(b.id == "connect" && m.focus == focusQuickConnect) ||
 			(b.id == "help" && m.focus == focusHelp) {
@@ -1216,8 +1282,10 @@ func (m *Model) renderHelpLines(w int) []string {
 		"  i / I    Focus / Toggle Inspector",
 		"  n / p    Next / Prev node",
 		"  e        Cycle edges",
+		"  Enter/⌫  Drill into / Exit graph/*",
 		"  x / Del  Delete selected",
-		"  G / z    Group / Collapse",
+		"  G (x2)   Group -> Promote Component",
+		"  z        Collapse node/group",
 		"  v / g    Vector↔Grid / Kitty↔Glyph",
 		"  L        Auto-layout graph",
 		"  u / U    Undo / Redo",
@@ -1314,6 +1382,9 @@ func (m *Model) choosePaletteItem(chosen nodegraph.TypeDef, splice bool) tea.Cmd
 func (m *Model) executeHeaderButton(id string) tea.Cmd {
 	m.editingField = false
 	switch id {
+	case "nav_up":
+		return m.NavigateUp()
+
 	case "add":
 		if m.focus == focusPalette {
 			m.focus = focusCanvas
@@ -1368,6 +1439,10 @@ func (m *Model) executeHeaderButton(id string) tea.Cmd {
 		return cmd
 
 	case "group":
+		if m.selectedPromotableGroupID() != "" {
+			_, cmd, _ := m.PromoteSelectedGroupToSubgraph("")
+			return cmd
+		}
 		_, cmd, _ := m.GroupSelectedNodes("")
 		return cmd
 
@@ -1744,9 +1819,11 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 		}
 		nspec := m.spec.Nodes[hit.NodeID]
 		def, _ := lookupTypeDef(m.registry, nspec.Type, m.spec, hit.NodeID)
-		actions := []contextMenuAction{
-			{id: "inspect", label: "Inspect Parameters"},
+		var actions []contextMenuAction
+		if m.CanDrillIntoNode(hit.NodeID) {
+			actions = append(actions, contextMenuAction{id: "drill_in", label: "Drill Into Subgraph (Enter)"})
 		}
+		actions = append(actions, contextMenuAction{id: "inspect", label: "Inspect Parameters"})
 		if len(def.Params) > 0 {
 			actions = append(actions, contextMenuAction{id: "toggle_params", label: "Toggle Inline Params (w)"})
 		}
@@ -1762,7 +1839,10 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 			contextMenuAction{id: "collapse", label: "Collapse / Expand"},
 		)
 		if len(m.sel.Nodes) >= 1 {
-			actions = append(actions, contextMenuAction{id: "group", label: "Group Selected"})
+			actions = append(actions,
+				contextMenuAction{id: "group", label: "Group Selected"},
+				contextMenuAction{id: "extract_subgraph", label: "Extract Selection to Component"},
+			)
 		}
 		actions = append(actions, contextMenuAction{id: "delete", label: "Delete Node"})
 		m.ctxMenu = &contextMenuState{
@@ -1797,6 +1877,7 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 			anchorRow: canvasRow,
 			worldPt:   worldPt,
 			actions: []contextMenuAction{
+				{id: "promote_group", label: "Promote Group to Component (G)"},
 				{id: "rename_group", label: "Rename Group"},
 				{id: "collapse", label: "Collapse / Expand"},
 				{id: "delete", label: "Ungroup Nodes"},
@@ -1805,21 +1886,26 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 		}
 
 	default:
+		var canvasActions []contextMenuAction
+		if m.Depth() > 0 {
+			canvasActions = append(canvasActions, contextMenuAction{id: "nav_up", label: "Return to Parent Graph (⌫)"})
+		}
+		canvasActions = append(canvasActions,
+			contextMenuAction{id: "add_here", label: "Add Node Here..."},
+			contextMenuAction{id: "zoom_in", label: "Zoom In (+)"},
+			contextMenuAction{id: "zoom_out", label: "Zoom Out (-)"},
+			contextMenuAction{id: "zoom_100", label: "Zoom to 100% (1)"},
+			contextMenuAction{id: "fit", label: "Fit Camera to Graph (0)"},
+			contextMenuAction{id: "layout", label: "Auto-Layout Graph (L)"},
+			contextMenuAction{id: "mode", label: "Toggle Vector / Grid (v)"},
+		)
 		m.ctxMenu = &contextMenuState{
 			title:     "Canvas",
 			anchorCol: canvasCol,
 			anchorRow: canvasRow,
 			worldPt:   worldPt,
-			actions: []contextMenuAction{
-				{id: "add_here", label: "Add Node Here..."},
-				{id: "zoom_in", label: "Zoom In (+)"},
-				{id: "zoom_out", label: "Zoom Out (-)"},
-				{id: "zoom_100", label: "Zoom to 100% (1)"},
-				{id: "fit", label: "Fit Camera to Graph (0)"},
-				{id: "layout", label: "Auto-Layout Graph (L)"},
-				{id: "mode", label: "Toggle Vector / Grid (v)"},
-			},
-			hoverIdx: 0,
+			actions:   canvasActions,
+			hoverIdx:  0,
 		}
 	}
 	m.rebuildScene()
@@ -1828,6 +1914,21 @@ func (m *Model) openContextMenuAt(canvasCol, canvasRow int, worldPt Point) {
 
 func (m *Model) executeContextAction(actionID string, worldPt Point) tea.Cmd {
 	switch actionID {
+	case "nav_up":
+		return m.NavigateUp()
+
+	case "drill_in":
+		cmd, _ := m.DrillIntoSelectedSubgraph()
+		return cmd
+
+	case "promote_group":
+		_, cmd, _ := m.PromoteSelectedGroupToSubgraph("")
+		return cmd
+
+	case "extract_subgraph":
+		_, cmd, _ := m.ExtractSelectedNodesToSubgraph("")
+		return cmd
+
 	case "add_here":
 		pt := worldPt
 		m.pendingSpawnWorld = &pt
@@ -1868,6 +1969,10 @@ func (m *Model) executeContextAction(actionID string, worldPt Point) tea.Cmd {
 		return m.toggleSelectedCollapse()
 
 	case "group":
+		if m.selectedPromotableGroupID() != "" {
+			_, cmd, _ := m.PromoteSelectedGroupToSubgraph("")
+			return cmd
+		}
 		_, cmd, _ := m.GroupSelectedNodes("")
 		return cmd
 

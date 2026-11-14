@@ -523,3 +523,154 @@ edges:
 		t.Fatalf("expected AltScreen enter/exit sequences in output, got len=%d", out.Len())
 	}
 }
+
+func TestCLISubgraphLibraryFlag(t *testing.T) {
+	dir := t.TempDir()
+	libDir := filepath.Join(dir, "lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	compYAML := `version: 1
+component_version: 1
+name: custom-typeset
+description: Reusable filter + HN typesetter stage
+inlets:
+  - name: json
+    type: json
+    target: filter.in
+    required: true
+outlets:
+  - name: document
+    type: document
+    target: typeset.document
+params:
+  - name: keyword
+    type: string
+    target: filter.keyword
+    default: ""
+  - name: limit
+    type: int
+    target: typeset.limit
+    default: 5
+nodes:
+  filter:
+    type: transform/filter@1
+  typeset:
+    type: transform/hn-typesetter@1
+edges:
+  - from: filter.out
+    to: typeset.json
+`
+	if err := os.WriteFile(filepath.Join(libDir, "custom-typeset.yaml"), []byte(compYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"catalog", "--lib", libDir}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("catalog --lib exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "graph/lyric-overlay@1") || !strings.Contains(out.String(), "graph/custom-typeset@1") {
+		t.Fatalf("expected stdlib and custom --lib components in catalog output:\n%s", out.String())
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"id": 1, "title": "Composable Subgraph Story", "url": "https://example.com/1", "by": "evan", "score": 99, "descendants": 7},
+			{"id": 2, "title": "Unmatched Item", "url": "https://example.com/2", "by": "other", "score": 10, "descendants": 1}
+		]`))
+	}))
+	defer srv.Close()
+
+	graphPath := filepath.Join(dir, "composed.yaml")
+	graphYAML := fmt.Sprintf(`version: 1
+name: cli-composed
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:127.0.0.1]
+    params:
+      url: %q
+      poll: 60s
+  stage:
+    type: graph/custom-typeset@1
+    params:
+      keyword: Composable
+      limit: 3
+  view:
+    type: surface/nthtml@1
+edges:
+  - from: hn.body
+    to: stage.json
+  - from: stage.document
+    to: view.document
+`, srv.URL+"/stories.json")
+	if err := os.WriteFile(graphPath, []byte(graphYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --lib, validate fails closed for unknown graph/custom-typeset@1.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validate", graphPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatal("validate unexpectedly succeeded without --lib")
+	}
+
+	// With --lib, validate succeeds!
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validate", "--lib", libDir, graphPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("validate --lib exit %d: %s", code, errBuf.String())
+	}
+
+	// Missing outer capabilities on stdlib graph/cinema-stage@1 fails validate with undeclared_capability!
+	missingCapPath := filepath.Join(dir, "missing-cap.yaml")
+	missingCapYAML := `version: 1
+name: missing-cap
+nodes:
+  vid:
+    type: source/video@1
+  stage:
+    type: graph/cinema-stage@1
+edges:
+  - from: vid.frame
+    to: stage.texture
+`
+	if err := os.WriteFile(missingCapPath, []byte(missingCapYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"validate", missingCapPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatal("expected validate to reject graph/cinema-stage@1 without capabilities: [gpu]")
+	}
+	if !strings.Contains(errBuf.String(), "undeclared_capability") {
+		t.Fatalf("expected undeclared_capability error, got: %s", errBuf.String())
+	}
+
+	// nebula run --once --lib executes the flattened custom component end-to-end!
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"run", "--once", "--allow-private-net", "--cap", "net:127.0.0.1", "--lib", libDir, graphPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("run --lib exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Composable Subgraph Story") || strings.Contains(out.String(), "Unmatched Item") {
+		t.Fatalf("unexpected run --lib output:\n%s", out.String())
+	}
+
+	// Verify diff reports component_version and params changes.
+	compV2Path := filepath.Join(dir, "custom-typeset-v2.yaml")
+	compV2 := strings.Replace(strings.Replace(compYAML, "component_version: 1", "component_version: 2", 1), "default: 5", "default: 10", 1)
+	if err := os.WriteFile(compV2Path, []byte(compV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", filepath.Join(libDir, "custom-typeset.yaml"), compV2Path}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("diff component v1 v2 exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "~ component_version: 1 -> 2") || !strings.Contains(out.String(), "~ params") {
+		t.Fatalf("expected component_version and params in diff output, got:\n%s", out.String())
+	}
+}

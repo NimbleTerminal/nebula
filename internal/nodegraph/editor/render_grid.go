@@ -237,7 +237,11 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 				badgeReserve += 2
 			}
 		}
-		hdrText := padOrTruncate(" "+nb.Title, max(1, innerW-badgeReserve)) + strings.Repeat(" ", min(innerW, badgeReserve))
+		titlePrefix := " "
+		if nb.IsSubgraph {
+			titlePrefix = " ◈ "
+		}
+		hdrText := padOrTruncate(titlePrefix+nb.Title, max(1, innerW-badgeReserve)) + strings.Repeat(" ", min(innerW, badgeReserve))
 		setClippedRowText(grid, c0+1, c1-1, hdrRow, hdrText, hdrStyle)
 
 		// Right-aligned header badges.
@@ -338,11 +342,21 @@ func drawGridNode(grid *ntcanvas.GraphemeGrid, nb NodeBox, cam Camera, theme The
 			setClippedRowText(grid, startCol, c1-1, pr, lbl, fillStyle)
 		}
 
+		drawerStartRow := maxPortRow + 1
+		if len(nb.BoundaryBadges) > 0 && drawerStartRow <= r1-1 {
+			badgeLine := padOrTruncate(" "+strings.Join(nb.BoundaryBadges, " "), max(1, c1-c0-1))
+			setClippedRowText(grid, c0+1, c1-1, drawerStartRow, badgeLine, ntcanvas.CellStyle{
+				Foreground: toCanvasColor(rgba(45, 212, 191, 255)),
+				Background: toCanvasColor(theme.BadgeBG),
+				Attributes: ntcanvas.Bold,
+			})
+			drawerStartRow++
+		}
 		if nb.ParamsOpen {
-			drawGridParamsDrawer(grid, nb, c0, c1, maxPortRow+1, r1-1, cam, bodyBG, theme)
+			drawGridParamsDrawer(grid, nb, c0, c1, drawerStartRow, r1-1, cam, bodyBG, theme)
 		}
 		if nb.PreviewOpen {
-			drawGridPreviewDrawer(grid, nb, c0, c1, maxPortRow+1, r1-1, cam, bodyBG, theme)
+			drawGridPreviewDrawer(grid, nb, c0, c1, drawerStartRow, r1-1, cam, bodyBG, theme)
 		}
 	}
 }

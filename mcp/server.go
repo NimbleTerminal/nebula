@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -35,24 +37,27 @@ const (
 
 // Config configures a Nebula MCP Server.
 type Config struct {
-	Version        string
-	Catalog        *nebula.Catalog
-	Policy         nebula.Policy
-	NodeHost       nebula.NodeHost
-	WorkspaceRoot  string
-	DefaultSpec    string
-	Store          ngmcp.DocumentStore
-	Studio         *studio.RemoteBridge
-	MaxRunDuration time.Duration
-	Limits         ngmcp.Limits
+	Version           string
+	Catalog           *nebula.Catalog
+	LibraryDirs       []string
+	PersistLibraryDir string
+	Policy            nebula.Policy
+	NodeHost          nebula.NodeHost
+	WorkspaceRoot     string
+	DefaultSpec       string
+	Store             ngmcp.DocumentStore
+	Studio            *studio.RemoteBridge
+	MaxRunDuration    time.Duration
+	Limits            ngmcp.Limits
 }
 
 // Server wraps an ngmcp.Server with Nebula catalog annotations, Sugiyama
-// auto-layout, fail-closed capability checks, bounded graph execution ("run"),
-// and optional live Nebula Studio co-editing.
+// auto-layout, fail-closed capability checks, reusable subgraph component
+// libraries, bounded graph execution ("run"), and optional live Nebula Studio co-editing.
 type Server struct {
 	core           *ngmcp.Server
 	catalog        *nebula.Catalog
+	persistLibDir  string
 	policy         nebula.Policy
 	nodeHost       nebula.NodeHost
 	store          ngmcp.DocumentStore
@@ -61,11 +66,53 @@ type Server struct {
 }
 
 // NewServer constructs a configured Nebula MCP Server exposing "list", "read",
-// "validate", "edit", and "run".
+// "validate", "edit", "component", and "run".
 func NewServer(cfg Config) (*Server, error) {
 	cat := cfg.Catalog
+	if cat == nil && cfg.Studio != nil {
+		cat = cfg.Studio.Catalog()
+	}
 	if cat == nil {
 		cat = nodes.DefaultCatalog()
+	}
+
+	seenLibDirs := make(map[string]bool, len(cfg.LibraryDirs)+1)
+	for _, rawDir := range cfg.LibraryDirs {
+		trimmed := strings.TrimSpace(rawDir)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if seenLibDirs[clean] {
+			continue
+		}
+		seenLibDirs[clean] = true
+		if _, err := nodes.LoadLibraryDir(cat, clean); err != nil {
+			return nil, fmt.Errorf("load library dir %q: %w", rawDir, err)
+		}
+	}
+	if strings.TrimSpace(cfg.WorkspaceRoot) != "" {
+		wsLib := filepath.Clean(filepath.Join(cfg.WorkspaceRoot, "lib"))
+		if !seenLibDirs[wsLib] {
+			if fi, err := os.Lstat(wsLib); err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+				if _, err := nodes.LoadLibraryDir(cat, wsLib); err != nil {
+					return nil, fmt.Errorf("load workspace library %q: %w", wsLib, err)
+				}
+			}
+		}
+	}
+
+	persistLibDir := strings.TrimSpace(cfg.PersistLibraryDir)
+	if persistLibDir == "" {
+		for _, rawDir := range cfg.LibraryDirs {
+			if strings.TrimSpace(rawDir) != "" {
+				persistLibDir = filepath.Clean(strings.TrimSpace(rawDir))
+				break
+			}
+		}
+	}
+	if persistLibDir == "" && strings.TrimSpace(cfg.WorkspaceRoot) != "" {
+		persistLibDir = filepath.Join(filepath.Clean(cfg.WorkspaceRoot), "lib")
 	}
 
 	store := cfg.Store
@@ -94,13 +141,9 @@ func NewServer(cfg Config) (*Server, error) {
 		ver = "1.0.0"
 	}
 
-	descByID := make(map[nodegraph.TypeID]nebula.NodeDescriptor)
-	for _, d := range cat.Descriptors() {
-		descByID[d.TypeDef.ID] = d
-	}
-
 	s := &Server{
 		catalog:        cat,
+		persistLibDir:  persistLibDir,
 		policy:         cfg.Policy,
 		nodeHost:       cfg.NodeHost,
 		store:          store,
@@ -108,7 +151,7 @@ func NewServer(cfg Config) (*Server, error) {
 		maxRunDuration: maxRun,
 	}
 
-	instructions := "Nebula MCP server for authoring, validating, editing, and running declarative ntnodegraph media dataflow graphs. Use 'list' to inspect node types (including hot/cold inlets and capability rules), 'read' to inspect specs, 'validate' to check static wiring and host capability policy, 'edit' to apply atomic graph patches (including splice_node and auto_layout), and 'run' to execute bounded waves under the host's fail-closed capability policy."
+	instructions := "Nebula MCP server for authoring, validating, editing, composing, and running declarative ntnodegraph media dataflow graphs. Use 'list' and 'component' to discover or extract reusable graph/* components (with hot/cold inlets and capability roll-ups), 'read' to inspect specs or graph/<name>@<major> components, 'validate' to check static wiring and host capability policy, 'edit' to apply atomic graph patches (including boundary ports/params, splice_node, and auto_layout), and 'run' to execute bounded waves under the host's fail-closed capability policy."
 	if cfg.Studio != nil {
 		instructions += " Connected live to an active Nebula Studio session: edits hot-reload onto the live canvas and preserve user undo history."
 	}
@@ -119,13 +162,14 @@ func NewServer(cfg Config) (*Server, error) {
 			Version: ver,
 		},
 		Instructions: instructions,
-		Registry:     cat.Registry(),
+		Registry:     cat.SharedRegistry(),
+		Library:      cat.Library(),
 		Backend:      nebula.BackendProfile(),
 		Store:        store,
 		Limits:       cfg.Limits,
 		AutoLayout:   nebulaAutoLayout,
 		AnnotateType: func(id nodegraph.TypeID) (ngmcp.TypeAnnotation, bool) {
-			desc, ok := descByID[id]
+			desc, ok := cat.Lookup(id)
 			if !ok {
 				return ngmcp.TypeAnnotation{}, false
 			}
@@ -139,8 +183,9 @@ func NewServer(cfg Config) (*Server, error) {
 			}, true
 		},
 		PolicyCheck: func(spec *nodegraph.Spec) []string {
-			return collectPolicyIssues(spec, s.policy)
+			return collectPolicyIssues(spec, cat, s.policy)
 		},
+		RegisterComponent: s.registerComponent,
 		ReadMetadata: func(ctx context.Context, _ string) map[string]any {
 			if s.studioBridge == nil {
 				return nil
@@ -206,17 +251,76 @@ func nebulaAutoLayout(spec *nodegraph.Spec, reg *nodegraph.Registry, req ngmcp.L
 	return editor.AutoLayoutOpsWith(spec, reg, opts), nil
 }
 
-func collectPolicyIssues(spec *nodegraph.Spec, policy nebula.Policy) []string {
+func (s *Server) registerComponent(ctx context.Context, spec *nodegraph.Spec, persist bool) (nodegraph.TypeDef, string, error) {
+	origin := "memory"
+	if persist && s.persistLibDir != "" {
+		// Validate against the catalog before touching the filesystem.
+		tid, err := spec.ComponentTypeID()
+		if err != nil {
+			return nodegraph.TypeDef{}, "", err
+		}
+		prevEntry, hadPrev := s.catalog.Library().Get(tid)
+		def, err := s.catalog.RegisterSubgraph(spec, s.persistLibDir)
+		if err != nil {
+			return nodegraph.TypeDef{}, "", err
+		}
+		savedPath, saveErr := nodes.SaveComponentToDir(s.persistLibDir, spec)
+		if saveErr != nil {
+			if hadPrev {
+				_, _ = s.catalog.RegisterSubgraph(prevEntry.Spec, prevEntry.Origin)
+			} else {
+				_ = s.catalog.DeleteSubgraph(tid)
+			}
+			return nodegraph.TypeDef{}, "", saveErr
+		}
+		def, err = s.catalog.RegisterSubgraph(spec, savedPath)
+		if err != nil {
+			return nodegraph.TypeDef{}, "", err
+		}
+		if s.studioBridge != nil {
+			if nErr := s.studioBridge.NotifyComponentRegistered(ctx, def.ID); nErr != nil {
+				return nodegraph.TypeDef{}, "", nErr
+			}
+		}
+		return def, savedPath, nil
+	}
+
+	def, err := s.catalog.RegisterSubgraph(spec, origin)
+	if err != nil {
+		return nodegraph.TypeDef{}, "", err
+	}
+	if s.studioBridge != nil {
+		if nErr := s.studioBridge.NotifyComponentRegistered(ctx, def.ID); nErr != nil {
+			return nodegraph.TypeDef{}, "", nErr
+		}
+	}
+	return def, origin, nil
+}
+
+func collectPolicyIssues(spec *nodegraph.Spec, cat *nebula.Catalog, policy nebula.Policy) []string {
 	if spec == nil {
 		return nil
 	}
+	seen := make(map[string]bool)
 	var issues []string
-	for _, id := range slices.Sorted(maps.Keys(spec.Nodes)) {
-		node := spec.Nodes[id]
-		for _, c := range node.Capabilities {
-			if !policy.Allows(c) {
-				issues = append(issues, fmt.Sprintf("node %q capability %q is not granted by host policy", id, c))
+	addIssuesFrom := func(sp *nodegraph.Spec) {
+		for _, id := range slices.Sorted(maps.Keys(sp.Nodes)) {
+			node := sp.Nodes[id]
+			for _, c := range node.Capabilities {
+				if !policy.Allows(c) {
+					msg := fmt.Sprintf("node %q capability %q is not granted by host policy", id, c)
+					if !seen[msg] {
+						seen[msg] = true
+						issues = append(issues, msg)
+					}
+				}
 			}
+		}
+	}
+	addIssuesFrom(spec)
+	if cat != nil {
+		if flat, _, err := nodegraph.Flatten(spec, cat.BaseRegistry(), cat.Library(), nodegraph.FlattenOptions{Backend: nebula.BackendProfile()}); err == nil && flat != nil {
+			addIssuesFrom(flat)
 		}
 	}
 	return issues

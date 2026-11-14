@@ -48,7 +48,7 @@ type remoteActionMsg struct {
 
 func (m *Model) snapshotNow() RemoteSnapshot {
 	return RemoteSnapshot{
-		Spec:              m.editor.Spec(),
+		Spec:              m.editor.RootSpec(),
 		SpecPath:          m.cfg.SpecPath,
 		DirtyDisk:         m.dirtyDisk,
 		LiveSynced:        m.editor.LiveSynced(),
@@ -182,7 +182,7 @@ func (b *RemoteBridge) ApplySpec(ctx context.Context, next *nodegraph.Spec, save
 	)
 	err := b.do(ctx, func(m *Model) tea.Cmd {
 		prevReport := m.lastReport
-		cmd, cErr := m.editor.ReplaceSpec(next)
+		cmd, cErr := m.editor.ReplaceRootSpec(next)
 		if cErr != nil {
 			appErr = cErr
 			return nil
@@ -214,6 +214,42 @@ func (b *RemoteBridge) ApplySpec(ctx context.Context, next *nodegraph.Spec, save
 		return RemoteCommitResult{}, appErr
 	}
 	return res, nil
+}
+
+// NotifyComponentRegistered refreshes the Studio canvas and hot-reloads the
+// live Engine when a registered/updated graph/* component is active in the session.
+func (b *RemoteBridge) NotifyComponentRegistered(ctx context.Context, id nodegraph.TypeID) error {
+	var reloadErr error
+	err := b.do(ctx, func(m *Model) tea.Cmd {
+		rootSpec := m.editor.RootSpec()
+		usesGraph := false
+		for _, ns := range rootSpec.Nodes {
+			if ns.Type.Namespace == nodegraph.NamespaceGraph {
+				usesGraph = true
+				break
+			}
+		}
+		if usesGraph {
+			rep, rErr := m.engine.Reload(m.runCtx, rootSpec)
+			if rErr != nil {
+				reloadErr = rErr
+				return nil
+			}
+			m.lastReport = &rep
+			m.syncEngineTapWithSpec(rootSpec)
+			if m.cfg.AutoTriggerOnReload && rep.RuntimeChanged {
+				m.TriggerSources()
+			}
+		}
+		edCmd := m.editor.SetSpec(m.editor.Spec())
+		m.dockDirty = true
+		m.statusBanner = "MCP registered component " + id.String()
+		return tea.Batch(edCmd, m.DrainEngineEvents())
+	})
+	if err != nil {
+		return err
+	}
+	return reloadErr
 }
 
 // TriggerAndSnapshot triggers live source nodes, waits up to settle for frames

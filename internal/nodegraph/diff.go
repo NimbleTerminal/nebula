@@ -26,17 +26,19 @@ func (c NodeChange) RuntimeChanged() bool {
 
 // SpecDiff is a deterministic structural diff between two Specs.
 type SpecDiff struct {
-	VersionChanged     bool         `json:"version_changed,omitempty"`
-	NameChanged        bool         `json:"name_changed,omitempty"`
-	DescriptionChanged bool         `json:"description_changed,omitempty"`
-	InletsChanged      bool         `json:"inlets_changed,omitempty"`
-	OutletsChanged     bool         `json:"outlets_changed,omitempty"`
-	GroupsChanged      bool         `json:"groups_changed,omitempty"`
-	AddedNodes         []string     `json:"added_nodes,omitempty"`
-	RemovedNodes       []string     `json:"removed_nodes,omitempty"`
-	ModifiedNodes      []NodeChange `json:"modified_nodes,omitempty"`
-	AddedEdges         []EdgeSpec   `json:"added_edges,omitempty"`
-	RemovedEdges       []EdgeSpec   `json:"removed_edges,omitempty"`
+	VersionChanged          bool         `json:"version_changed,omitempty"`
+	NameChanged             bool         `json:"name_changed,omitempty"`
+	ComponentVersionChanged bool         `json:"component_version_changed,omitempty"`
+	DescriptionChanged      bool         `json:"description_changed,omitempty"`
+	InletsChanged           bool         `json:"inlets_changed,omitempty"`
+	OutletsChanged          bool         `json:"outlets_changed,omitempty"`
+	ParamsChanged           bool         `json:"params_changed,omitempty"`
+	GroupsChanged           bool         `json:"groups_changed,omitempty"`
+	AddedNodes              []string     `json:"added_nodes,omitempty"`
+	RemovedNodes            []string     `json:"removed_nodes,omitempty"`
+	ModifiedNodes           []NodeChange `json:"modified_nodes,omitempty"`
+	AddedEdges              []EdgeSpec   `json:"added_edges,omitempty"`
+	RemovedEdges            []EdgeSpec   `json:"removed_edges,omitempty"`
 }
 
 // IsEmpty reports whether before and after are structurally identical after
@@ -44,9 +46,11 @@ type SpecDiff struct {
 func (d SpecDiff) IsEmpty() bool {
 	return !d.VersionChanged &&
 		!d.NameChanged &&
+		!d.ComponentVersionChanged &&
 		!d.DescriptionChanged &&
 		!d.InletsChanged &&
 		!d.OutletsChanged &&
+		!d.ParamsChanged &&
 		!d.GroupsChanged &&
 		len(d.AddedNodes) == 0 &&
 		len(d.RemovedNodes) == 0 &&
@@ -57,9 +61,10 @@ func (d SpecDiff) IsEmpty() bool {
 
 // HasRuntimeChanges reports whether the diff affects spec version, runtime
 // execution topology, node types, capabilities, parameters, or exposed boundary
-// ports (ignoring pure UI layout, description, name, and group edits).
+// ports/parameters (ignoring pure UI layout, description, name, and group edits).
 func (d SpecDiff) HasRuntimeChanges() bool {
-	if d.VersionChanged || d.InletsChanged || d.OutletsChanged ||
+	if d.VersionChanged || d.ComponentVersionChanged ||
+		d.InletsChanged || d.OutletsChanged || d.ParamsChanged ||
 		len(d.AddedNodes) > 0 || len(d.RemovedNodes) > 0 ||
 		len(d.AddedEdges) > 0 || len(d.RemovedEdges) > 0 {
 		return true
@@ -89,9 +94,11 @@ func Diff(before, after *Spec) SpecDiff {
 	var out SpecDiff
 	out.VersionChanged = a.Version != b.Version
 	out.NameChanged = a.Name != b.Name
+	out.ComponentVersionChanged = a.ComponentVersion != b.ComponentVersion
 	out.DescriptionChanged = a.Description != b.Description
-	out.InletsChanged = !slices.Equal(a.Inlets, b.Inlets)
-	out.OutletsChanged = !slices.Equal(a.Outlets, b.Outlets)
+	out.InletsChanged = !equalDeepSlice(a.Inlets, b.Inlets)
+	out.OutletsChanged = !equalDeepSlice(a.Outlets, b.Outlets)
+	out.ParamsChanged = !equalDeepSlice(a.Params, b.Params)
 	out.GroupsChanged = !reflect.DeepEqual(a.Groups, b.Groups)
 
 	aNodes := a.SortedNodeIDs()
@@ -162,6 +169,13 @@ func equalNodeUI(a, b *NodeUI) bool {
 		return false
 	}
 	return *a == *b
+}
+
+func equalDeepSlice[T any](a, b []T) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func diffEdges(before, after []EdgeSpec) (added, removed []EdgeSpec) {

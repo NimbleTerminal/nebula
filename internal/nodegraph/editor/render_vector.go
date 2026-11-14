@@ -548,6 +548,22 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 	filler.Draw()
 	filler.Clear()
 
+	// Stacked component backplate for reusable graph/* subgraphs.
+	if nb.IsSubgraph {
+		stackOffX := max(2.5, 4.0*cam.Zoom)
+		stackOffY := max(2.0, 3.5*cam.Zoom)
+		filler.SetColor(rgba(13, 148, 136, 56))
+		rasterx.AddRoundRect(tl.X+stackOffX, tl.Y-stackOffY, br.X+stackOffX, br.Y-stackOffY, radius, radius, 0, rasterx.RoundGap, filler)
+		filler.Draw()
+		filler.Clear()
+
+		dasher.SetColor(rgba(45, 212, 191, 175))
+		dasher.SetStroke(fixedFloat(max(1.0, 1.25*cam.Zoom)), fixedFloat(4), rasterx.RoundCap, rasterx.RoundCap, rasterx.RoundGap, rasterx.ArcClip, nil, 0)
+		rasterx.AddRoundRect(tl.X+stackOffX, tl.Y-stackOffY, br.X+stackOffX, br.Y-stackOffY, radius, radius, 0, rasterx.RoundGap, dasher)
+		dasher.Draw()
+		dasher.Clear()
+	}
+
 	// Card body.
 	bodyCol := theme.CardBG
 	if nb.Selected {
@@ -654,6 +670,11 @@ func drawVectorNode(dst *image.RGBA, filler *rasterx.Filler, dasher *rasterx.Das
 			pillH := max(10.0, SummaryRowHeight*0.86*cam.Zoom)
 			if len(nb.CapBadges) > 0 {
 				badgeText := "cap: " + strings.Join(nb.CapBadges, ", ")
+				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, badgeText, max(8, subPx-1), theme)
+				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
+			}
+			if len(nb.BoundaryBadges) > 0 {
+				badgeText := strings.Join(nb.BoundaryBadges, "  ")
 				drawSummaryPill(dst, filler, tl.X+8*cam.Zoom, extraY, br.X-8*cam.Zoom, pillH, badgeText, max(8, subPx-1), theme)
 				extraY += max(pillH+2, SummaryRowHeight*cam.Zoom)
 			}

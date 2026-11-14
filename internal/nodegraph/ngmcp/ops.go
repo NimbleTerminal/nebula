@@ -35,32 +35,40 @@ type AutoLayoutFunc func(spec *nodegraph.Spec, reg *nodegraph.Registry, req Layo
 // PatchOp is the declarative JSON representation of a single atomic Spec edit
 // emitted by an LLM/MCP client. It contains zero expressions or control flow.
 type PatchOp struct {
-	Op           string             `json:"op"`
-	ID           string             `json:"id,omitempty"`
-	Node         string             `json:"node,omitempty"`
-	Type         string             `json:"type,omitempty"`
-	Key          string             `json:"key,omitempty"`
-	Value        json.RawMessage    `json:"value,omitempty"`
-	Params       map[string]any     `json:"params,omitempty"`
-	Capabilities []string           `json:"capabilities,omitempty"`
-	From         string             `json:"from,omitempty"`
-	To           string             `json:"to,omitempty"`
-	Kind         string             `json:"kind,omitempty"`
-	EdgeKind     string             `json:"edge_kind,omitempty"`
-	Inlet        string             `json:"inlet,omitempty"`
-	Outlet       string             `json:"outlet,omitempty"`
-	X            *float64           `json:"x,omitempty"`
-	Y            *float64           `json:"y,omitempty"`
-	Label        *string            `json:"label,omitempty"`
-	Collapsed    *bool              `json:"collapsed,omitempty"`
-	Nodes        []string           `json:"nodes,omitempty"`
-	UI           *nodegraph.NodeUI  `json:"ui,omitempty"`
-	GroupUI      *nodegraph.GroupUI `json:"group_ui,omitempty"`
-	Name         *string            `json:"name,omitempty"`
-	Description  *string            `json:"description,omitempty"`
-	Direction    string             `json:"direction,omitempty"`
-	ColumnGap    float64            `json:"column_gap,omitempty"`
-	RowGap       float64            `json:"row_gap,omitempty"`
+	Op               string             `json:"op"`
+	ID               string             `json:"id,omitempty"`
+	Node             string             `json:"node,omitempty"`
+	Type             string             `json:"type,omitempty"`
+	Key              string             `json:"key,omitempty"`
+	Value            json.RawMessage    `json:"value,omitempty"`
+	Params           map[string]any     `json:"params,omitempty"`
+	Capabilities     []string           `json:"capabilities,omitempty"`
+	From             string             `json:"from,omitempty"`
+	To               string             `json:"to,omitempty"`
+	Kind             string             `json:"kind,omitempty"`
+	EdgeKind         string             `json:"edge_kind,omitempty"`
+	Inlet            string             `json:"inlet,omitempty"`
+	Outlet           string             `json:"outlet,omitempty"`
+	X                *float64           `json:"x,omitempty"`
+	Y                *float64           `json:"y,omitempty"`
+	Label            *string            `json:"label,omitempty"`
+	Collapsed        *bool              `json:"collapsed,omitempty"`
+	Nodes            []string           `json:"nodes,omitempty"`
+	UI               *nodegraph.NodeUI  `json:"ui,omitempty"`
+	GroupUI          *nodegraph.GroupUI `json:"group_ui,omitempty"`
+	Name             *string            `json:"name,omitempty"`
+	Description      *string            `json:"description,omitempty"`
+	ComponentVersion *int               `json:"component_version,omitempty"`
+	Target           string             `json:"target,omitempty"`
+	Targets          []string           `json:"targets,omitempty"`
+	Required         *bool              `json:"required,omitempty"`
+	Default          json.RawMessage    `json:"default,omitempty"`
+	Min              *float64           `json:"min,omitempty"`
+	Max              *float64           `json:"max,omitempty"`
+	Enum             []string           `json:"enum,omitempty"`
+	Direction        string             `json:"direction,omitempty"`
+	ColumnGap        float64            `json:"column_gap,omitempty"`
+	RowGap           float64            `json:"row_gap,omitempty"`
 }
 
 // DecodePatchOps strictly decodes a bounded JSON array of PatchOp values,
@@ -303,8 +311,41 @@ func applySinglePatch(spec *nodegraph.Spec, p PatchOp, reg *nodegraph.Registry, 
 			if p.Description != nil {
 				s.Description = *p.Description
 			}
+			if p.ComponentVersion != nil {
+				if *p.ComponentVersion < 0 {
+					return fmt.Errorf("%w: component_version %d must be >= 0", nodegraph.ErrInvalidSpec, *p.ComponentVersion)
+				}
+				s.ComponentVersion = *p.ComponentVersion
+			}
 			return nil
 		}))
+
+	case "set_component_version":
+		if p.ComponentVersion == nil {
+			return nil, errors.New("set_component_version requires component_version")
+		}
+		return nodegraph.ApplyEdits(spec, nodegraph.SetComponentVersion(*p.ComponentVersion))
+
+	case "expose_inlet":
+		return applyExposeInlet(spec, p)
+
+	case "remove_inlet":
+		name := patchBoundaryName(p, p.Inlet)
+		return nodegraph.ApplyEdits(spec, nodegraph.RemoveInlet(name))
+
+	case "expose_outlet":
+		return applyExposeOutlet(spec, p)
+
+	case "remove_outlet":
+		name := patchBoundaryName(p, p.Outlet)
+		return nodegraph.ApplyEdits(spec, nodegraph.RemoveOutlet(name))
+
+	case "expose_param":
+		return applyExposeParam(spec, p)
+
+	case "remove_param":
+		name := patchBoundaryName(p, p.Key)
+		return nodegraph.ApplyEdits(spec, nodegraph.RemoveParam(name))
 
 	case "auto_layout":
 		if layoutFn == nil {
@@ -484,4 +525,139 @@ func firstNonEmpty(a, b string) string {
 		return strings.TrimSpace(a)
 	}
 	return strings.TrimSpace(b)
+}
+
+func patchBoundaryName(p PatchOp, fallback string) string {
+	if p.Name != nil && strings.TrimSpace(*p.Name) != "" {
+		return strings.TrimSpace(*p.Name)
+	}
+	if strings.TrimSpace(p.ID) != "" {
+		return strings.TrimSpace(p.ID)
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func parsePortTargets(single string, multi []string) (nodegraph.PortRef, []nodegraph.PortRef, error) {
+	hasSingle := strings.TrimSpace(single) != ""
+	hasMulti := len(multi) > 0
+	if hasSingle == hasMulti {
+		return nodegraph.PortRef{}, nil, errors.New("specify exactly one of target or targets")
+	}
+	if hasSingle {
+		ref, err := nodegraph.ParsePortRef(strings.TrimSpace(single))
+		if err != nil {
+			return nodegraph.PortRef{}, nil, err
+		}
+		return ref, nil, nil
+	}
+	refs := make([]nodegraph.PortRef, 0, len(multi))
+	for _, raw := range multi {
+		ref, err := nodegraph.ParsePortRef(strings.TrimSpace(raw))
+		if err != nil {
+			return nodegraph.PortRef{}, nil, err
+		}
+		refs = append(refs, ref)
+	}
+	if len(refs) == 1 {
+		return refs[0], nil, nil
+	}
+	return nodegraph.PortRef{}, refs, nil
+}
+
+func applyExposeInlet(spec *nodegraph.Spec, p PatchOp) (*nodegraph.Spec, error) {
+	name := patchBoundaryName(p, p.Inlet)
+	dt, err := nodegraph.ParseDataType(strings.TrimSpace(p.Type))
+	if err != nil {
+		return nil, err
+	}
+	target, targets, err := parsePortTargets(p.Target, p.Targets)
+	if err != nil {
+		return nil, err
+	}
+	desc := ""
+	if p.Description != nil {
+		desc = *p.Description
+	}
+	req := false
+	if p.Required != nil {
+		req = *p.Required
+	}
+	return nodegraph.ApplyEdits(spec, nodegraph.ExposeInlet(nodegraph.ExposedPortSpec{
+		Name:        name,
+		Type:        dt,
+		Target:      target,
+		Targets:     targets,
+		Required:    req,
+		Description: desc,
+	}))
+}
+
+func applyExposeOutlet(spec *nodegraph.Spec, p PatchOp) (*nodegraph.Spec, error) {
+	name := patchBoundaryName(p, p.Outlet)
+	dt, err := nodegraph.ParseDataType(strings.TrimSpace(p.Type))
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Targets) > 0 {
+		return nil, errors.New("expose_outlet supports single target only")
+	}
+	target, err := nodegraph.ParsePortRef(strings.TrimSpace(p.Target))
+	if err != nil {
+		return nil, err
+	}
+	desc := ""
+	if p.Description != nil {
+		desc = *p.Description
+	}
+	return nodegraph.ApplyEdits(spec, nodegraph.ExposeOutlet(nodegraph.ExposedPortSpec{
+		Name:        name,
+		Type:        dt,
+		Target:      target,
+		Description: desc,
+	}))
+}
+
+func applyExposeParam(spec *nodegraph.Spec, p PatchOp) (*nodegraph.Spec, error) {
+	name := patchBoundaryName(p, p.Key)
+	pt := nodegraph.ParamType(strings.TrimSpace(p.Type))
+	if !pt.Valid() {
+		return nil, fmt.Errorf("%w: invalid parameter type %q", nodegraph.ErrInvalidParam, p.Type)
+	}
+	target, targets, err := parsePortTargets(p.Target, p.Targets)
+	if err != nil {
+		return nil, err
+	}
+	var defVal any
+	if len(bytes.TrimSpace(p.Default)) > 0 {
+		var rawDef any
+		dec := json.NewDecoder(bytes.NewReader(p.Default))
+		dec.UseNumber()
+		if err := dec.Decode(&rawDef); err != nil {
+			return nil, fmt.Errorf("invalid default JSON: %w", err)
+		}
+		defVal, err = convertJSONNumbers(rawDef)
+		if err != nil {
+			return nil, err
+		}
+	}
+	desc := ""
+	if p.Description != nil {
+		desc = *p.Description
+	}
+	req := false
+	if p.Required != nil {
+		req = *p.Required
+	}
+	return nodegraph.ApplyEdits(spec, nodegraph.ExposeParam(nodegraph.ExposedParamSpec{
+		Name:        name,
+		Type:        pt,
+		Target:      target,
+		Targets:     targets,
+		Default:     defVal,
+		Required:    req,
+		Min:         p.Min,
+		Max:         p.Max,
+		Enum:        append([]string(nil), p.Enum...),
+		Description: desc,
+	}))
 }

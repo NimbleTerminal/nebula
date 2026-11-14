@@ -45,7 +45,7 @@ func TestM7MCPSpecCanonicalAndDemoWalkthrough(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		"=== Step 1: MCP Handshake & Discovery ===",
-		"Tools:  [edit list read run validate]",
+		"Tools:  [component edit list read run validate]",
 		"=== Step 2: Read Baseline Graph ===",
 		"=== Step 3: Transactional MCP Graph Patch ===",
 		"AddedNodes: [audit filter]",

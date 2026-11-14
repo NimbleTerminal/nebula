@@ -48,8 +48,34 @@ func TestJSONSchemaV1Compliance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyEdits: %v", err)
 	}
+	richSpec.ComponentVersion = 2
+	richSpec.Inlets = []ExposedPortSpec{
+		{
+			Name:     "trig",
+			Type:     TypeEvent,
+			Targets:  []PortRef{MustParsePortRef("hn.trigger"), MustParsePortRef("typeset.reset")},
+			Required: true,
+		},
+	}
 	richSpec.Outlets = []ExposedPortSpec{
 		{Name: "doc", Type: TypeDocument, Target: MustParsePortRef("typeset.document"), Description: "Rendered HN document"},
+	}
+	richSpec.Params = []ExposedParamSpec{
+		{
+			Name:        "endpoint",
+			Type:        ParamString,
+			Target:      MustParsePortRef("hn.url"),
+			Default:     "https://hacker-news.firebaseio.com/v0/topstories.json",
+			Description: "Upstream URL",
+		},
+		{
+			Name:    "max_items",
+			Type:    ParamInt,
+			Targets: []PortRef{MustParsePortRef("typeset.limit"), MustParsePortRef("view.limit")},
+			Default: int64(25),
+			Min:     FloatBound(1),
+			Max:     FloatBound(100),
+		},
 	}
 
 	for name, sp := range map[string]*Spec{"hn": hnSpec, "rich": richSpec} {
@@ -75,6 +101,10 @@ func TestJSONSchemaV1Compliance(t *testing.T) {
 		"c1_control_capability": `{"version":1,"name":"bad","nodes":{"n":{"type":"source/http@1","capabilities":["net:example.com\u0085"]}},"edges":[]}`,
 		"bad_port_ref":          `{"version":1,"name":"bad","nodes":{},"edges":[{"from":"onlynode","to":"a.b"}]}`,
 		"bad_data_type":         `{"version":1,"name":"bad","inlets":[{"name":"in","type":"any<bad>","target":"a.b"}],"nodes":{},"edges":[]}`,
+		"zero_component_ver":    `{"version":1,"name":"bad","component_version":0,"nodes":{},"edges":[]}`,
+		"inlet_both_targets":    `{"version":1,"name":"bad","inlets":[{"name":"in","type":"bytes","target":"a.b","targets":["a.b"]}],"nodes":{},"edges":[]}`,
+		"outlet_multi_targets":  `{"version":1,"name":"bad","outlets":[{"name":"out","type":"bytes","targets":["a.b"]}],"nodes":{},"edges":[]}`,
+		"bad_param_type":        `{"version":1,"name":"bad","params":[{"name":"p","type":"expr","target":"a.b"}],"nodes":{},"edges":[]}`,
 	}
 	for name, docStr := range invalidDocs {
 		var inst any

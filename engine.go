@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,6 +208,9 @@ type sourceExitEvent struct {
 type Engine struct {
 	stateMu             sync.RWMutex
 	spec                *nodegraph.Spec
+	flatSpec            *nodegraph.Spec
+	flatReport          *nodegraph.FlattenReport
+	subgraphTapAliases  map[nodegraph.PortRef][]nodegraph.PortRef
 	report              *nodegraph.ValidationReport
 	cat                 *Catalog
 	backend             *nodegraph.BackendProfile
@@ -271,13 +275,22 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		backend = BackendProfile()
 	}
 	canonSpec := spec.Canonicalize()
-	reg := cat.Registry()
-	report, err := nodegraph.Validate(canonSpec, reg, nodegraph.ValidateOptions{Backend: backend})
+	baseReg := cat.BaseRegistry()
+	flatSpec, flatReport, err := nodegraph.Flatten(canonSpec, baseReg, cat.Library(), nodegraph.FlattenOptions{
+		Backend: backend,
+	})
+	if err != nil {
+		return nil, err
+	}
+	report, err := nodegraph.Validate(flatSpec, baseReg, nodegraph.ValidateOptions{Backend: backend})
 	if err != nil {
 		return nil, err
 	}
 
 	if err := VerifySpecCapabilities(canonSpec, opts.Policy); err != nil {
+		return nil, err
+	}
+	if err := VerifySpecCapabilities(flatSpec, opts.Policy); err != nil {
 		return nil, err
 	}
 
@@ -318,6 +331,9 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 
 	eng := &Engine{
 		spec:               canonSpec,
+		flatSpec:           flatSpec,
+		flatReport:         flatReport,
+		subgraphTapAliases: buildSubgraphTapAliases(canonSpec, flatReport),
 		report:             report,
 		cat:                cat,
 		backend:            backend,
@@ -327,7 +343,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		wasmHost:           wasmHost,
 		gpuRuntime:         gpuRT,
 		ownsGPU:            ownsGPU,
-		nodes:              make(map[string]*nodeRuntime, len(canonSpec.Nodes)),
+		nodes:              make(map[string]*nodeRuntime, len(flatSpec.Nodes)),
 		topoOrder:          append([]string(nil), report.TopologicalOrder...),
 		ingressCh:          make(chan asyncEmission, opts.IngressBuffer),
 		injectCh:           make(chan injectReq),
@@ -351,7 +367,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 	}
 
 	for _, id := range eng.topoOrder {
-		nr, err := eng.constructNodeRuntime(id, canonSpec.Nodes[id])
+		nr, err := eng.constructNodeRuntime(id, flatSpec.Nodes[id])
 		if err != nil {
 			cleanupConstructed()
 			return nil, err
@@ -700,32 +716,86 @@ func (e *Engine) startSourceNode(runCtx context.Context, nr *nodeRuntime, source
 	}(nr, nodeCtx, em)
 }
 
+func buildSubgraphTapAliases(
+	authoring *nodegraph.Spec,
+	flatReport *nodegraph.FlattenReport,
+) map[nodegraph.PortRef][]nodegraph.PortRef {
+	if authoring == nil || flatReport == nil || len(flatReport.OutletSources) == 0 {
+		return nil
+	}
+	aliases := make(map[nodegraph.PortRef][]nodegraph.PortRef)
+	for outerRef, concreteSrc := range flatReport.OutletSources {
+		if _, isTopLevel := authoring.Nodes[outerRef.Node]; !isTopLevel {
+			continue
+		}
+		aliases[concreteSrc] = append(aliases[concreteSrc], outerRef)
+	}
+	if len(aliases) == 0 {
+		return nil
+	}
+	for k, list := range aliases {
+		slices.SortFunc(list, nodegraph.ComparePortRef)
+		aliases[k] = slices.Compact(list)
+	}
+	return aliases
+}
+
 func (e *Engine) handleInject(ctx context.Context, req injectReq) error {
 	em := req.em
-	nr, ok := e.nodes[em.nodeID]
-	if !ok {
-		return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, em.nodeID)
-	}
 	if req.toInlet {
 		if !em.val.Valid() {
 			return fmt.Errorf("node %q inlet %q: %w", em.nodeID, req.inlet, ErrInvalidValue)
 		}
-		inDef, hasIn := nr.desc.TypeDef.Inlet(req.inlet)
-		if !hasIn {
-			return fmt.Errorf("node %q: %w: inlet %q", em.nodeID, nodegraph.ErrUnknownPort, req.inlet)
+		targets := []nodegraph.PortRef{{Node: em.nodeID, Port: req.inlet}}
+		if _, isConcrete := e.nodes[em.nodeID]; !isConcrete {
+			if outerSpec, isGraphNode := e.spec.Nodes[em.nodeID]; isGraphNode && outerSpec.Type.Namespace == nodegraph.NamespaceGraph {
+				mapped, hasPort := e.flatReport.InletTargets[nodegraph.PortRef{Node: em.nodeID, Port: req.inlet}]
+				if !hasPort || len(mapped) == 0 {
+					return fmt.Errorf("node %q: %w: inlet %q", em.nodeID, nodegraph.ErrUnknownPort, req.inlet)
+				}
+				targets = mapped
+			} else {
+				return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, em.nodeID)
+			}
 		}
 		valType := em.val.Type()
-		compat, coerce, err := nodegraph.CheckCompatibility(valType, inDef.Type)
-		if err != nil || compat == nodegraph.CompatIncompatible {
-			return fmt.Errorf("node %q inlet %q: %w", em.nodeID, req.inlet, nodegraph.ErrTypeMismatch)
-		}
-		coerced, err := CoerceValue(em.val, valType, inDef.Type, compat, coerce, e.opts.TextureBridge)
-		if err != nil {
-			return err
-		}
 		var signalQueue []signalDelivery
-		e.deliverToTarget(nr, req.inlet, nr.desc.IsInletHot(req.inlet), coerced, &signalQueue)
+		for _, target := range targets {
+			nr, ok := e.nodes[target.Node]
+			if !ok {
+				return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, target.Node)
+			}
+			inDef, hasIn := nr.desc.TypeDef.Inlet(target.Port)
+			if !hasIn {
+				return fmt.Errorf("node %q: %w: inlet %q", target.Node, nodegraph.ErrUnknownPort, target.Port)
+			}
+			compat, coerce, err := nodegraph.CheckCompatibility(valType, inDef.Type)
+			if err != nil || compat == nodegraph.CompatIncompatible {
+				return fmt.Errorf("node %q inlet %q: %w", target.Node, target.Port, nodegraph.ErrTypeMismatch)
+			}
+			coerced, err := CoerceValue(em.val, valType, inDef.Type, compat, coerce, e.opts.TextureBridge)
+			if err != nil {
+				return err
+			}
+			e.deliverToTarget(nr, target.Port, nr.desc.IsInletHot(target.Port), coerced, &signalQueue)
+		}
 		return e.drainSignalWave(ctx, &signalQueue)
+	}
+
+	nr, ok := e.nodes[em.nodeID]
+	if !ok {
+		if outerSpec, isGraphNode := e.spec.Nodes[em.nodeID]; isGraphNode && outerSpec.Type.Namespace == nodegraph.NamespaceGraph {
+			srcRef, hasOut := e.flatReport.OutletSources[nodegraph.PortRef{Node: em.nodeID, Port: em.outlet}]
+			if !hasOut {
+				return fmt.Errorf("node %q: %w: outlet %q", em.nodeID, nodegraph.ErrUnknownPort, em.outlet)
+			}
+			em.nodeID = srcRef.Node
+			em.outlet = srcRef.Port
+			nr, ok = e.nodes[em.nodeID]
+		}
+		if !ok {
+			return fmt.Errorf("%w: %q", nodegraph.ErrUnknownNode, em.nodeID)
+		}
 	}
 	if err := validateOutletEmission(nr, em.outlet, em.val); err != nil {
 		return err

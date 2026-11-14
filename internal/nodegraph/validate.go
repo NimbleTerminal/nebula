@@ -149,6 +149,23 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 	if !IsValidID(spec.Name) {
 		addIssue(IssueInvalidSpec, "name", ErrInvalidID, "invalid spec name %q", spec.Name)
 	}
+	if spec.ComponentVersion < 0 {
+		addIssue(IssueInvalidSpec, "component_version", ErrInvalidSpec, "component_version must be >= 0, got %d", spec.ComponentVersion)
+	}
+
+	// Track internal "<node>.<param>" targets satisfied by top-level exposed params
+	// (either via an explicit default or because callers must supply Required=true).
+	boundaryParamSatisfied := make(map[PortRef]ExposedParamSpec)
+	for _, ep := range spec.Params {
+		if !ep.Required && ep.Default == nil {
+			continue
+		}
+		for _, ref := range ep.ResolvedTargets() {
+			if _, exists := boundaryParamSatisfied[ref]; !exists {
+				boundaryParamSatisfied[ref] = ep
+			}
+		}
+	}
 
 	nodeIDs := spec.SortedNodeIDs()
 	resolvedDefs := make(map[string]TypeDef, len(nodeIDs))
@@ -205,11 +222,11 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 			}
 		}
 
-		validateNodeParams(nid, node, def, addIssue)
-		validateNodeCapabilities(nid, node, def, opts.Backend, addIssue)
+		validateNodeParams(nid, node, def, boundaryParamSatisfied, addIssue)
+		validateNodeCapabilities(nid, node, def, opts.Backend, boundaryParamSatisfied, addIssue)
 	}
 
-	// 3. Validate exposed subgraph inlets and outlets (reserved schema syntax).
+	// 3. Validate exposed subgraph inlets, outlets, and parameters.
 	inletConnected := make(map[PortRef]bool)
 	seenExIn := make(map[string]struct{}, len(spec.Inlets))
 	for idx, ex := range spec.Inlets {
@@ -225,23 +242,44 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 			addIssue(IssueInvalidSpec, path+".type", ErrInvalidDataType, "invalid exposed inlet type %q", ex.Type)
 			continue
 		}
-		tdef, ok := resolvedDefs[ex.Target.Node]
-		if !ok {
-			if _, exists := spec.Nodes[ex.Target.Node]; !exists {
-				addIssue(IssueUnknownNode, path+".target", ErrUnknownNode, "exposed inlet %q targets unknown node %q", ex.Name, ex.Target.Node)
+		targets := ex.ResolvedTargets()
+		if len(targets) == 0 {
+			addIssue(IssueInvalidSpec, path+".target", ErrInvalidPortRef, "exposed inlet %q must specify at least one target", ex.Name)
+			continue
+		}
+		seenTarget := make(map[PortRef]struct{}, len(targets))
+		for tIdx, target := range targets {
+			tPath := path + ".target"
+			if len(ex.Targets) > 0 {
+				tPath = fmt.Sprintf("%s.targets[%d]", path, tIdx)
 			}
-			continue
+			if !target.Valid() {
+				addIssue(IssueInvalidSpec, tPath, ErrInvalidPortRef, "exposed inlet %q has invalid target %q", ex.Name, target)
+				continue
+			}
+			if _, dup := seenTarget[target]; dup {
+				addIssue(IssueInvalidSpec, tPath, ErrInvalidSpec, "exposed inlet %q has duplicate target %q", ex.Name, target)
+				continue
+			}
+			seenTarget[target] = struct{}{}
+			tdef, ok := resolvedDefs[target.Node]
+			if !ok {
+				if _, exists := spec.Nodes[target.Node]; !exists {
+					addIssue(IssueUnknownNode, tPath, ErrUnknownNode, "exposed inlet %q targets unknown node %q", ex.Name, target.Node)
+				}
+				continue
+			}
+			pdef, ok := tdef.Inlet(target.Port)
+			if !ok {
+				addIssue(IssueUnknownPort, tPath, ErrUnknownPort, "node %q (%s) has no inlet %q", target.Node, tdef.ID, target.Port)
+				continue
+			}
+			if _, _, err := CheckCompatibility(ex.Type, pdef.Type); err != nil {
+				addIssue(IssueTypeMismatch, path+".type", ErrTypeMismatch, "exposed inlet %q (%s) cannot feed %s (%s)", ex.Name, ex.Type, target, pdef.Type)
+				continue
+			}
+			inletConnected[target] = true
 		}
-		pdef, ok := tdef.Inlet(ex.Target.Port)
-		if !ok {
-			addIssue(IssueUnknownPort, path+".target", ErrUnknownPort, "node %q (%s) has no inlet %q", ex.Target.Node, tdef.ID, ex.Target.Port)
-			continue
-		}
-		if _, _, err := CheckCompatibility(ex.Type, pdef.Type); err != nil {
-			addIssue(IssueTypeMismatch, path+".type", ErrTypeMismatch, "exposed inlet %q (%s) cannot feed %s (%s)", ex.Name, ex.Type, ex.Target, pdef.Type)
-			continue
-		}
-		inletConnected[ex.Target] = true
 	}
 
 	seenExOut := make(map[string]struct{}, len(spec.Outlets))
@@ -258,6 +296,14 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 			addIssue(IssueInvalidSpec, path+".type", ErrInvalidDataType, "invalid exposed outlet type %q", ex.Type)
 			continue
 		}
+		if len(ex.Targets) > 0 {
+			addIssue(IssueInvalidSpec, path+".targets", ErrInvalidSpec, "exposed outlet %q cannot specify multiple targets", ex.Name)
+			continue
+		}
+		if !ex.Target.Valid() {
+			addIssue(IssueInvalidSpec, path+".target", ErrInvalidPortRef, "exposed outlet %q has invalid target %q", ex.Name, ex.Target)
+			continue
+		}
 		tdef, ok := resolvedDefs[ex.Target.Node]
 		if !ok {
 			if _, exists := spec.Nodes[ex.Target.Node]; !exists {
@@ -272,6 +318,102 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 		}
 		if _, _, err := CheckCompatibility(pdef.Type, ex.Type); err != nil {
 			addIssue(IssueTypeMismatch, path+".type", ErrTypeMismatch, "%s (%s) cannot feed exposed outlet %q (%s)", ex.Target, pdef.Type, ex.Name, ex.Type)
+		}
+	}
+
+	seenExParam := make(map[string]struct{}, len(spec.Params))
+	claimedParamTargets := make(map[PortRef]string, len(spec.Params))
+	for idx, ex := range spec.Params {
+		path := fmt.Sprintf("params[%d]", idx)
+		if !IsValidID(ex.Name) {
+			addIssue(IssueInvalidSpec, path+".name", ErrInvalidID, "invalid exposed param name %q", ex.Name)
+		} else if _, dup := seenExParam[ex.Name]; dup {
+			addIssue(IssueInvalidSpec, path+".name", ErrInvalidSpec, "duplicate exposed param %q", ex.Name)
+		} else {
+			seenExParam[ex.Name] = struct{}{}
+		}
+		if !ex.Type.Valid() {
+			addIssue(IssueInvalidParam, path+".type", ErrInvalidParam, "invalid exposed param type %q", ex.Type)
+			continue
+		}
+		if ex.Min != nil && (math.IsNaN(*ex.Min) || math.IsInf(*ex.Min, 0)) {
+			addIssue(IssueInvalidParam, path+".min", ErrInvalidParam, "exposed param %q has non-finite min", ex.Name)
+			continue
+		}
+		if ex.Max != nil && (math.IsNaN(*ex.Max) || math.IsInf(*ex.Max, 0)) {
+			addIssue(IssueInvalidParam, path+".max", ErrInvalidParam, "exposed param %q has non-finite max", ex.Name)
+			continue
+		}
+		if ex.Min != nil && ex.Max != nil && *ex.Min > *ex.Max {
+			addIssue(IssueInvalidParam, path+".min", ErrInvalidParam, "exposed param %q min %v > max %v", ex.Name, *ex.Min, *ex.Max)
+			continue
+		}
+		exParamDef := ParamDef{
+			Name:     ex.Name,
+			Type:     ex.Type,
+			Required: ex.Required,
+			Default:  ex.Default,
+			Min:      ex.Min,
+			Max:      ex.Max,
+			Enum:     ex.Enum,
+		}
+		if ex.Default != nil {
+			if err := validateParamValue(exParamDef, ex.Default); err != nil {
+				addIssue(IssueInvalidParam, path+".default", ErrInvalidParam, "exposed param %q default: %v", ex.Name, err)
+			}
+		}
+		targets := ex.ResolvedTargets()
+		if len(targets) == 0 {
+			addIssue(IssueInvalidSpec, path+".target", ErrInvalidPortRef, "exposed param %q must specify at least one target", ex.Name)
+			continue
+		}
+		seenTarget := make(map[PortRef]struct{}, len(targets))
+		for tIdx, target := range targets {
+			tPath := path + ".target"
+			if len(ex.Targets) > 0 {
+				tPath = fmt.Sprintf("%s.targets[%d]", path, tIdx)
+			}
+			if !target.Valid() {
+				addIssue(IssueInvalidSpec, tPath, ErrInvalidPortRef, "exposed param %q has invalid target %q", ex.Name, target)
+				continue
+			}
+			if _, dup := seenTarget[target]; dup {
+				addIssue(IssueInvalidSpec, tPath, ErrInvalidSpec, "exposed param %q has duplicate target %q", ex.Name, target)
+				continue
+			}
+			seenTarget[target] = struct{}{}
+			if prevOwner, taken := claimedParamTargets[target]; taken {
+				addIssue(IssueInvalidParam, tPath, ErrInvalidParam, "exposed param %q targets %s which is already targeted by exposed param %q", ex.Name, target, prevOwner)
+				continue
+			}
+			claimedParamTargets[target] = ex.Name
+			tdef, ok := resolvedDefs[target.Node]
+			if !ok {
+				if _, exists := spec.Nodes[target.Node]; !exists {
+					addIssue(IssueUnknownNode, tPath, ErrUnknownNode, "exposed param %q targets unknown node %q", ex.Name, target.Node)
+				}
+				continue
+			}
+			pdef, ok := tdef.Param(target.Port)
+			if !ok {
+				addIssue(IssueInvalidParam, tPath, ErrInvalidParam, "node %q (%s) has no parameter %q", target.Node, tdef.ID, target.Port)
+				continue
+			}
+			if !exposedParamTypeCompatible(ex.Type, pdef.Type) {
+				addIssue(
+					IssueInvalidParam,
+					path+".type",
+					ErrInvalidParam,
+					"exposed param %q (%s) is incompatible with %s (%s)",
+					ex.Name, ex.Type, target, pdef.Type,
+				)
+				continue
+			}
+			if ex.Default != nil {
+				if err := validateParamValue(pdef, ex.Default); err != nil {
+					addIssue(IssueInvalidParam, path+".default", ErrInvalidParam, "exposed param %q default invalid for %s: %v", ex.Name, target, err)
+				}
+			}
 		}
 	}
 
@@ -417,10 +559,18 @@ func Validate(spec *Spec, registry *Registry, opts ValidateOptions) (*Validation
 	}, nil
 }
 
+func exposedParamTypeCompatible(outer, inner ParamType) bool {
+	if outer == inner || inner == ParamJSON {
+		return true
+	}
+	return outer == ParamInt && inner == ParamNumber
+}
+
 func validateNodeParams(
 	nid string,
 	node NodeSpec,
 	def TypeDef,
+	boundaryParamSatisfied map[PortRef]ExposedParamSpec,
 	addIssue func(code IssueCode, path string, sentinel error, format string, args ...any),
 ) {
 	paramKeys := make([]string, 0, len(node.Params))
@@ -446,6 +596,9 @@ func validateNodeParams(
 			continue
 		}
 		if val, ok := node.Params[pdef.Name]; !ok || val == nil {
+			if _, exposed := boundaryParamSatisfied[PortRef{Node: nid, Port: pdef.Name}]; exposed {
+				continue
+			}
 			addIssue(
 				IssueInvalidParam,
 				"nodes."+nid+".params."+pdef.Name,
@@ -548,6 +701,7 @@ func validateNodeCapabilities(
 	node NodeSpec,
 	def TypeDef,
 	backend *BackendProfile,
+	boundaryParamSatisfied map[PortRef]ExposedParamSpec,
 	addIssue func(code IssueCode, path string, sentinel error, format string, args ...any),
 ) {
 	capPath := "nodes." + nid + ".capabilities"
@@ -572,12 +726,17 @@ func validateNodeCapabilities(
 		if rule.HostFromURLParam != "" {
 			pdef, hasPDef := def.Param(rule.HostFromURLParam)
 			rawURL, hasVal := node.Params[rule.HostFromURLParam]
+			boundaryEx, hasBoundary := boundaryParamSatisfied[PortRef{Node: nid, Port: rule.HostFromURLParam}]
+			if (!hasVal || rawURL == nil) && hasBoundary && boundaryEx.Default != nil {
+				rawURL = boundaryEx.Default
+				hasVal = true
+			}
 			if (!hasVal || rawURL == nil) && hasPDef && pdef.Default != nil {
 				rawURL = pdef.Default
 				hasVal = true
 			}
 			if !hasVal || rawURL == nil {
-				if !hasPDef || !pdef.Required || pdef.Default != nil {
+				if !hasBoundary && (!hasPDef || !pdef.Required || pdef.Default != nil) {
 					addIssue(
 						IssueInvalidParam,
 						"nodes."+nid+".params."+rule.HostFromURLParam,
@@ -585,6 +744,13 @@ func validateNodeCapabilities(
 						"missing URL parameter %q required for %q capability host check",
 						rule.HostFromURLParam, rule.Kind,
 					)
+				}
+				// When exposed as a required boundary URL param with no static URL on the
+				// internal node, outer graph/* callers declare the concrete net:<host>
+				// capability and Flatten enforces coverage; only require an internal
+				// placeholder capability when not boundary-forwarded.
+				if hasBoundary && boundaryEx.Required && boundaryEx.Default == nil {
+					continue
 				}
 				hasKindDecl := false
 				for _, decl := range node.Capabilities {

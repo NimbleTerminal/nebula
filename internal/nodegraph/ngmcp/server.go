@@ -47,16 +47,18 @@ type ReadMetadataFunc func(ctx context.Context, target string) map[string]any
 
 // Options configures an ngmcp Server.
 type Options struct {
-	ServerInfo   ImplementationInfo
-	Instructions string
-	Registry     *nodegraph.Registry
-	Backend      *nodegraph.BackendProfile
-	Store        DocumentStore
-	Limits       Limits
-	AutoLayout   AutoLayoutFunc
-	AnnotateType TypeAnnotator
-	PolicyCheck  PolicyCheckFunc
-	ReadMetadata ReadMetadataFunc
+	ServerInfo        ImplementationInfo
+	Instructions      string
+	Registry          *nodegraph.Registry
+	Library           *nodegraph.Library
+	Backend           *nodegraph.BackendProfile
+	Store             DocumentStore
+	Limits            Limits
+	AutoLayout        AutoLayoutFunc
+	AnnotateType      TypeAnnotator
+	PolicyCheck       PolicyCheckFunc
+	ReadMetadata      ReadMetadataFunc
+	RegisterComponent RegisterComponentFunc
 }
 
 type registeredTool struct {
@@ -75,6 +77,7 @@ type Server struct {
 	info         ImplementationInfo
 	instructions string
 	registry     *nodegraph.Registry
+	library      *nodegraph.Library
 	backend      *nodegraph.BackendProfile
 	store        DocumentStore
 	limits       Limits
@@ -82,14 +85,15 @@ type Server struct {
 	annotateType TypeAnnotator
 	policyCheck  PolicyCheckFunc
 	readMeta     ReadMetadataFunc
+	registerComp RegisterComponentFunc
 
 	tools     map[string]registeredTool
 	resources map[string]registeredResource
 }
 
 // NewServer constructs an ngmcp Server pre-loaded with the core ntnodegraph
-// authoring tools ("list", "read", "validate", "edit") and schema/catalog
-// MCP resources.
+// authoring tools ("list", "read", "validate", "edit", "component") and
+// schema/catalog/library MCP resources.
 func NewServer(opts Options) *Server {
 	info := opts.ServerInfo
 	if info.Name == "" {
@@ -102,19 +106,24 @@ func NewServer(opts Options) *Server {
 	if reg == nil {
 		reg = nodegraph.NewRegistry()
 	}
+	lib := opts.Library
+	if lib == nil {
+		lib = nodegraph.NewLibrary()
+	}
 	store := opts.Store
 	if store == nil {
 		store = NewMemoryStore("default", nil)
 	}
 	instr := opts.Instructions
 	if instr == "" {
-		instr = "Declarative ntnodegraph authoring server. Discover node types with 'list', inspect specs with 'read', check wiring and capabilities with 'validate', and apply atomic graph patches with 'edit'."
+		instr = "Declarative ntnodegraph authoring server. Discover node types and reusable graph/* components with 'list' and 'component', inspect specs with 'read', check wiring and capabilities with 'validate', and apply atomic graph patches with 'edit'."
 	}
 
 	s := &Server{
 		info:         info,
 		instructions: instr,
 		registry:     reg,
+		library:      lib,
 		backend:      opts.Backend,
 		store:        store,
 		limits:       opts.Limits.withDefaults(),
@@ -122,11 +131,13 @@ func NewServer(opts Options) *Server {
 		annotateType: opts.AnnotateType,
 		policyCheck:  opts.PolicyCheck,
 		readMeta:     opts.ReadMetadata,
+		registerComp: opts.RegisterComponent,
 		tools:        make(map[string]registeredTool),
 		resources:    make(map[string]registeredResource),
 	}
 
 	s.registerBuiltinTools()
+	s.registerComponentTool()
 	s.registerBuiltinResources()
 	return s
 }
@@ -406,6 +417,25 @@ func (s *Server) registerBuiltinResources() {
 			}},
 		}, nil
 	})
+
+	s.RegisterResource(ResourceDef{
+		URI:         "catalog://ntnodegraph/library",
+		Name:        "Registered Reusable Subgraph Component Library",
+		Description: "Deterministic JSON catalog of reusable graph/* subgraph components, origins, boundary ports, forwarded parameters, and synthesized TypeDefs.",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, uri string) (ReadResourceResult, error) {
+		data, err := s.library.LibraryJSON(s.registry)
+		if err != nil {
+			return ReadResourceResult{}, err
+		}
+		return ReadResourceResult{
+			Contents: []ResourceContents{{
+				URI:      uri,
+				MIMEType: "application/json",
+				Text:     string(data),
+			}},
+		}, nil
+	})
 }
 
 type listArgs struct {
@@ -422,15 +452,17 @@ type portSummary struct {
 }
 
 type nodeTypeSummary struct {
-	ID           string                     `json:"id"`
-	Namespace    string                     `json:"namespace"`
-	Description  string                     `json:"description,omitempty"`
-	FrameBound   bool                       `json:"frame_bound,omitempty"`
-	Inlets       []portSummary              `json:"inlets,omitempty"`
-	Outlets      []portSummary              `json:"outlets,omitempty"`
-	Params       []nodegraph.ParamDef       `json:"params,omitempty"`
-	Capabilities []nodegraph.CapabilityRule `json:"capabilities,omitempty"`
-	Backends     []string                   `json:"backends,omitempty"`
+	ID              string                     `json:"id"`
+	Namespace       string                     `json:"namespace"`
+	Subgraph        bool                       `json:"subgraph,omitempty"`
+	ComponentOrigin string                     `json:"component_origin,omitempty"`
+	Description     string                     `json:"description,omitempty"`
+	FrameBound      bool                       `json:"frame_bound,omitempty"`
+	Inlets          []portSummary              `json:"inlets,omitempty"`
+	Outlets         []portSummary              `json:"outlets,omitempty"`
+	Params          []nodegraph.ParamDef       `json:"params,omitempty"`
+	Capabilities    []nodegraph.CapabilityRule `json:"capabilities,omitempty"`
+	Backends        []string                   `json:"backends,omitempty"`
 }
 
 type readArgs struct {
@@ -585,32 +617,47 @@ func (s *Server) registerBuiltinTools() {
 									"put_group",
 									"remove_group",
 									"set_metadata",
+									"set_component_version",
+									"expose_inlet",
+									"remove_inlet",
+									"expose_outlet",
+									"remove_outlet",
+									"expose_param",
+									"remove_param",
 									"auto_layout",
 								},
 							},
-							"id":           map[string]any{"type": "string"},
-							"node":         map[string]any{"type": "string"},
-							"type":         map[string]any{"type": "string"},
-							"key":          map[string]any{"type": "string"},
-							"value":        map[string]any{"description": "JSON parameter value for set_param."},
-							"params":       map[string]any{"type": "object"},
-							"capabilities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"from":         map[string]any{"type": "string", "description": "Outlet reference '<node>.<port>'."},
-							"to":           map[string]any{"type": "string", "description": "Inlet reference '<node>.<port>'."},
-							"kind":         map[string]any{"type": "string", "description": "Optional edge delivery kind (signal, frame, event)."},
-							"edge_kind":    map[string]any{"type": "string"},
-							"inlet":        map[string]any{"type": "string", "description": "Splice node inlet port name (inferred from registry if omitted)."},
-							"outlet":       map[string]any{"type": "string", "description": "Splice node outlet port name (inferred from registry if omitted)."},
-							"x":            map[string]any{"type": "number"},
-							"y":            map[string]any{"type": "number"},
-							"label":        map[string]any{"type": "string"},
-							"collapsed":    map[string]any{"type": "boolean"},
-							"nodes":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"name":         map[string]any{"type": "string"},
-							"description":  map[string]any{"type": "string"},
-							"direction":    map[string]any{"type": "string"},
-							"column_gap":   map[string]any{"type": "number"},
-							"row_gap":      map[string]any{"type": "number"},
+							"id":                map[string]any{"type": "string"},
+							"node":              map[string]any{"type": "string"},
+							"type":              map[string]any{"type": "string"},
+							"key":               map[string]any{"type": "string"},
+							"value":             map[string]any{"description": "JSON parameter value for set_param."},
+							"params":            map[string]any{"type": "object"},
+							"capabilities":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"from":              map[string]any{"type": "string", "description": "Outlet reference '<node>.<port>'."},
+							"to":                map[string]any{"type": "string", "description": "Inlet reference '<node>.<port>'."},
+							"kind":              map[string]any{"type": "string", "description": "Optional edge delivery kind (signal, frame, event)."},
+							"edge_kind":         map[string]any{"type": "string"},
+							"inlet":             map[string]any{"type": "string", "description": "Splice or boundary inlet port name."},
+							"outlet":            map[string]any{"type": "string", "description": "Splice or boundary outlet port name."},
+							"x":                 map[string]any{"type": "number"},
+							"y":                 map[string]any{"type": "number"},
+							"label":             map[string]any{"type": "string"},
+							"collapsed":         map[string]any{"type": "boolean"},
+							"nodes":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"name":              map[string]any{"type": "string"},
+							"description":       map[string]any{"type": "string"},
+							"component_version": map[string]any{"type": "integer"},
+							"target":            map[string]any{"type": "string", "description": "Boundary target '<node>.<port>' or '<node>.<param>'."},
+							"targets":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"required":          map[string]any{"type": "boolean"},
+							"default":           map[string]any{"description": "Optional default JSON value for expose_param."},
+							"min":               map[string]any{"type": "number"},
+							"max":               map[string]any{"type": "number"},
+							"enum":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"direction":         map[string]any{"type": "string"},
+							"column_gap":        map[string]any{"type": "number"},
+							"row_gap":           map[string]any{"type": "number"},
 						},
 					},
 				},
@@ -670,24 +717,35 @@ func (s *Server) handleList(ctx context.Context, rawArgs json.RawMessage) (CallT
 			}
 		}
 
+		isSubgraph := td.ID.Namespace == nodegraph.NamespaceGraph
+		compOrigin := ""
+		if isSubgraph {
+			if entry, ok := s.library.Get(td.ID); ok {
+				compOrigin = entry.Origin
+			}
+		}
+
 		summaries = append(summaries, nodeTypeSummary{
-			ID:           td.ID.String(),
-			Namespace:    td.ID.Namespace,
-			Description:  td.Description,
-			FrameBound:   ann.FrameBound,
-			Inlets:       inlets,
-			Outlets:      outlets,
-			Params:       td.Params,
-			Capabilities: td.Capabilities,
-			Backends:     td.Backends,
+			ID:              td.ID.String(),
+			Namespace:       td.ID.Namespace,
+			Subgraph:        isSubgraph,
+			ComponentOrigin: compOrigin,
+			Description:     td.Description,
+			FrameBound:      ann.FrameBound,
+			Inlets:          inlets,
+			Outlets:         outlets,
+			Params:          td.Params,
+			Capabilities:    td.Capabilities,
+			Backends:        td.Backends,
 		})
 	}
 
 	targets, _ := s.store.ListTargets(ctx)
 	payload := map[string]any{
-		"default_target": s.store.DefaultTarget(),
-		"targets":        targets,
-		"node_types":     summaries,
+		"default_target":  s.store.DefaultTarget(),
+		"targets":         targets,
+		"component_count": len(s.library.List()),
+		"node_types":      summaries,
 	}
 	if s.backend != nil {
 		payload["backend"] = s.backend.Name
@@ -704,6 +762,13 @@ func (s *Server) resolveSpecInput(ctx context.Context, target, inlineSpec string
 		return sp, "inline", nil
 	}
 	effTarget := strings.TrimSpace(target)
+	if strings.HasPrefix(effTarget, nodegraph.NamespaceGraph+"/") {
+		if tid, err := normalizeComponentTypeID(effTarget); err == nil {
+			if entry, ok := s.library.Get(tid); ok {
+				return entry.Spec, entry.ID.String(), nil
+			}
+		}
+	}
 	if effTarget == "" {
 		effTarget = s.store.DefaultTarget()
 	}

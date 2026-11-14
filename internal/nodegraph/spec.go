@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 // SpecVersion is the current schema version for ntnodegraph documents.
@@ -71,27 +72,109 @@ func (l ParseLimits) withDefaults() ParseLimits {
 
 // Spec is the top-level declarative node-graph document.
 //
-// Inlets and Outlets expose boundary ports for flatten-at-load subgraphs
-// (namespace "graph/"). Groups hold editor-only layout metadata and are
-// ignored by execution backends.
+// Inlets, Outlets, and Params expose boundary ports and 1:1 forwarded static
+// parameters for flatten-at-load subgraphs (namespace "graph/"). Groups hold
+// editor-only layout metadata and are ignored by execution backends.
 type Spec struct {
-	Version     int                  `json:"version"`
-	Name        string               `json:"name"`
-	Description string               `json:"description,omitempty"`
-	Inlets      []ExposedPortSpec    `json:"inlets,omitempty"`
-	Outlets     []ExposedPortSpec    `json:"outlets,omitempty"`
-	Groups      map[string]GroupSpec `json:"groups,omitempty"`
-	Nodes       map[string]NodeSpec  `json:"nodes"`
-	Edges       []EdgeSpec           `json:"edges"`
+	Version          int                  `json:"version"`
+	Name             string               `json:"name"`
+	ComponentVersion int                  `json:"component_version,omitempty"`
+	Description      string               `json:"description,omitempty"`
+	Inlets           []ExposedPortSpec    `json:"inlets,omitempty"`
+	Outlets          []ExposedPortSpec    `json:"outlets,omitempty"`
+	Params           []ExposedParamSpec   `json:"params,omitempty"`
+	Groups           map[string]GroupSpec `json:"groups,omitempty"`
+	Nodes            map[string]NodeSpec  `json:"nodes"`
+	Edges            []EdgeSpec           `json:"edges"`
 }
 
-// ExposedPortSpec declares a subgraph boundary port mapped to an internal node
-// port.
+// EffectiveComponentVersion returns ComponentVersion when >= 1, defaulting to 1.
+func (s *Spec) EffectiveComponentVersion() int {
+	if s != nil && s.ComponentVersion >= 1 {
+		return s.ComponentVersion
+	}
+	return 1
+}
+
+// ComponentTypeID derives the canonical "graph/<lower-name>@<major>" TypeID for
+// s when registered in a component Library.
+func (s *Spec) ComponentTypeID() (TypeID, error) {
+	if s == nil {
+		return TypeID{}, fmt.Errorf("%w: nil spec", ErrInvalidSpec)
+	}
+	if s.ComponentVersion < 0 {
+		return TypeID{}, fmt.Errorf("%w: negative component_version %d", ErrInvalidSpec, s.ComponentVersion)
+	}
+	tid := TypeID{
+		Namespace: NamespaceGraph,
+		Name:      strings.ToLower(s.Name),
+		Major:     s.EffectiveComponentVersion(),
+	}
+	if !tid.Valid() {
+		return TypeID{}, fmt.Errorf("%w: spec name %q cannot form a valid %s/* TypeID", ErrInvalidTypeID, s.Name, NamespaceGraph)
+	}
+	return tid, nil
+}
+
+// ExposedPortSpec declares a subgraph boundary port mapped to one internal node
+// port (Target) or, for inlets, fanned out to multiple internal node ports
+// (Targets).
 type ExposedPortSpec struct {
-	Name        string   `json:"name"`
-	Type        DataType `json:"type"`
-	Target      PortRef  `json:"target"`
-	Description string   `json:"description,omitempty"`
+	Name        string    `json:"name"`
+	Type        DataType  `json:"type"`
+	Target      PortRef   `json:"target,omitzero"`
+	Targets     []PortRef `json:"targets,omitempty"`
+	Required    bool      `json:"required,omitempty"`
+	Description string    `json:"description,omitempty"`
+}
+
+// ResolvedTargets returns the target PortRefs for p.
+func (p ExposedPortSpec) ResolvedTargets() []PortRef {
+	if len(p.Targets) > 0 {
+		if !p.Target.IsZero() && !slices.Contains(p.Targets, p.Target) {
+			out := make([]PortRef, 0, 1+len(p.Targets))
+			out = append(out, p.Target)
+			out = append(out, p.Targets...)
+			return out
+		}
+		return slices.Clone(p.Targets)
+	}
+	if !p.Target.IsZero() {
+		return []PortRef{p.Target}
+	}
+	return nil
+}
+
+// ExposedParamSpec declares a subgraph static parameter forwarded 1:1 onto one
+// or more internal "<node>.<param>" targets without expressions or interpolation.
+type ExposedParamSpec struct {
+	Name        string    `json:"name"`
+	Type        ParamType `json:"type"`
+	Target      PortRef   `json:"target,omitzero"`
+	Targets     []PortRef `json:"targets,omitempty"`
+	Required    bool      `json:"required,omitempty"`
+	Default     any       `json:"default,omitempty"`
+	Min         *float64  `json:"min,omitempty"`
+	Max         *float64  `json:"max,omitempty"`
+	Enum        []string  `json:"enum,omitempty"`
+	Description string    `json:"description,omitempty"`
+}
+
+// ResolvedTargets returns the target "<node>.<param>" references for p.
+func (p ExposedParamSpec) ResolvedTargets() []PortRef {
+	if len(p.Targets) > 0 {
+		if !p.Target.IsZero() && !slices.Contains(p.Targets, p.Target) {
+			out := make([]PortRef, 0, 1+len(p.Targets))
+			out = append(out, p.Target)
+			out = append(out, p.Targets...)
+			return out
+		}
+		return slices.Clone(p.Targets)
+	}
+	if !p.Target.IsZero() {
+		return []PortRef{p.Target}
+	}
+	return nil
 }
 
 // GroupSpec holds editor-only visual grouping metadata. Runtimes ignore groups.
@@ -179,17 +262,30 @@ func (s *Spec) Clone() *Spec {
 		return nil
 	}
 	out := &Spec{
-		Version:     s.Version,
-		Name:        s.Name,
-		Description: s.Description,
-		Nodes:       make(map[string]NodeSpec, len(s.Nodes)),
-		Edges:       append([]EdgeSpec(nil), s.Edges...),
+		Version:          s.Version,
+		Name:             s.Name,
+		ComponentVersion: s.ComponentVersion,
+		Description:      s.Description,
+		Nodes:            make(map[string]NodeSpec, len(s.Nodes)),
+		Edges:            append([]EdgeSpec(nil), s.Edges...),
 	}
 	if len(s.Inlets) > 0 {
-		out.Inlets = append([]ExposedPortSpec(nil), s.Inlets...)
+		out.Inlets = make([]ExposedPortSpec, len(s.Inlets))
+		for i, p := range s.Inlets {
+			out.Inlets[i] = cloneExposedPort(p)
+		}
 	}
 	if len(s.Outlets) > 0 {
-		out.Outlets = append([]ExposedPortSpec(nil), s.Outlets...)
+		out.Outlets = make([]ExposedPortSpec, len(s.Outlets))
+		for i, p := range s.Outlets {
+			out.Outlets[i] = cloneExposedPort(p)
+		}
+	}
+	if len(s.Params) > 0 {
+		out.Params = make([]ExposedParamSpec, len(s.Params))
+		for i, p := range s.Params {
+			out.Params[i] = cloneExposedParam(p)
+		}
 	}
 	if len(s.Groups) > 0 {
 		out.Groups = make(map[string]GroupSpec, len(s.Groups))
@@ -212,6 +308,57 @@ func (s *Spec) Clone() *Spec {
 		out.Nodes[id] = cloneNodeSpec(n)
 	}
 	return out
+}
+
+func cloneExposedPort(p ExposedPortSpec) ExposedPortSpec {
+	out := p
+	if len(p.Targets) > 0 {
+		out.Targets = append([]PortRef(nil), p.Targets...)
+	} else {
+		out.Targets = nil
+	}
+	return out
+}
+
+func cloneExposedParam(p ExposedParamSpec) ExposedParamSpec {
+	out := p
+	if len(p.Targets) > 0 {
+		out.Targets = append([]PortRef(nil), p.Targets...)
+	} else {
+		out.Targets = nil
+	}
+	out.Default = cloneParamValue(p.Default)
+	if p.Min != nil {
+		v := *p.Min
+		out.Min = &v
+	}
+	if p.Max != nil {
+		v := *p.Max
+		out.Max = &v
+	}
+	if len(p.Enum) > 0 {
+		out.Enum = append([]string(nil), p.Enum...)
+	} else {
+		out.Enum = nil
+	}
+	return out
+}
+
+func canonicalizeTargets(single PortRef, multi []PortRef) (PortRef, []PortRef) {
+	var all []PortRef
+	if !single.IsZero() {
+		all = append(all, single)
+	}
+	all = append(all, multi...)
+	if len(all) == 0 {
+		return PortRef{}, nil
+	}
+	slices.SortFunc(all, ComparePortRef)
+	all = slices.Compact(all)
+	if len(all) == 1 {
+		return all[0], nil
+	}
+	return PortRef{}, all
 }
 
 func cloneNodeSpec(n NodeSpec) NodeSpec {
@@ -303,10 +450,31 @@ func (s *Spec) Canonicalize() *Spec {
 		}
 		cp.Nodes[id] = n
 	}
+	for i := range cp.Inlets {
+		cp.Inlets[i].Target, cp.Inlets[i].Targets = canonicalizeTargets(cp.Inlets[i].Target, cp.Inlets[i].Targets)
+	}
+	for i := range cp.Outlets {
+		cp.Outlets[i].Target, cp.Outlets[i].Targets = canonicalizeTargets(cp.Outlets[i].Target, cp.Outlets[i].Targets)
+		cp.Outlets[i].Required = false
+	}
+	for i := range cp.Params {
+		cp.Params[i].Target, cp.Params[i].Targets = canonicalizeTargets(cp.Params[i].Target, cp.Params[i].Targets)
+		if cp.Params[i].Default != nil {
+			if nv, err := normalizeParamValue(cp.Params[i].Default, 0, DefaultMaxDepth); err == nil {
+				cp.Params[i].Default = nv
+			}
+		}
+		if len(cp.Params[i].Enum) == 0 {
+			cp.Params[i].Enum = nil
+		}
+	}
 	slices.SortFunc(cp.Inlets, func(a, b ExposedPortSpec) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	slices.SortFunc(cp.Outlets, func(a, b ExposedPortSpec) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	slices.SortFunc(cp.Params, func(a, b ExposedParamSpec) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	slices.SortFunc(cp.Edges, CompareEdgeSpec)

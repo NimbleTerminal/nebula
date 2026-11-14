@@ -102,7 +102,7 @@ func TestMCPWorkspaceAgentLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("Initialize: %v", err)
 	}
 
-	// 1. Verify all 5 tools ("edit", "list", "read", "run", "validate") are registered.
+	// 1. Verify all 6 tools ("component", "edit", "list", "read", "run", "validate") are registered.
 	tools, err := client.ListTools(ctx)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
@@ -111,7 +111,7 @@ func TestMCPWorkspaceAgentLifecycleAndSecurity(t *testing.T) {
 	for _, td := range tools {
 		names = append(names, td.Name)
 	}
-	wantNames := []string{"edit", "list", "read", "run", "validate"}
+	wantNames := []string{"component", "edit", "list", "read", "run", "validate"}
 	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
 		t.Fatalf("expected tools %v, got %v", wantNames, names)
 	}
@@ -503,5 +503,131 @@ edges:
 	}
 	if _, stillInEngine := st.Engine().Spec().Nodes["filter"]; stillInEngine {
 		t.Fatal("expected Studio Undo to hot-reload live Engine back to pre-MCP topology")
+	}
+}
+
+func TestMCPComponentExtractPersistAndExecute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	wsDir := t.TempDir()
+	srv, err := mcp.NewServer(mcp.Config{
+		Version:       "test",
+		WorkspaceRoot: wsDir,
+		Policy: nebula.Policy{
+			Grants:        []nodegraph.Capability{nodegraph.MustParseCapability("net:hacker-news.firebaseio.com")},
+			HTTPTransport: hermeticTransport(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeStdio(ctx, c2sR, s2cW)
+		_ = s2cW.Close()
+	}()
+
+	client := ngmcp.NewClient(s2cR, c2sW)
+	if _, err := client.Initialize(ctx, ngmcp.ImplementationInfo{Name: "m14-test", Version: "1.0"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	// 1. Create a pipeline with filter + typesetter, then extract those 2 nodes into a reusable component!
+	editRes, err := client.CallTool(ctx, "edit", map[string]any{
+		"target": "rig.yaml",
+		"create": true,
+		"ops": []map[string]any{
+			{
+				"op":           "add_node",
+				"id":           "hn",
+				"type":         "source/http@1",
+				"capabilities": []string{"net:hacker-news.firebaseio.com"},
+				"params":       map[string]any{"url": "https://hacker-news.firebaseio.com/v0/topstories.json"},
+			},
+			{
+				"op":     "add_node",
+				"id":     "filter",
+				"type":   "transform/filter@1",
+				"params": map[string]any{"keyword": "NimbleTerminal"},
+			},
+			{
+				"op":     "add_node",
+				"id":     "typeset",
+				"type":   "transform/hn-typesetter@1",
+				"params": map[string]any{"limit": 5},
+			},
+			{
+				"op":   "add_node",
+				"id":   "view",
+				"type": "surface/nthtml@1",
+			},
+			{"op": "connect", "from": "hn.body", "to": "filter.in"},
+			{"op": "connect", "from": "filter.out", "to": "typeset.json"},
+			{"op": "connect", "from": "typeset.document", "to": "view.document"},
+		},
+	})
+	if err != nil || editRes.IsError {
+		t.Fatalf("edit rig.yaml failed: err=%v res=%+v", err, editRes)
+	}
+
+	extRes, err := client.CallTool(ctx, "component", map[string]any{
+		"action":         "extract",
+		"target":         "rig.yaml",
+		"nodes":          []string{"filter", "typeset"},
+		"component_name": "hn-curate",
+		"instance_id":    "curate",
+		"expose_params":  []string{"filter.keyword"},
+	})
+	if err != nil || extRes.IsError {
+		t.Fatalf("component extract failed: err=%v res=%+v", err, extRes)
+	}
+	savedCompPath := filepath.Join(wsDir, "lib", "hn-curate.yaml")
+	if _, statErr := os.Stat(savedCompPath); statErr != nil {
+		t.Fatalf("expected persisted component at %s: %v", savedCompPath, statErr)
+	}
+	_ = client.Close()
+	<-done
+
+	// 2. Start a brand-new MCP server against wsDir (auto-loading <wsDir>/lib/hn-curate.yaml) and execute rig.yaml!
+	srv2, err := mcp.NewServer(mcp.Config{
+		Version:       "test",
+		WorkspaceRoot: wsDir,
+		Policy: nebula.Policy{
+			Grants:        []nodegraph.Capability{nodegraph.MustParseCapability("net:hacker-news.firebaseio.com")},
+			HTTPTransport: hermeticTransport(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	c2sR2, c2sW2 := io.Pipe()
+	s2cR2, s2cW2 := io.Pipe()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- srv2.ServeStdio(ctx, c2sR2, s2cW2)
+		_ = s2cW2.Close()
+	}()
+	client2 := ngmcp.NewClient(s2cR2, c2sW2)
+	defer func() {
+		_ = client2.Close()
+		<-done2
+	}()
+	if _, err := client2.Initialize(ctx, ngmcp.ImplementationInfo{Name: "m14-test-2", Version: "1.0"}); err != nil {
+		t.Fatalf("Initialize 2: %v", err)
+	}
+
+	runRes, err := client2.CallTool(ctx, "run", map[string]any{
+		"target":     "rig.yaml",
+		"timeout_ms": 2000,
+	})
+	if err != nil || runRes.IsError {
+		t.Fatalf("run rig.yaml with persisted component failed: err=%v res=%+v", err, runRes)
+	}
+	if !strings.Contains(runRes.Content[0].Text, "NimbleTerminal MCP Live Patching") {
+		t.Fatalf("expected curated story in log output, got: %s", runRes.Content[0].Text)
 	}
 }

@@ -56,6 +56,23 @@ func (e *Engine) Spec() *nodegraph.Spec {
 	return cp
 }
 
+// FlatSpec returns a defensive canonical clone of the flattened concrete graph
+// Spec currently executing on the Engine.
+func (e *Engine) FlatSpec() *nodegraph.Spec {
+	e.stateMu.RLock()
+	cp := e.flatSpec.Clone()
+	e.stateMu.RUnlock()
+	return cp
+}
+
+// FlattenReport returns the current subgraph expansion report for the active Spec.
+func (e *Engine) FlattenReport() *nodegraph.FlattenReport {
+	e.stateMu.RLock()
+	r := e.flatReport
+	e.stateMu.RUnlock()
+	return r
+}
+
 // Reload transactionally validates next against the Engine's Catalog, BackendProfile,
 // and fail-closed Policy, instantiates only added or runtime-modified nodes, and
 // rewires the live running graph on the coordinator goroutine without restarting
@@ -132,7 +149,14 @@ func (e *Engine) applyReload(
 	}
 
 	nextCanon := next.Canonicalize()
-	report, err := nodegraph.Validate(nextCanon, e.cat.Registry(), nodegraph.ValidateOptions{
+	baseReg := e.cat.BaseRegistry()
+	nextFlat, nextFlatReport, err := nodegraph.Flatten(nextCanon, baseReg, e.cat.Library(), nodegraph.FlattenOptions{
+		Backend: e.backend,
+	})
+	if err != nil {
+		return ReloadReport{}, err
+	}
+	report, err := nodegraph.Validate(nextFlat, baseReg, nodegraph.ValidateOptions{
 		Backend: e.backend,
 	})
 	if err != nil {
@@ -141,15 +165,22 @@ func (e *Engine) applyReload(
 	if err := VerifySpecCapabilities(nextCanon, e.opts.Policy); err != nil {
 		return ReloadReport{}, err
 	}
+	if err := VerifySpecCapabilities(nextFlat, e.opts.Policy); err != nil {
+		return ReloadReport{}, err
+	}
 
 	// Drain any emissions queued before this reload under the existing topology.
 	e.drainPendingAsync(runCtx)
 
 	diff := nodegraph.Diff(e.spec, nextCanon)
-	if !diff.HasRuntimeChanges() {
-		kept := nextCanon.SortedNodeIDs()
+	flatDiff := nodegraph.Diff(e.flatSpec, nextFlat)
+	if !diff.HasRuntimeChanges() && !flatDiff.HasRuntimeChanges() {
+		kept := nextFlat.SortedNodeIDs()
 		e.stateMu.Lock()
 		e.spec = nextCanon
+		e.flatSpec = nextFlat
+		e.flatReport = nextFlatReport
+		e.subgraphTapAliases = buildSubgraphTapAliases(nextCanon, nextFlatReport)
 		e.report = report
 		e.stateMu.Unlock()
 		e.reloadsCount.Add(1)
@@ -160,27 +191,27 @@ func (e *Engine) applyReload(
 		}, nil
 	}
 
-	addedSet := make(map[string]bool, len(diff.AddedNodes))
-	for _, id := range diff.AddedNodes {
+	addedSet := make(map[string]bool, len(flatDiff.AddedNodes))
+	for _, id := range flatDiff.AddedNodes {
 		addedSet[id] = true
 	}
 
 	restartedSet := make(map[string]bool)
 	var restartedList []string
-	for _, mc := range diff.ModifiedNodes {
+	for _, mc := range flatDiff.ModifiedNodes {
 		if mc.RuntimeChanged() {
 			restartedSet[mc.ID] = true
 			restartedList = append(restartedList, mc.ID)
 		}
 	}
 
-	removedSet := make(map[string]bool, len(diff.RemovedNodes))
-	for _, id := range diff.RemovedNodes {
+	removedSet := make(map[string]bool, len(flatDiff.RemovedNodes))
+	for _, id := range flatDiff.RemovedNodes {
 		removedSet[id] = true
 	}
 
 	var keptList []string
-	for _, id := range nextCanon.SortedNodeIDs() {
+	for _, id := range nextFlat.SortedNodeIDs() {
 		if !addedSet[id] && !restartedSet[id] {
 			keptList = append(keptList, id)
 		}
@@ -200,7 +231,7 @@ func (e *Engine) applyReload(
 		if !addedSet[id] && !restartedSet[id] {
 			continue
 		}
-		nr, cErr := e.constructNodeRuntime(id, nextCanon.Nodes[id])
+		nr, cErr := e.constructNodeRuntime(id, nextFlat.Nodes[id])
 		if cErr != nil {
 			cleanupFresh()
 			return ReloadReport{}, cErr
@@ -210,7 +241,7 @@ func (e *Engine) applyReload(
 	}
 
 	// Build replacement node map preserving surviving *nodeRuntime pointers.
-	nextNodes := make(map[string]*nodeRuntime, len(nextCanon.Nodes))
+	nextNodes := make(map[string]*nodeRuntime, len(nextFlat.Nodes))
 	for _, id := range keptList {
 		nextNodes[id] = e.nodes[id]
 	}
@@ -298,6 +329,9 @@ func (e *Engine) applyReload(
 	// Atomically swap live graph structures.
 	e.stateMu.Lock()
 	e.spec = nextCanon
+	e.flatSpec = nextFlat
+	e.flatReport = nextFlatReport
+	e.subgraphTapAliases = buildSubgraphTapAliases(nextCanon, nextFlatReport)
 	e.report = report
 	e.nodes = nextNodes
 	e.stateMu.Unlock()
@@ -322,8 +356,8 @@ func (e *Engine) applyReload(
 		Diff:           diff,
 		RuntimeChanged: true,
 		KeptNodes:      keptList,
-		AddedNodes:     append([]string(nil), diff.AddedNodes...),
+		AddedNodes:     append([]string(nil), flatDiff.AddedNodes...),
 		RestartedNodes: restartedList,
-		RemovedNodes:   append([]string(nil), diff.RemovedNodes...),
+		RemovedNodes:   append([]string(nil), flatDiff.RemovedNodes...),
 	}, nil
 }

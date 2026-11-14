@@ -1,0 +1,104 @@
+version: 1
+name: table-rollup-chart
+component_version: 1
+description: "Normalizes tabular/JSON/CSV input, computes grouped summary metrics, and renders an ntcharts chart."
+nodes:
+  normalize:
+    type: transform/table@1
+    ui:
+      x: 80
+      y: 120
+      label: "Normalize Table"
+  rollup:
+    type: transform/aggregate@1
+    ui:
+      x: 400
+      y: 120
+      label: "Aggregate Rollup"
+  chart:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      mode: raster
+    ui:
+      x: 720
+      y: 120
+      label: "NTCharts Plot"
+edges:
+  - from: normalize.table
+    to: rollup.table
+  - from: rollup.table
+    to: chart.data
+    kind: frame
+inlets:
+  - name: in
+    type: any
+    target: normalize.in
+    required: true
+    description: "CSV/TSV bytes/string, JSON array/envelope, scalar number, or table."
+  - name: title
+    type: string
+    target: chart.title
+    description: "Dynamic chart title override."
+  - name: columns
+    type: number
+    target: chart.columns
+    description: "Terminal cell width override 20..300."
+  - name: rows
+    type: number
+    target: chart.rows
+    description: "Terminal cell height override 6..120."
+outlets:
+  - name: table
+    type: table
+    target: rollup.table
+    description: "Aggregated summary table."
+  - name: json
+    type: json
+    target: rollup.json
+    description: "Deterministic JSON array of aggregated rows."
+  - name: frame
+    type: frame<rgba8>
+    target: chart.frame
+    description: "Rendered RGBA8 chart frame when mode is raster."
+  - name: rendered
+    type: event
+    target: chart.rendered
+    description: "Fires after each completed chart frame render."
+params:
+  - name: format
+    type: string
+    target: normalize.format
+    description: "Input parse format (auto, csv, tsv, json)."
+  - name: field
+    type: string
+    target: normalize.field
+    description: "Optional JSON envelope array key."
+  - name: group_by
+    type: string
+    target: rollup.group_by
+    description: "Column name to group rows by."
+  - name: value
+    type: string
+    target: rollup.value
+    description: "Numeric column to aggregate (for sum, mean, min, max)."
+  - name: op
+    type: string
+    target: rollup.op
+    description: "Aggregation reducer (count, sum, mean, min, max)."
+  - name: limit
+    type: int
+    target: rollup.limit
+    description: "Maximum aggregated groups to emit."
+  - name: chart
+    type: string
+    target: chart.chart
+    description: "Chart family (bar, line, timeseries, ohlc, heatmap, scatter, sparkline, streamline)."
+  - name: mode
+    type: string
+    target: chart.mode
+    description: "Surface output backend (tty, raster, discard)."
+  - name: title
+    type: string
+    target: chart.title
+    description: "Chart title rendered above the plot."

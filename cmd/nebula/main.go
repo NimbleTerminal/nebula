@@ -96,6 +96,7 @@ func runCatalog(args []string, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("catalog", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "Emit catalog as JSON")
+	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -104,9 +105,13 @@ func runCatalog(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cat := nodes.DefaultCatalog()
+	cat, err := loadCatalogWithLibs(*libFlags)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula catalog: %v\n", err)
+		return 1
+	}
 	if *asJSON {
-		data, err := cat.Registry().CatalogJSON()
+		data, err := cat.SharedRegistry().CatalogJSON()
 		if err != nil {
 			fmt.Fprintf(stderr, "nebula catalog: %v\n", err)
 			return 1
@@ -141,16 +146,45 @@ func runCatalog(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func loadCatalogWithLibs(libDirs []string) (*nebula.Catalog, error) {
+	cat := nodes.DefaultCatalog()
+	for _, dir := range libDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if _, err := nodes.LoadLibraryDir(cat, dir); err != nil {
+			return nil, err
+		}
+	}
+	return cat, nil
+}
+
+func firstNonEmptyDir(libDirs []string) string {
+	for _, dir := range libDirs {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			return filepath.Clean(trimmed)
+		}
+	}
+	return ""
+}
+
 func runValidate(args []string, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("validate", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "Emit validation report as JSON")
+	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "nebula validate: expected <spec-file>")
 		return 2
+	}
+
+	cat, err := loadCatalogWithLibs(*libFlags)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
+		return 1
 	}
 
 	raw, err := os.ReadFile(filepath.Clean(fs.Arg(0)))
@@ -163,11 +197,16 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
 		return 1
 	}
-	cat := nodes.DefaultCatalog()
-	report, err := nodegraph.Validate(spec, cat.Registry(), nodegraph.ValidateOptions{
+	report, err := nodegraph.Validate(spec, cat.SharedRegistry(), nodegraph.ValidateOptions{
 		Backend: nebula.BackendProfile(),
 	})
 	if err != nil {
+		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
+		return 1
+	}
+	if _, _, err := nodegraph.Flatten(spec, cat.SharedRegistry(), cat.Library(), nodegraph.FlattenOptions{
+		Backend: nebula.BackendProfile(),
+	}); err != nil {
 		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
 		return 1
 	}
@@ -187,6 +226,7 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses")
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
 	duration := fs.Duration("duration", 0, "Optional maximum run duration (e.g. 2s)")
@@ -240,6 +280,12 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return 1
 	}
 
+	cat, err := loadCatalogWithLibs(*libFlags)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula run: %v\n", err)
+		return 1
+	}
+
 	policy := nebula.Policy{
 		Grants:          grants,
 		AllowPrivateNet: *allowPrivateNet,
@@ -252,7 +298,7 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			spec,
 			specPath,
 			raw,
-			nodes.DefaultCatalog(),
+			cat,
 			policy,
 			clk,
 			*duration,
@@ -271,7 +317,7 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		fmt.Fprintf(stderr, format, a...)
 	}
 
-	eng, err := nebula.NewEngine(spec, nodes.DefaultCatalog(), nebula.EngineOptions{
+	eng, err := nebula.NewEngine(spec, cat, nebula.EngineOptions{
 		Policy:               policy,
 		Clock:                clk,
 		Output:               stdout,
@@ -336,6 +382,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	fs := pflag.NewFlagSet("edit", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses")
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
 	modeStr := fs.String("mode", "vector", "Canvas render mode: vector (Kitty/half-block) or grid (GraphemeGrid)")
@@ -439,6 +486,13 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 	}
 
+	cat, err := loadCatalogWithLibs(*libFlags)
+	if err != nil {
+		fmt.Fprintf(stderr, "nebula edit: %v\n", err)
+		return 1
+	}
+	persistLibDir := firstNonEmptyDir(*libFlags)
+
 	var (
 		perfFile *os.File
 		perfMu   sync.Mutex
@@ -460,9 +514,10 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 
 	st, err := studio.New(ctx, studio.Config{
-		InitialSpec: spec,
-		SpecPath:    specPath,
-		Catalog:     nodes.DefaultCatalog(),
+		InitialSpec:       spec,
+		SpecPath:          specPath,
+		Catalog:           cat,
+		PersistLibraryDir: persistLibDir,
 		Policy: nebula.Policy{
 			Grants:          grants,
 			AllowPrivateNet: *allowPrivateNet,
@@ -502,8 +557,9 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		mcpBridge = studio.NewRemoteBridge(st)
 		mcpBridge.BindProgram(prog.Send)
 		mcpSrv, mErr := mcp.NewServer(mcp.Config{
-			Version: version,
-			Catalog: nodes.DefaultCatalog(),
+			Version:           version,
+			Catalog:           cat,
+			PersistLibraryDir: persistLibDir,
 			Policy: nebula.Policy{
 				Grants:          grants,
 				AllowPrivateNet: *allowPrivateNet,
@@ -572,6 +628,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	defaultSpec := fs.String("spec", "", "Optional default target spec file path within --root")
 	connectAddr := fs.String("connect", "", "Attach stdio MCP stream to a running Nebula Studio listener (from nebula edit --mcp-listen)")
 	capFlags := fs.StringArray("cap", nil, "Grant host capability for validate/run (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses during run")
 	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
 	maxRunDuration := fs.Duration("max-run-duration", mcp.DefaultRunTimeout, "Maximum execution timeout per MCP run call (max 15s)")
@@ -589,8 +646,8 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}
 
 	if strings.TrimSpace(*connectAddr) != "" {
-		if fs.NArg() > 0 || len(*capFlags) > 0 {
-			fmt.Fprintln(stderr, "nebula mcp: --connect attaches to an existing Studio session (set --cap on nebula edit instead)")
+		if fs.NArg() > 0 || len(*capFlags) > 0 || len(*libFlags) > 0 {
+			fmt.Fprintln(stderr, "nebula mcp: --connect attaches to an existing Studio session (set --cap/--lib on nebula edit instead)")
 			return 2
 		}
 		if err := mcp.ConnectStdio(ctx, *connectAddr, stdin, stdout); err != nil {
@@ -622,6 +679,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	srv, err := mcp.NewServer(mcp.Config{
 		Version:       version,
 		Catalog:       nodes.DefaultCatalog(),
+		LibraryDirs:   *libFlags,
 		WorkspaceRoot: *rootDir,
 		DefaultSpec:   targetSpec,
 		Policy: nebula.Policy{
@@ -792,6 +850,9 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	if d.VersionChanged {
 		fmt.Fprintf(stdout, "~ version: %d -> %d\n", before.Version, after.Version)
 	}
+	if d.ComponentVersionChanged {
+		fmt.Fprintf(stdout, "~ component_version: %d -> %d\n", before.EffectiveComponentVersion(), after.EffectiveComponentVersion())
+	}
 	if d.NameChanged {
 		fmt.Fprintf(stdout, "~ name: %s -> %s\n", before.Name, after.Name)
 	}
@@ -803,6 +864,9 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	}
 	if d.OutletsChanged {
 		fmt.Fprintln(stdout, "~ outlets")
+	}
+	if d.ParamsChanged {
+		fmt.Fprintln(stdout, "~ params")
 	}
 	if d.GroupsChanged {
 		fmt.Fprintln(stdout, "~ groups")

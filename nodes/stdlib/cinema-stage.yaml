@@ -1,0 +1,88 @@
+version: 1
+name: cinema-stage
+component_version: 1
+description: "PTS-driven smoothstep intro curtain reveal and ramped radial swirl GPU shader stage."
+nodes:
+  lfo:
+    type: transform/timeline-lfo@1
+    ui:
+      x: 80
+      y: 220
+      label: "Timeline LFO"
+  swirl:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: swirl
+      strength: 0
+    ui:
+      x: 420
+      y: 80
+      label: "Radial Swirl"
+  curtain:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: wipe_down
+      strength: 0
+    ui:
+      x: 740
+      y: 80
+      label: "Curtain Wipe"
+edges:
+  - from: lfo.swirl_strength
+    to: swirl.strength
+  - from: lfo.swirl_phase
+    to: swirl.phase
+  - from: lfo.curtain
+    to: curtain.strength
+  - from: swirl.texture
+    to: curtain.texture
+inlets:
+  - name: texture
+    type: texture<rgba8>
+    target: swirl.texture
+    required: true
+    description: "Primary GPU-resident RGBA8 stage texture."
+  - name: meta
+    type: json
+    target: lfo.meta
+    description: "Upstream source/video@1 telemetry JSON carrying pts_sec."
+  - name: pts
+    type: number
+    target: lfo.pts
+    description: "Direct playback timestamp in seconds >= 0."
+  - name: swirl_amp
+    type: number
+    target: lfo.swirl_amp
+    description: "Dynamic radial swirl amplitude override 0..2."
+outlets:
+  - name: texture
+    type: texture<rgba8>
+    target: curtain.texture
+    description: "Post-processed GPU-resident RGBA8 stage texture."
+  - name: curtain
+    type: number
+    target: lfo.curtain
+    description: "Smoothstep top-down curtain reveal progress 0..1."
+  - name: swirl_signed
+    type: number
+    target: lfo.swirl_signed
+    description: "Signed instantaneous swirl twist in radians."
+params:
+  - name: curtain_ms
+    type: number
+    target: lfo.curtain_ms
+    description: "Top-down smoothstep curtain reveal duration in milliseconds."
+  - name: swirl_amp
+    type: number
+    target: lfo.swirl_amp
+    description: "Peak radial swirl twist in radians."
+  - name: swirl_hz
+    type: number
+    target: lfo.swirl_hz
+    description: "Swirl oscillation frequency in Hz."
+  - name: swirl_ramp_ms
+    type: number
+    target: lfo.swirl_ramp_ms
+    description: "Post-curtain linear swirl ramp-in window in milliseconds."

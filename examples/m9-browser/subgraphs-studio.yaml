@@ -1,0 +1,113 @@
+version: 1
+name: m14-subgraphs-studio
+description: Composable Rick Astley PTS subtitle & WGSL cinema stage built from reusable graph/cinema-stage@1 and graph/lyric-overlay@1 standard-library components.
+groups:
+  audio_video_sources:
+    label: Media & Subtitle Sources
+    nodes: [clock, srt, video]
+  reusable_components:
+    label: Composable Subgraphs (graph/*)
+    nodes: [cinema, lyrics]
+nodes:
+  cinema:
+    type: graph/cinema-stage@1
+    capabilities: [gpu]
+    params:
+      curtain_ms: 800
+      swirl_amp: 1.8
+      swirl_hz: 0.13528
+      swirl_ramp_ms: 1200
+    ui:
+      x: 620
+      y: 80
+      label: Cinema Stage Component
+  clock:
+    type: source/timer@1
+    params:
+      interval: 42ms
+    ui:
+      x: 40
+      y: 80
+      label: 24Hz Genlock
+  lyrics:
+    type: graph/lyric-overlay@1
+    params:
+      box_height: 8
+      box_width: 56
+      lead_ms: 0
+      loop: true
+      palette: alternate_ntrick
+      preset: cycle_ntrick
+    ui:
+      x: 620
+      y: 340
+      label: Lyric Overlay Component
+  mode_flip:
+    type: transform/toggle@1
+    params:
+      emit_initial: true
+      values:
+        - kitty
+        - glyph
+    ui:
+      x: 940
+      y: 440
+      label: Kitty ⇄ Glyph Cycler
+  srt:
+    type: source/subtitles@1
+    params:
+      format: auto
+      path: synth:chorus
+      sandbox: false
+    ui:
+      x: 320
+      y: 360
+      label: Chorus SRT Track
+  stage_out:
+    type: surface/video@1
+    capabilities: [gpu]
+    params:
+      columns: 56
+      fit: cover
+      hud: false
+      max_rows: 16
+      mode: auto
+      title: Nebula M14 · Composable Subgraph Stage
+    ui:
+      x: 1240
+      y: 180
+      label: Stage Surface
+  video:
+    type: source/video@1
+    params:
+      decoder: auto
+      fps: 0
+      height: 135
+      loop: true
+      source: synth:cyber
+      width: 240
+    ui:
+      x: 320
+      y: 60
+      label: Stage Video Source
+edges:
+  - from: cinema.texture
+    to: stage_out.texture
+  - from: clock.tick
+    to: video.trigger
+  - from: lyrics.cue_enter
+    to: mode_flip.trigger
+  - from: lyrics.overlay
+    to: stage_out.overlay
+  - from: mode_flip.value
+    to: stage_out.mode
+  - from: srt.cues
+    to: lyrics.cues
+  - from: video.frame
+    to: cinema.texture
+  - from: video.meta
+    to: cinema.meta
+  - from: video.meta
+    to: lyrics.meta
+  - from: video.meta
+    to: stage_out.meta

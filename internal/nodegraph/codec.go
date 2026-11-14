@@ -20,21 +20,45 @@ import (
 // Wire structs keep explicit required/presence tracking so YAML and JSON share
 // identical strict decoding semantics.
 type rawSpec struct {
-	Version     *int                    `json:"version" yaml:"version"`
-	Name        string                  `json:"name" yaml:"name"`
-	Description string                  `json:"description,omitempty" yaml:"description,omitempty"`
-	Inlets      []rawExposedPort        `json:"inlets,omitempty" yaml:"inlets,omitempty"`
-	Outlets     []rawExposedPort        `json:"outlets,omitempty" yaml:"outlets,omitempty"`
-	Groups      map[string]rawGroupSpec `json:"groups,omitempty" yaml:"groups,omitempty"`
-	Nodes       map[string]rawNodeSpec  `json:"nodes" yaml:"nodes"`
-	Edges       []rawEdgeSpec           `json:"edges" yaml:"edges"`
+	Version          *int                    `json:"version" yaml:"version"`
+	Name             string                  `json:"name" yaml:"name"`
+	ComponentVersion *int                    `json:"component_version,omitempty" yaml:"component_version,omitempty"`
+	Description      string                  `json:"description,omitempty" yaml:"description,omitempty"`
+	Inlets           []rawExposedInlet       `json:"inlets,omitempty" yaml:"inlets,omitempty"`
+	Outlets          []rawExposedOutlet      `json:"outlets,omitempty" yaml:"outlets,omitempty"`
+	Params           []rawExposedParam       `json:"params,omitempty" yaml:"params,omitempty"`
+	Groups           map[string]rawGroupSpec `json:"groups,omitempty" yaml:"groups,omitempty"`
+	Nodes            map[string]rawNodeSpec  `json:"nodes" yaml:"nodes"`
+	Edges            []rawEdgeSpec           `json:"edges" yaml:"edges"`
 }
 
-type rawExposedPort struct {
+type rawExposedInlet struct {
+	Name        string    `json:"name" yaml:"name"`
+	Type        string    `json:"type" yaml:"type"`
+	Target      *string   `json:"target,omitempty" yaml:"target,omitempty"`
+	Targets     *[]string `json:"targets,omitempty" yaml:"targets,omitempty"`
+	Required    bool      `json:"required,omitempty" yaml:"required,omitempty"`
+	Description string    `json:"description,omitempty" yaml:"description,omitempty"`
+}
+
+type rawExposedOutlet struct {
 	Name        string `json:"name" yaml:"name"`
 	Type        string `json:"type" yaml:"type"`
 	Target      string `json:"target" yaml:"target"`
 	Description string `json:"description,omitempty" yaml:"description,omitempty"`
+}
+
+type rawExposedParam struct {
+	Name        string    `json:"name" yaml:"name"`
+	Type        string    `json:"type" yaml:"type"`
+	Target      *string   `json:"target,omitempty" yaml:"target,omitempty"`
+	Targets     *[]string `json:"targets,omitempty" yaml:"targets,omitempty"`
+	Required    bool      `json:"required,omitempty" yaml:"required,omitempty"`
+	Default     any       `json:"default,omitempty" yaml:"default,omitempty"`
+	Min         *float64  `json:"min,omitempty" yaml:"min,omitempty"`
+	Max         *float64  `json:"max,omitempty" yaml:"max,omitempty"`
+	Enum        []string  `json:"enum,omitempty" yaml:"enum,omitempty"`
+	Description string    `json:"description,omitempty" yaml:"description,omitempty"`
 }
 
 type rawGroupSpec struct {
@@ -257,7 +281,7 @@ func ParseJSONWithLimits(data []byte, limits ParseLimits) (*Spec, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: unexpected trailing JSON data", ErrInvalidSpec)
 	}
-	if err := convertJSONNumbers(raw.Nodes); err != nil {
+	if err := convertJSONNumbers(&raw); err != nil {
 		return nil, err
 	}
 	return convertRawSpec(&raw, lim)
@@ -316,8 +340,8 @@ func scanJSONValue(dec *json.Decoder, depth, maxDepth int) error {
 	return nil
 }
 
-func convertJSONNumbers(nodes map[string]rawNodeSpec) error {
-	for id, n := range nodes {
+func convertJSONNumbers(raw *rawSpec) error {
+	for id, n := range raw.Nodes {
 		if len(n.Params) == 0 {
 			continue
 		}
@@ -326,7 +350,17 @@ func convertJSONNumbers(nodes map[string]rawNodeSpec) error {
 			return fmt.Errorf("node %q: %w", id, err)
 		}
 		n.Params = converted
-		nodes[id] = n
+		raw.Nodes[id] = n
+	}
+	for i := range raw.Params {
+		if raw.Params[i].Default == nil {
+			continue
+		}
+		cv, err := convertJSONNumberValue(raw.Params[i].Default)
+		if err != nil {
+			return fmt.Errorf("exposed param %q default: %w", raw.Params[i].Name, err)
+		}
+		raw.Params[i].Default = cv
 	}
 	return nil
 }
@@ -395,6 +429,9 @@ func convertRawSpec(raw *rawSpec, lim ParseLimits) (*Spec, error) {
 	if !IsValidID(raw.Name) {
 		return nil, fmt.Errorf("%w: invalid spec name %q", ErrInvalidID, raw.Name)
 	}
+	if raw.ComponentVersion != nil && *raw.ComponentVersion < 1 {
+		return nil, fmt.Errorf("%w: component_version must be >= 1, got %d", ErrInvalidSpec, *raw.ComponentVersion)
+	}
 	if len(raw.Nodes) > lim.MaxNodes {
 		return nil, fmt.Errorf("%w: %d nodes > %d max", ErrInvalidSpec, len(raw.Nodes), lim.MaxNodes)
 	}
@@ -412,18 +449,27 @@ func convertRawSpec(raw *rawSpec, lim ParseLimits) (*Spec, error) {
 		Nodes:       make(map[string]NodeSpec, len(raw.Nodes)),
 		Edges:       make([]EdgeSpec, 0, len(raw.Edges)),
 	}
+	if raw.ComponentVersion != nil {
+		spec.ComponentVersion = *raw.ComponentVersion
+	}
 
-	inlets, err := convertExposedPorts("inlet", raw.Inlets)
+	inlets, err := convertExposedInlets(raw.Inlets)
 	if err != nil {
 		return nil, err
 	}
 	spec.Inlets = inlets
 
-	outlets, err := convertExposedPorts("outlet", raw.Outlets)
+	outlets, err := convertExposedOutlets(raw.Outlets)
 	if err != nil {
 		return nil, err
 	}
 	spec.Outlets = outlets
+
+	params, err := convertExposedParams(raw.Params, lim.MaxDepth)
+	if err != nil {
+		return nil, err
+	}
+	spec.Params = params
 
 	if len(raw.Groups) > 0 {
 		spec.Groups = make(map[string]GroupSpec, len(raw.Groups))
@@ -539,7 +585,42 @@ func convertRawSpec(raw *rawSpec, lim ParseLimits) (*Spec, error) {
 	return spec, nil
 }
 
-func convertExposedPorts(label string, raw []rawExposedPort) ([]ExposedPortSpec, error) {
+func parseOneOfTargets(label, name string, target *string, targets *[]string) (PortRef, []PortRef, error) {
+	if target != nil && targets != nil {
+		return PortRef{}, nil, fmt.Errorf("%w: exposed %s %q must specify either target or targets, not both", ErrInvalidSpec, label, name)
+	}
+	if target == nil && targets == nil {
+		return PortRef{}, nil, fmt.Errorf("%w: exposed %s %q must specify target or targets", ErrInvalidSpec, label, name)
+	}
+	if target != nil {
+		ref, err := ParsePortRef(*target)
+		if err != nil {
+			return PortRef{}, nil, fmt.Errorf("exposed %s %q: %w", label, name, err)
+		}
+		return ref, nil, nil
+	}
+	rawList := *targets
+	if len(rawList) == 0 {
+		return PortRef{}, nil, fmt.Errorf("%w: exposed %s %q targets must be non-empty", ErrInvalidSpec, label, name)
+	}
+	parsed := make([]PortRef, 0, len(rawList))
+	seen := make(map[PortRef]struct{}, len(rawList))
+	for j, ts := range rawList {
+		ref, err := ParsePortRef(ts)
+		if err != nil {
+			return PortRef{}, nil, fmt.Errorf("exposed %s %q targets[%d]: %w", label, name, j, err)
+		}
+		if _, dup := seen[ref]; dup {
+			return PortRef{}, nil, fmt.Errorf("%w: exposed %s %q has duplicate target %q", ErrInvalidSpec, label, name, ref)
+		}
+		seen[ref] = struct{}{}
+		parsed = append(parsed, ref)
+	}
+	single, multi := canonicalizeTargets(PortRef{}, parsed)
+	return single, multi, nil
+}
+
+func convertExposedInlets(raw []rawExposedInlet) ([]ExposedPortSpec, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -547,24 +628,126 @@ func convertExposedPorts(label string, raw []rawExposedPort) ([]ExposedPortSpec,
 	out := make([]ExposedPortSpec, 0, len(raw))
 	for i, rp := range raw {
 		if !IsValidID(rp.Name) {
-			return nil, fmt.Errorf("exposed %s[%d]: %w %q", label, i, ErrInvalidID, rp.Name)
+			return nil, fmt.Errorf("exposed inlet[%d]: %w %q", i, ErrInvalidID, rp.Name)
 		}
 		if _, dup := seen[rp.Name]; dup {
-			return nil, fmt.Errorf("%w: duplicate exposed %s %q", ErrInvalidSpec, label, rp.Name)
+			return nil, fmt.Errorf("%w: duplicate exposed inlet %q", ErrInvalidSpec, rp.Name)
 		}
 		seen[rp.Name] = struct{}{}
 		dt, err := ParseDataType(rp.Type)
 		if err != nil {
-			return nil, fmt.Errorf("exposed %s %q: %w", label, rp.Name, err)
+			return nil, fmt.Errorf("exposed inlet %q: %w", rp.Name, err)
+		}
+		single, multi, err := parseOneOfTargets("inlet", rp.Name, rp.Target, rp.Targets)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ExposedPortSpec{
+			Name:        rp.Name,
+			Type:        dt,
+			Target:      single,
+			Targets:     multi,
+			Required:    rp.Required,
+			Description: rp.Description,
+		})
+	}
+	return out, nil
+}
+
+func convertExposedOutlets(raw []rawExposedOutlet) ([]ExposedPortSpec, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]ExposedPortSpec, 0, len(raw))
+	for i, rp := range raw {
+		if !IsValidID(rp.Name) {
+			return nil, fmt.Errorf("exposed outlet[%d]: %w %q", i, ErrInvalidID, rp.Name)
+		}
+		if _, dup := seen[rp.Name]; dup {
+			return nil, fmt.Errorf("%w: duplicate exposed outlet %q", ErrInvalidSpec, rp.Name)
+		}
+		seen[rp.Name] = struct{}{}
+		dt, err := ParseDataType(rp.Type)
+		if err != nil {
+			return nil, fmt.Errorf("exposed outlet %q: %w", rp.Name, err)
 		}
 		target, err := ParsePortRef(rp.Target)
 		if err != nil {
-			return nil, fmt.Errorf("exposed %s %q: %w", label, rp.Name, err)
+			return nil, fmt.Errorf("exposed outlet %q: %w", rp.Name, err)
 		}
 		out = append(out, ExposedPortSpec{
 			Name:        rp.Name,
 			Type:        dt,
 			Target:      target,
+			Description: rp.Description,
+		})
+	}
+	return out, nil
+}
+
+func convertExposedParams(raw []rawExposedParam, maxDepth int) ([]ExposedParamSpec, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]ExposedParamSpec, 0, len(raw))
+	for i, rp := range raw {
+		if !IsValidID(rp.Name) {
+			return nil, fmt.Errorf("exposed param[%d]: %w %q", i, ErrInvalidID, rp.Name)
+		}
+		if _, dup := seen[rp.Name]; dup {
+			return nil, fmt.Errorf("%w: duplicate exposed param %q", ErrInvalidSpec, rp.Name)
+		}
+		seen[rp.Name] = struct{}{}
+		pt := ParamType(rp.Type)
+		if !pt.Valid() {
+			return nil, fmt.Errorf("%w: exposed param %q has invalid type %q", ErrInvalidSpec, rp.Name, rp.Type)
+		}
+		single, multi, err := parseOneOfTargets("param", rp.Name, rp.Target, rp.Targets)
+		if err != nil {
+			return nil, err
+		}
+		var normDefault any
+		if rp.Default != nil {
+			nv, err := normalizeParamValue(rp.Default, 0, maxDepth)
+			if err != nil {
+				return nil, fmt.Errorf("exposed param %q default: %w", rp.Name, err)
+			}
+			normDefault = nv
+		}
+		var minPtr, maxPtr *float64
+		if rp.Min != nil {
+			if math.IsNaN(*rp.Min) || math.IsInf(*rp.Min, 0) {
+				return nil, fmt.Errorf("%w: exposed param %q has non-finite min", ErrInvalidSpec, rp.Name)
+			}
+			v := *rp.Min
+			minPtr = &v
+		}
+		if rp.Max != nil {
+			if math.IsNaN(*rp.Max) || math.IsInf(*rp.Max, 0) {
+				return nil, fmt.Errorf("%w: exposed param %q has non-finite max", ErrInvalidSpec, rp.Name)
+			}
+			v := *rp.Max
+			maxPtr = &v
+		}
+		if minPtr != nil && maxPtr != nil && *minPtr > *maxPtr {
+			return nil, fmt.Errorf("%w: exposed param %q min %v > max %v", ErrInvalidSpec, rp.Name, *minPtr, *maxPtr)
+		}
+		var enumCopy []string
+		if len(rp.Enum) > 0 {
+			enumCopy = append([]string(nil), rp.Enum...)
+		}
+		out = append(out, ExposedParamSpec{
+			Name:        rp.Name,
+			Type:        pt,
+			Target:      single,
+			Targets:     multi,
+			Required:    rp.Required,
+			Default:     normDefault,
+			Min:         minPtr,
+			Max:         maxPtr,
+			Enum:        enumCopy,
 			Description: rp.Description,
 		})
 	}
@@ -586,6 +769,9 @@ func MarshalYAML(s *Spec) ([]byte, error) {
 	root := &yaml.Node{Kind: yaml.MappingNode}
 	appendYAMLKV(root, "version", yamlInt(canon.Version))
 	appendYAMLKV(root, "name", yamlScalarString(canon.Name))
+	if canon.ComponentVersion > 0 {
+		appendYAMLKV(root, "component_version", yamlInt(canon.ComponentVersion))
+	}
 	if canon.Description != "" {
 		appendYAMLKV(root, "description", yamlScalarString(canon.Description))
 	}
@@ -594,6 +780,13 @@ func MarshalYAML(s *Spec) ([]byte, error) {
 	}
 	if len(canon.Outlets) > 0 {
 		appendYAMLKV(root, "outlets", encodeExposedPortsYAML(canon.Outlets))
+	}
+	if len(canon.Params) > 0 {
+		paramsNode, err := encodeExposedParamsYAML(canon.Params)
+		if err != nil {
+			return nil, err
+		}
+		appendYAMLKV(root, "params", paramsNode)
 	}
 	if len(canon.Groups) > 0 {
 		groupsMap := &yaml.Node{Kind: yaml.MappingNode}
@@ -643,6 +836,9 @@ func preflightEncode(s *Spec) error {
 	}
 	if !IsValidID(s.Name) {
 		return fmt.Errorf("%w: invalid spec name %q", ErrInvalidID, s.Name)
+	}
+	if s.ComponentVersion < 0 {
+		return fmt.Errorf("%w: invalid negative component_version %d", ErrInvalidSpec, s.ComponentVersion)
 	}
 	for _, id := range s.SortedNodeIDs() {
 		if !IsValidID(id) {
@@ -696,14 +892,66 @@ func preflightEncode(s *Spec) error {
 			}
 		}
 	}
+	seenIn := make(map[string]struct{}, len(s.Inlets))
 	for _, p := range s.Inlets {
-		if !IsValidID(p.Name) || !p.Type.Valid() || !p.Target.Valid() {
+		if !IsValidID(p.Name) || !p.Type.Valid() {
 			return fmt.Errorf("%w: invalid exposed inlet %q", ErrInvalidSpec, p.Name)
 		}
+		if _, dup := seenIn[p.Name]; dup {
+			return fmt.Errorf("%w: duplicate exposed inlet %q", ErrInvalidSpec, p.Name)
+		}
+		seenIn[p.Name] = struct{}{}
+		targets := p.ResolvedTargets()
+		if len(targets) == 0 {
+			return fmt.Errorf("%w: exposed inlet %q has no target", ErrInvalidSpec, p.Name)
+		}
+		for _, ref := range targets {
+			if !ref.Valid() {
+				return fmt.Errorf("%w: exposed inlet %q has invalid target %q", ErrInvalidSpec, p.Name, ref)
+			}
+		}
 	}
+	seenOut := make(map[string]struct{}, len(s.Outlets))
 	for _, p := range s.Outlets {
-		if !IsValidID(p.Name) || !p.Type.Valid() || !p.Target.Valid() {
+		if !IsValidID(p.Name) || !p.Type.Valid() || len(p.Targets) > 0 || !p.Target.Valid() {
 			return fmt.Errorf("%w: invalid exposed outlet %q", ErrInvalidSpec, p.Name)
+		}
+		if _, dup := seenOut[p.Name]; dup {
+			return fmt.Errorf("%w: duplicate exposed outlet %q", ErrInvalidSpec, p.Name)
+		}
+		seenOut[p.Name] = struct{}{}
+	}
+	seenParam := make(map[string]struct{}, len(s.Params))
+	for _, p := range s.Params {
+		if !IsValidID(p.Name) || !p.Type.Valid() {
+			return fmt.Errorf("%w: invalid exposed param %q", ErrInvalidSpec, p.Name)
+		}
+		if _, dup := seenParam[p.Name]; dup {
+			return fmt.Errorf("%w: duplicate exposed param %q", ErrInvalidSpec, p.Name)
+		}
+		seenParam[p.Name] = struct{}{}
+		targets := p.ResolvedTargets()
+		if len(targets) == 0 {
+			return fmt.Errorf("%w: exposed param %q has no target", ErrInvalidSpec, p.Name)
+		}
+		for _, ref := range targets {
+			if !ref.Valid() {
+				return fmt.Errorf("%w: exposed param %q has invalid target %q", ErrInvalidSpec, p.Name, ref)
+			}
+		}
+		if p.Default != nil {
+			if _, err := normalizeParamValue(p.Default, 0, DefaultMaxDepth); err != nil {
+				return fmt.Errorf("exposed param %q default: %w", p.Name, err)
+			}
+		}
+		if p.Min != nil && (math.IsNaN(*p.Min) || math.IsInf(*p.Min, 0)) {
+			return fmt.Errorf("%w: exposed param %q non-finite min", ErrInvalidSpec, p.Name)
+		}
+		if p.Max != nil && (math.IsNaN(*p.Max) || math.IsInf(*p.Max, 0)) {
+			return fmt.Errorf("%w: exposed param %q non-finite max", ErrInvalidSpec, p.Name)
+		}
+		if p.Min != nil && p.Max != nil && *p.Min > *p.Max {
+			return fmt.Errorf("%w: exposed param %q min > max", ErrInvalidSpec, p.Name)
 		}
 	}
 	return nil
@@ -738,13 +986,70 @@ func encodeExposedPortsYAML(ports []ExposedPortSpec) *yaml.Node {
 		m := &yaml.Node{Kind: yaml.MappingNode}
 		appendYAMLKV(m, "name", yamlScalarString(p.Name))
 		appendYAMLKV(m, "type", yamlScalarString(p.Type.String()))
-		appendYAMLKV(m, "target", yamlScalarString(p.Target.String()))
+		if len(p.Targets) > 0 {
+			ts := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+			for _, ref := range p.Targets {
+				ts.Content = append(ts.Content, yamlScalarString(ref.String()))
+			}
+			appendYAMLKV(m, "targets", ts)
+		} else {
+			appendYAMLKV(m, "target", yamlScalarString(p.Target.String()))
+		}
+		if p.Required {
+			appendYAMLKV(m, "required", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+		}
 		if p.Description != "" {
 			appendYAMLKV(m, "description", yamlScalarString(p.Description))
 		}
 		seq.Content = append(seq.Content, m)
 	}
 	return seq
+}
+
+func encodeExposedParamsYAML(params []ExposedParamSpec) (*yaml.Node, error) {
+	seq := &yaml.Node{Kind: yaml.SequenceNode}
+	for _, p := range params {
+		m := &yaml.Node{Kind: yaml.MappingNode}
+		appendYAMLKV(m, "name", yamlScalarString(p.Name))
+		appendYAMLKV(m, "type", yamlScalarString(string(p.Type)))
+		if len(p.Targets) > 0 {
+			ts := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+			for _, ref := range p.Targets {
+				ts.Content = append(ts.Content, yamlScalarString(ref.String()))
+			}
+			appendYAMLKV(m, "targets", ts)
+		} else {
+			appendYAMLKV(m, "target", yamlScalarString(p.Target.String()))
+		}
+		if p.Required {
+			appendYAMLKV(m, "required", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+		}
+		if p.Default != nil {
+			dv, err := encodeParamValueYAML(p.Default)
+			if err != nil {
+				return nil, fmt.Errorf("exposed param %q default: %w", p.Name, err)
+			}
+			appendYAMLKV(m, "default", dv)
+		}
+		if p.Min != nil {
+			appendYAMLKV(m, "min", yamlFloat64(*p.Min))
+		}
+		if p.Max != nil {
+			appendYAMLKV(m, "max", yamlFloat64(*p.Max))
+		}
+		if len(p.Enum) > 0 {
+			es := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+			for _, item := range p.Enum {
+				es.Content = append(es.Content, yamlScalarString(item))
+			}
+			appendYAMLKV(m, "enum", es)
+		}
+		if p.Description != "" {
+			appendYAMLKV(m, "description", yamlScalarString(p.Description))
+		}
+		seq.Content = append(seq.Content, m)
+	}
+	return seq, nil
 }
 
 func encodeGroupYAML(g GroupSpec) *yaml.Node {
@@ -924,6 +1229,11 @@ func MarshalJSON(s *Spec) ([]byte, error) {
 		if len(n.Params) > 0 {
 			n.Params = wrapParamsForJSON(n.Params)
 			canon.Nodes[id] = n
+		}
+	}
+	for i := range canon.Params {
+		if canon.Params[i].Default != nil {
+			canon.Params[i].Default = wrapValueForJSON(canon.Params[i].Default)
 		}
 	}
 	var buf bytes.Buffer

@@ -1215,3 +1215,187 @@ edges:
 		t.Fatal("regression: clicking startCol of Save* pill after ⚡Bang failed to save spec (wide-rune column drift!)")
 	}
 }
+
+func TestStudioSubgraphPromoteDrillInHotReloadAndSave(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "studio-subgraph.yaml")
+	libDir := filepath.Join(dir, "lib")
+
+	initialYAML := []byte(`version: 1
+name: studio-subgraph-live
+nodes:
+  hn:
+    type: source/http@1
+    capabilities: [net:hacker-news.firebaseio.com]
+    params:
+      poll: 60s
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+    ui: {x: 40, y: 100}
+  filter:
+    type: transform/filter@1
+    params:
+      keyword: ""
+    ui: {x: 320, y: 100}
+  typeset:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 10
+    ui: {x: 600, y: 100}
+  view:
+    type: surface/nthtml@1
+    ui: {x: 880, y: 100}
+edges:
+  - from: hn.body
+    to: filter.in
+  - from: filter.out
+    to: typeset.json
+  - from: typeset.document
+    to: view.document
+groups:
+  editorial:
+    label: Editorial Stage
+    nodes: [filter, typeset]
+`)
+	if err := os.WriteFile(specPath, initialYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := nodegraph.ParseYAML(initialYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/json")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader([]byte(studioFixtureJSON))),
+			Header:     hdr,
+			Request:    req,
+		}, nil
+	})
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 18, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec:         spec,
+		SpecPath:            specPath,
+		PersistLibraryDir:   libDir,
+		Catalog:             nodes.DefaultCatalog(),
+		Policy:              nebula.Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("net:hacker-news.firebaseio.com")}, HTTPTransport: transport},
+		Clock:               clk,
+		Mode:                editor.RenderGrid,
+		Layout:              LayoutSplit,
+		Width:               136,
+		Height:              36,
+		ShowInspector:       true,
+		AutoTriggerOnReload: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	awaitSurface := func(wantSubstr string) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = st.Engine().Barrier(ctx)
+			_, _ = clk.Advance(ctx, 16*time.Millisecond)
+			_ = st.Engine().Barrier(ctx)
+			_ = st.DrainEngineEvents()
+			if strings.Contains(st.LastSurfaceTTY(), wantSubstr) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for live surface containing %q; lastTTY:\n%s", wantSubstr, st.LastSurfaceTTY())
+	}
+
+	awaitSurface("Hacker News — Top Stories (3)")
+	origHN, _ := st.Engine().Node("hn")
+	origView, _ := st.Engine().Node("view")
+
+	// 1. Select group 'editorial' and press 'G' to promote it into reusable graph/editorial@1!
+	st.Editor().SelectGroup("editorial")
+	st.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+
+	if _, ok := st.Editor().RootSpec().Nodes["editorial"]; !ok {
+		t.Fatalf("expected promoted 'editorial' subgraph instance in root spec, got %v", st.Editor().RootSpec().SortedNodeIDs())
+	}
+	curHN, _ := st.Engine().Node("hn")
+	curView, _ := st.Engine().Node("view")
+	if curHN != origHN || curView != origView {
+		t.Fatal("promoting group to subgraph should preserve unaffected outer hn and view instances")
+	}
+
+	// 2. Press Enter on selected 'editorial' subgraph node to drill in!
+	st.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if st.Editor().Depth() != 1 || st.Editor().Spec().Name != "editorial-stage" {
+		t.Fatalf("expected Depth() == 1 inside 'editorial-stage', got depth=%d name=%q", st.Editor().Depth(), st.Editor().Spec().Name)
+	}
+
+	// 3. Edit internal filter.keyword = "wazero" while drilled into graph/editorial@1:
+	// live root Engine hot-reloads immediately and updates right-pane Live Surface!
+	if _, err := st.Editor().ApplyEdits(nodegraph.SetParam("filter", "keyword", "wazero")); err != nil {
+		t.Fatalf("SetParam inside drilled-in component: %v", err)
+	}
+	awaitSurface("Hacker News — Top Stories (1)")
+	if !strings.Contains(st.LastSurfaceTTY(), "wazero") {
+		t.Fatalf("expected filtered story containing wazero after inner component edit, got:\n%s", st.LastSurfaceTTY())
+	}
+
+	// 4. Capability escalation inside a drilled-in component is rejected fail-closed
+	// because outer node "editorial" did not declare net:evil.example.com!
+	_, capErr := st.Editor().ApplyEdits(nodegraph.AddNode("rogue", nodegraph.NodeSpec{
+		Type:         nodes.HTTPSourceID,
+		Capabilities: []nodegraph.Capability{nodegraph.MustParseCapability("net:evil.example.com")},
+		Params:       map[string]any{"url": "https://evil.example.com/x"},
+	}))
+	if !errors.Is(capErr, nodegraph.ErrUndeclaredCapability) {
+		t.Fatalf("expected ErrUndeclaredCapability on rogue inner node escalation, got %v", capErr)
+	}
+	if _, exists := st.Editor().Spec().Nodes["rogue"]; exists {
+		t.Fatal("rogue inner node was not rolled back after capability denial")
+	}
+
+	// 5. Saving while drilled in writes the ROOT graph to specPath (never overwriting with inner component YAML)
+	// and persists editorial.yaml to PersistLibraryDir!
+	if err := st.SaveSpec(); err != nil {
+		t.Fatalf("SaveSpec while drilled in: %v", err)
+	}
+	savedRootRaw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedRoot, err := nodegraph.ParseYAML(savedRootRaw)
+	if err != nil {
+		t.Fatalf("ParseYAML(savedRoot): %v", err)
+	}
+	if savedRoot.Name != "studio-subgraph-live" {
+		t.Fatalf("SaveSpec while drilled in overwrote root spec name: got %q", savedRoot.Name)
+	}
+	if _, err := os.Stat(filepath.Join(libDir, "editorial-stage.yaml")); err != nil {
+		t.Fatalf("expected persisted component file editorial-stage.yaml in %s: %v", libDir, err)
+	}
+
+	// 6. Navigate back up via Backspace and verify LibraryDirs loads editorial.yaml cleanly into a fresh Studio!
+	st.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if st.Editor().Depth() != 0 {
+		t.Fatalf("expected Depth() == 0 after Backspace, got %d", st.Editor().Depth())
+	}
+
+	st2, err := New(ctx, Config{
+		InitialSpec: savedRoot,
+		LibraryDirs: []string{libDir},
+		Policy:      nebula.Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("net:hacker-news.firebaseio.com")}, HTTPTransport: transport},
+		Clock:       clk,
+		Mode:        editor.RenderGrid,
+	})
+	if err != nil {
+		t.Fatalf("studio.New with LibraryDirs: %v", err)
+	}
+	_ = st2.Shutdown()
+}

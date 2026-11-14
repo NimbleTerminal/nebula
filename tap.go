@@ -154,24 +154,40 @@ func (e *Engine) maybeEmitTap(ctx context.Context, nodeID, outlet string, val Va
 	fn := e.tapFn
 	e.tapMu.RUnlock()
 
-	if fn == nil || !cfg.matches(nodeID, outlet) {
+	if fn == nil || cfg.isEmpty() {
 		return
 	}
 
-	now := time.Now()
-	if !isReplay && cfg.MinInterval > 0 {
-		ref := nodegraph.PortRef{Node: nodeID, Port: outlet}
-		if last, ok := e.tapLastSent[ref]; ok && now.Sub(last) < cfg.MinInterval {
-			return
+	concreteRef := nodegraph.PortRef{Node: nodeID, Port: outlet}
+	aliases := e.subgraphTapAliases[concreteRef]
+
+	emitOne := func(target nodegraph.PortRef, now time.Time) {
+		if !isReplay && cfg.MinInterval > 0 {
+			if last, ok := e.tapLastSent[target]; ok && now.Sub(last) < cfg.MinInterval {
+				return
+			}
+			if e.tapLastSent == nil {
+				e.tapLastSent = make(map[nodegraph.PortRef]time.Time)
+			}
+			e.tapLastSent[target] = now
 		}
-		if e.tapLastSent == nil {
-			e.tapLastSent = make(map[nodegraph.PortRef]time.Time)
-		}
-		e.tapLastSent[ref] = now
+		ev := e.buildOutletTapEvent(ctx, cfg, target.Node, target.Port, val, now)
+		fn(ev)
 	}
 
-	ev := e.buildOutletTapEvent(ctx, cfg, nodeID, outlet, val, now)
-	fn(ev)
+	var now time.Time
+	if cfg.matches(nodeID, outlet) {
+		now = time.Now()
+		emitOne(concreteRef, now)
+	}
+	for _, alias := range aliases {
+		if cfg.matches(alias.Node, alias.Port) {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			emitOne(alias, now)
+		}
+	}
 }
 
 func (e *Engine) replayTappedOutlets(ctx context.Context) {
@@ -192,16 +208,23 @@ func (e *Engine) replayTappedOutlets(ctx context.Context) {
 		if nr == nil || nr.faulted || len(nr.lastOutlets) == 0 {
 			continue
 		}
-		if !cfg.AllNodes {
-			if _, watched := cfg.WatchedNodes[id]; !watched {
-				continue
-			}
-		}
 		ports := make([]string, 0, len(nr.lastOutlets))
 		for port := range nr.lastOutlets {
-			if cfg.matches(id, port) {
+			matched := cfg.matches(id, port)
+			if !matched {
+				for _, alias := range e.subgraphTapAliases[nodegraph.PortRef{Node: id, Port: port}] {
+					if cfg.matches(alias.Node, alias.Port) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
 				ports = append(ports, port)
 			}
+		}
+		if len(ports) == 0 {
+			continue
 		}
 		slices.Sort(ports)
 		for _, port := range ports {
