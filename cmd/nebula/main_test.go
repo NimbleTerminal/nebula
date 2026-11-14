@@ -415,6 +415,22 @@ edges: []
 	if !strings.Contains(string(saved), "name: brand-new-graph") {
 		t.Fatalf("unexpected saved YAML:\n%s", string(saved))
 	}
+	// Verify DEC mouse normalization on startup and explicit mouse/focus reset on quit.
+	if !strings.Contains(out.String(), "\x1b[?9l\x1b[?1000l\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[?1004h") {
+		t.Fatalf("expected DEC mouse normalization sequence in edit output")
+	}
+	if !strings.Contains(out.String(), "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l") {
+		t.Fatalf("expected DEC mouse reset sequence in edit output")
+	}
+
+	// Verify teaProgramOptions leaves input/output unset for default os.Stdin/os.Stdout
+	// so Bubble Tea's /dev/tty OpenTTY fallback works in Rex blocks, while wiring injected streams.
+	if gotDefault := teaProgramOptions(context.Background(), os.Stdin, os.Stdout); len(gotDefault) != 2 {
+		t.Fatalf("expected 2 base options when stdin==os.Stdin && stdout==os.Stdout, got %d", len(gotDefault))
+	}
+	if gotCustom := teaProgramOptions(context.Background(), strings.NewReader(""), &out); len(gotCustom) != 4 {
+		t.Fatalf("expected 4 options with injected stdin/stdout, got %d", len(gotCustom))
+	}
 }
 
 func TestCLIMCPSubcommand(t *testing.T) {
@@ -521,6 +537,9 @@ edges:
 	// Bubble Tea v2 AltScreen enters ?1049h and exits ?1049l cleanly, leaving scrollback untouched.
 	if !strings.Contains(out.String(), "\x1b[?1049h") || !strings.Contains(out.String(), "\x1b[?1049l") {
 		t.Fatalf("expected AltScreen enter/exit sequences in output, got len=%d", out.Len())
+	}
+	if !strings.Contains(out.String(), liveNormalizeMouseAndFocusCSI) || !strings.Contains(out.String(), liveResetMouseAndFocusCSI) {
+		t.Fatalf("expected live TUI DEC mouse normalize and reset sequences in output")
 	}
 }
 

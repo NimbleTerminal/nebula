@@ -127,28 +127,43 @@ func (w *liveLogWriter) Write(p []byte) (int, error) {
 	return w.pump.writeLog(p)
 }
 
+const (
+	liveNormalizeMouseAndFocusCSI = "\x1b[?9l\x1b[?1000l\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[?1004h"
+	liveSyncMouseAndFocusCSI      = "\x1b[?1002h\x1b[?1006h\x1b[?1004h"
+	liveResetMouseAndFocusCSI     = "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l"
+	liveMouseKeepaliveEvery       = time.Second
+	liveMouseSettle               = 50 * time.Millisecond
+)
+
+func settleLiveMouse() tea.Msg {
+	time.Sleep(liveMouseSettle)
+	return nil
+}
+
 type liveRunModel struct {
-	eng         *nebula.Engine
-	catalog     *nebula.Catalog
-	runCtx      context.Context
-	cancelRun   context.CancelFunc
-	runDone     <-chan struct{}
-	pump        *liveEventPump
-	session     *ntpicture.TerminalSession
-	pic         *ntpicture.Picture
-	cols        int
-	rows        int
-	scrollY     int
-	surfaceID   string
-	surfaceMode string
-	surfaceFit  string
-	lastOverlay *nebula.CellOverlay
-	hasRaster   bool
-	lastTTY     string
-	ttyIsRaster bool
-	logLines    []string
-	diagLines   []string
-	statusMsg   string
+	eng           *nebula.Engine
+	catalog       *nebula.Catalog
+	runCtx        context.Context
+	cancelRun     context.CancelFunc
+	runDone       <-chan struct{}
+	pump          *liveEventPump
+	session       *ntpicture.TerminalSession
+	pic           *ntpicture.Picture
+	cols          int
+	rows          int
+	scrollY       int
+	surfaceID     string
+	surfaceMode   string
+	surfaceFit    string
+	lastOverlay   *nebula.CellOverlay
+	hasRaster     bool
+	lastTTY       string
+	ttyIsRaster   bool
+	logLines      []string
+	diagLines     []string
+	statusMsg     string
+	lastMouseSync time.Time
+	exiting       bool
 }
 
 func runGraphAltScreen(
@@ -257,10 +272,7 @@ func runGraphAltScreen(
 
 	prog := tea.NewProgram(
 		model,
-		tea.WithContext(ctx),
-		tea.WithInput(stdin),
-		tea.WithOutput(stdout),
-		tea.WithoutSignalHandler(),
+		teaProgramOptions(ctx, stdin, stdout)...,
 	)
 
 	_, progErr := prog.Run()
@@ -280,8 +292,39 @@ func runGraphAltScreen(
 	return 0
 }
 
+func (m *liveRunModel) syncMouseCmd(normalize bool) tea.Cmd {
+	if m.exiting {
+		return nil
+	}
+	m.lastMouseSync = time.Now()
+	if normalize {
+		return tea.Raw(liveNormalizeMouseAndFocusCSI)
+	}
+	return tea.Raw(liveSyncMouseAndFocusCSI)
+}
+
+func (m *liveRunModel) quit(cancelEngine bool) tea.Cmd {
+	if m.exiting {
+		return nil
+	}
+	m.exiting = true
+	var picClose tea.Cmd
+	if m.pic != nil {
+		picClose = m.pic.Close()
+	}
+	if cancelEngine {
+		m.cancelRun()
+	}
+	return tea.Sequence(
+		tea.Batch(picClose, tea.Raw(liveResetMouseAndFocusCSI)),
+		settleLiveMouse,
+		tea.Quit,
+	)
+}
+
 func (m *liveRunModel) Init() tea.Cmd {
 	return tea.Batch(
+		m.syncMouseCmd(true),
 		m.session.Init(),
 		m.pic.Init(),
 		m.applyGeometry(),
@@ -452,6 +495,23 @@ func (m *liveRunModel) triggerSources() {
 }
 
 func (m *liveRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.exiting {
+		switch msg.(type) {
+		case livePumpTickMsg,
+			tea.WindowSizeMsg,
+			tea.FocusMsg,
+			tea.BlurMsg,
+			tea.ResumeMsg,
+			tea.KeyPressMsg,
+			tea.KeyReleaseMsg,
+			tea.MouseClickMsg,
+			tea.MouseMotionMsg,
+			tea.MouseReleaseMsg,
+			tea.MouseWheelMsg:
+			return m, nil
+		}
+	}
+
 	var cmds []tea.Cmd
 
 	if m.session != nil {
@@ -467,25 +527,29 @@ func (m *liveRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch ev := msg.(type) {
 	case liveEngineDoneMsg:
-		picClose := m.pic.Close()
-		return m, tea.Sequence(picClose, tea.Quit)
+		return m, m.quit(false)
 
 	case livePumpTickMsg:
 		cmds = append(cmds, m.drainEvents(), m.waitEngineEvent())
+		if time.Since(m.lastMouseSync) >= liveMouseKeepaliveEvery {
+			cmds = append(cmds, m.syncMouseCmd(false))
+		}
+		return m, tea.Batch(cmds...)
+
+	case tea.FocusMsg, tea.ResumeMsg:
+		cmds = append(cmds, m.syncMouseCmd(false))
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
 		m.cols = max(40, ev.Width)
 		m.rows = max(10, ev.Height)
-		cmds = append(cmds, m.applyGeometry())
+		cmds = append(cmds, m.applyGeometry(), m.syncMouseCmd(false))
 		return m, tea.Batch(cmds...)
 
 	case tea.KeyPressMsg:
 		switch ev.String() {
 		case "q", "esc", "ctrl+c":
-			picClose := m.pic.Close()
-			m.cancelRun()
-			return m, tea.Sequence(picClose, tea.Quit)
+			return m, m.quit(true)
 		case "r", "space":
 			m.triggerSources()
 			m.statusMsg = "triggered sources"
@@ -559,6 +623,13 @@ func (m *liveRunModel) View() tea.View {
 
 	v := tea.NewView(bar + "\n" + strings.Join(lines, "\n"))
 	v.AltScreen = true
+	if m.exiting {
+		v.MouseMode = tea.MouseModeNone
+		v.ReportFocus = false
+	} else {
+		v.MouseMode = tea.MouseModeCellMotion
+		v.ReportFocus = true
+	}
 	return v
 }
 

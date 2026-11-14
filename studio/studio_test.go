@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -1398,4 +1399,101 @@ groups:
 		t.Fatalf("studio.New with LibraryDirs: %v", err)
 	}
 	_ = st2.Shutdown()
+}
+
+func collectRawStringsFromCmd(cmd tea.Cmd) []string {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	switch v := msg.(type) {
+	case tea.RawMsg:
+		return []string{fmt.Sprint(v.Msg)}
+	case tea.BatchMsg:
+		var out []string
+		for _, sub := range v {
+			out = append(out, collectRawStringsFromCmd(sub)...)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func TestStudioRexMouseModeRecoveryAndQuitSettle(t *testing.T) {
+	spec, err := nodegraph.NewSpec("rex-mouse-recovery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec: spec,
+		Mode:        editor.RenderVector,
+		Layout:      LayoutSplit,
+		Width:       120,
+		Height:      36,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	// 1. Initial View requests CellMotion mouse tracking + Focus reporting.
+	v0 := st.View()
+	if v0.MouseMode != tea.MouseModeCellMotion || !v0.ReportFocus {
+		t.Fatalf("expected initial View MouseMode=CellMotion ReportFocus=true, got MouseMode=%v ReportFocus=%v", v0.MouseMode, v0.ReportFocus)
+	}
+
+	// 2. Init normalizes stale DEC mouse modes (?9l?1000l?1003l) before enabling ?1002h?1006h?1004h.
+	st.pump.ping()
+	initRaws := collectRawStringsFromCmd(st.Init())
+	if !slices.Contains(initRaws, normalizeMouseAndFocusCSI) {
+		t.Fatalf("expected Init() to emit normalizeMouseAndFocusCSI %q, got %q", normalizeMouseAndFocusCSI, initRaws)
+	}
+
+	// 3. WindowSizeMsg, FocusMsg, ResumeMsg, and 1s pumpTickMsg keepalive all re-assert syncMouseAndFocusCSI
+	// even though View().MouseMode has not changed (recovering Rex blocks after split/rehydration/remount).
+	_, resizeCmd := st.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if raws := collectRawStringsFromCmd(resizeCmd); !slices.Contains(raws, syncMouseAndFocusCSI) {
+		t.Fatalf("expected WindowSizeMsg to re-assert syncMouseAndFocusCSI, got %q", raws)
+	}
+
+	_, focusCmd := st.Update(tea.FocusMsg{})
+	if raws := collectRawStringsFromCmd(focusCmd); !slices.Contains(raws, syncMouseAndFocusCSI) {
+		t.Fatalf("expected FocusMsg to re-assert syncMouseAndFocusCSI, got %q", raws)
+	}
+
+	_, resumeCmd := st.Update(tea.ResumeMsg{})
+	if raws := collectRawStringsFromCmd(resumeCmd); !slices.Contains(raws, syncMouseAndFocusCSI) {
+		t.Fatalf("expected ResumeMsg to re-assert syncMouseAndFocusCSI, got %q", raws)
+	}
+
+	st.lastMouseSync = time.Now().Add(-2 * mouseKeepaliveEvery)
+	st.pump.ping()
+	_, tickCmd := st.Update(pumpTickMsg{})
+	if raws := collectRawStringsFromCmd(tickCmd); !slices.Contains(raws, syncMouseAndFocusCSI) {
+		t.Fatalf("expected pumpTickMsg keepalive to re-assert syncMouseAndFocusCSI, got %q", raws)
+	}
+
+	// 4. Quitting drops MouseMode + ReportFocus immediately, ignores trailing input during settle, and waits mouseSettle.
+	_, quitCmd := st.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
+	if quitCmd == nil {
+		t.Fatal("expected non-nil quit command")
+	}
+	vExit := st.View()
+	if vExit.MouseMode != tea.MouseModeNone || vExit.ReportFocus {
+		t.Fatalf("expected exiting View MouseMode=None ReportFocus=false, got MouseMode=%v ReportFocus=%v", vExit.MouseMode, vExit.ReportFocus)
+	}
+	if _, afterQuitCmd := st.Update(tea.MouseClickMsg{X: 5, Y: 0, Button: tea.MouseLeft}); afterQuitCmd != nil {
+		t.Fatal("expected mouse events during quit settle to be ignored")
+	}
+	if _, secondQuit := st.Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); secondQuit != nil {
+		t.Fatal("expected duplicate 'q' while exiting to be ignored")
+	}
+	start := time.Now()
+	if settleMouse() != nil || time.Since(start) < mouseSettle {
+		t.Fatal("settleMouse did not wait mouseSettle")
+	}
 }

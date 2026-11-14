@@ -31,9 +31,26 @@ import (
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
 	os.Exit(runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func teaProgramOptions(ctx context.Context, stdin io.Reader, stdout io.Writer) []tea.ProgramOption {
+	opts := []tea.ProgramOption{
+		tea.WithContext(ctx),
+		tea.WithoutSignalHandler(),
+	}
+	// Omit tea.WithInput when stdin is the default os.Stdin so Bubble Tea's
+	// native OpenTTY (/dev/tty) fallback engages if nebula is spawned in an
+	// existing Rex block or wrapper with redirected/non-TTY stdin.
+	if stdin != nil && stdin != os.Stdin {
+		opts = append(opts, tea.WithInput(stdin))
+	}
+	if stdout != nil && stdout != os.Stdout {
+		opts = append(opts, tea.WithOutput(stdout))
+	}
+	return opts
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -543,10 +560,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 
 	prog := tea.NewProgram(
 		st,
-		tea.WithContext(ctx),
-		tea.WithInput(stdin),
-		tea.WithOutput(stdout),
-		tea.WithoutSignalHandler(),
+		teaProgramOptions(ctx, stdin, stdout)...,
 	)
 
 	var (
@@ -610,7 +624,7 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		perfMu.Unlock()
 		_ = perfFile.Close()
 	}
-	if progErr != nil {
+	if progErr != nil && ctx.Err() == nil {
 		fmt.Fprintf(stderr, "nebula edit: %v\n", progErr)
 		return 1
 	}

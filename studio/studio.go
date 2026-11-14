@@ -188,6 +188,40 @@ func (p *engineEventPump) drain() ([]nebula.FrameRenderEvent, []nebula.OutletTap
 
 type pumpTickMsg struct{}
 
+const (
+	// normalizeMouseAndFocusCSI clears any stale competing DEC mouse modes
+	// (X10=9, normal=1000, all-motion=1003) left enabled by an earlier program
+	// in the same terminal block, then enables cell-motion mouse tracking
+	// (1002), SGR extended coordinates (1006), and focus reporting (1004).
+	normalizeMouseAndFocusCSI = "\x1b[?9l\x1b[?1000l\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[?1004h"
+
+	// syncMouseAndFocusCSI idempotently re-asserts cell-motion mouse tracking
+	// (1002), SGR extended coordinates (1006), and focus reporting (1004).
+	// Bubble Tea v2 only emits DEC mouse mode sequences when View().MouseMode
+	// changes from its cached lastView.MouseMode, so rehydrating, splitting, or
+	// remounting an existing terminal block (such as in Rex) without DEC mode
+	// state would otherwise leave frontend mouse tracking disabled and cause
+	// drags to select underlying terminal cells behind the canvas.
+	syncMouseAndFocusCSI = "\x1b[?1002h\x1b[?1006h\x1b[?1004h"
+
+	// resetMouseAndFocusCSI disables all DEC mouse and focus tracking modes
+	// before Studio exits the alternate screen.
+	resetMouseAndFocusCSI = "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l"
+
+	mouseKeepaliveEvery = time.Second
+
+	// mouseSettle is how long quitting waits with mouse reporting turned off
+	// before returning the terminal to the shell, so any trailing mouse release
+	// or motion bytes already in flight are drained rather than echoed at the
+	// prompt.
+	mouseSettle = 50 * time.Millisecond
+)
+
+func settleMouse() tea.Msg {
+	time.Sleep(mouseSettle)
+	return nil
+}
+
 type topBarButton struct {
 	id       string
 	startCol int
@@ -250,13 +284,15 @@ type Model struct {
 	lastTapEvents          map[string]nebula.OutletTapEvent
 	tapSparklines          map[string][]float64
 
-	logHistory   []string
-	diagHistory  []string
-	lastReport   *nebula.ReloadReport
-	statusBanner string
-	dirtyDisk    bool
-	bench        benchDragState
-	closed       bool
+	logHistory    []string
+	diagHistory   []string
+	lastReport    *nebula.ReloadReport
+	statusBanner  string
+	dirtyDisk     bool
+	bench         benchDragState
+	lastMouseSync time.Time
+	exiting       bool
+	closed        bool
 }
 
 // New creates and starts a live Nebula Studio Model (starting Engine.Run in a
@@ -799,9 +835,42 @@ func (m *Model) waitNextEngineEvent() tea.Cmd {
 	}
 }
 
+func (m *Model) syncMouseCmd(normalize bool) tea.Cmd {
+	if m.exiting {
+		return nil
+	}
+	m.lastMouseSync = time.Now()
+	if normalize {
+		return tea.Raw(normalizeMouseAndFocusCSI)
+	}
+	return tea.Raw(syncMouseAndFocusCSI)
+}
+
+func (m *Model) quit() tea.Cmd {
+	if m.exiting {
+		return nil
+	}
+	m.exiting = true
+	m.draggingDivider = false
+	var edClose, surfClose tea.Cmd
+	if m.editor != nil {
+		edClose = m.editor.Close()
+	}
+	if m.surfacePic != nil {
+		surfClose = m.surfacePic.Close()
+	}
+	m.cancelRun()
+	return tea.Sequence(
+		tea.Batch(edClose, surfClose, tea.Raw(resetMouseAndFocusCSI)),
+		settleMouse,
+		tea.Quit,
+	)
+}
+
 // Init implements tea.Model.
 func (m *Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
+	cmds = append(cmds, m.syncMouseCmd(true))
 	if m.session != nil {
 		cmds = append(cmds, m.session.Init())
 	}
@@ -820,6 +889,23 @@ func (m *Model) Init() tea.Cmd {
 
 // Update implements tea.Model.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.exiting {
+		switch msg.(type) {
+		case pumpTickMsg,
+			tea.WindowSizeMsg,
+			tea.FocusMsg,
+			tea.BlurMsg,
+			tea.ResumeMsg,
+			tea.KeyPressMsg,
+			tea.KeyReleaseMsg,
+			tea.MouseClickMsg,
+			tea.MouseMotionMsg,
+			tea.MouseReleaseMsg,
+			tea.MouseWheelMsg:
+			return m, nil
+		}
+	}
+
 	var cmds []tea.Cmd
 
 	// Forward terminal capability & image preparation events to shared session + surfacePic.
@@ -862,20 +948,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case benchFinishMsg:
-		edClose := m.editor.Close()
-		surfClose := m.surfacePic.Close()
-		m.cancelRun()
-		return m, tea.Sequence(tea.Batch(edClose, surfClose), tea.Quit)
+		return m, m.quit()
 
 	case pumpTickMsg:
 		cmds = append(cmds, m.DrainEngineEvents(), m.waitNextEngineEvent())
+		if time.Since(m.lastMouseSync) >= mouseKeepaliveEvery {
+			cmds = append(cmds, m.syncMouseCmd(false))
+		}
+		return m, tea.Batch(cmds...)
+
+	case tea.FocusMsg, tea.ResumeMsg:
+		cmds = append(cmds, m.syncMouseCmd(false))
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
 		m.cols = max(20, ev.Width)
 		m.rows = max(4, ev.Height)
 		m.draggingDivider = false
-		cmds = append(cmds, m.applyPaneGeometry())
+		cmds = append(cmds, m.applyPaneGeometry(), m.syncMouseCmd(false))
 		if m.session != nil {
 			cmds = append(cmds, tea.Raw("\x1b[16t"))
 		}
@@ -884,10 +974,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		key := ev.String()
 		if key == "ctrl+c" || (key == "q" && !m.editor.WantCaptureKeyboard() && !m.dockWantKeyboard()) {
-			edClose := m.editor.Close()
-			surfClose := m.surfacePic.Close()
-			m.cancelRun()
-			return m, tea.Sequence(tea.Batch(edClose, surfClose), tea.Quit)
+			return m, m.quit()
 		}
 		if key == "ctrl+s" && !m.editor.WantCaptureKeyboard() {
 			if err := m.SaveSpec(); err != nil {
@@ -1341,7 +1428,13 @@ func (m *Model) View() tea.View {
 
 	v := tea.NewView(topBar + "\n" + body)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	if m.exiting {
+		v.MouseMode = tea.MouseModeNone
+		v.ReportFocus = false
+	} else {
+		v.MouseMode = tea.MouseModeCellMotion
+		v.ReportFocus = true
+	}
 	return v
 }
 
