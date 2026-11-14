@@ -5,7 +5,7 @@ All notable changes to `nebula` are documented in this file (standalone `ntnodeg
 ## [Unreleased]
 
 ### Changed & Added (2026-11-14 — Standalone `nimbleterminal.dev/ntnodegraph` Extraction & Agent Node Hooks)
-- `ntnodegraph` extraction: extracted `internal/nodegraph`, `internal/nodegraph/editor`, and `internal/nodegraph/ngmcp` into the standalone MIT-licensed module `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) and rewired `nebula`, `nodes`, `studio`, `mcp`, `cmd/nebula`, and `examples/*` to import `nimbleterminal.dev/ntnodegraph` (`go.mod`, `Taskfile.yml`, `THIRD_PARTY_NOTICES.md`).
+- `ntnodegraph` extraction: extracted `internal/nodegraph`, `internal/nodegraph/editor`, and `internal/nodegraph/ngmcp` into the standalone MIT-licensed module `nimbleterminal.dev/ntnodegraph` (`v0.1.0`) and rewired `nebula`, `nodes`, `studio`, `mcp`, `cmd/nebula`, and `examples/*` to import `nimbleterminal.dev/ntnodegraph` (`go.mod`, `Taskfile.yml`, `THIRD_PARTY_NOTICES.md`).
 - `nebula`: added `nodegraph.NamespaceAgent` (`"agent"`) to `BackendProfile()`, added `Catalog.BackendProfile()` binding `BackendProfile.CycleBreakingEdge` to `NodeDescriptor.IsInletHot` so Max/MSP-style state feedback edges into cold inlets validate cleanly while hot-inlet cycles still require `kind: frame`, and added capability-scoped `HostServices.HTTPClient() *http.Client` (`node.go`, `policy.go`, `engine.go`) enforcing per-node `net:<host>` grants, cross-host redirect re-authorization & credential stripping, and private-IP SSRF dial guards across streaming HTTP/SSE requests (enabling external LLM/agent node packs such as `nebula-apps`).
 
 ### Added (2026-11-13 — Milestone 14: Composable Subgraphs (`graph/*`) & Component Libraries)
