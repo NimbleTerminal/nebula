@@ -23,11 +23,13 @@ import (
 )
 
 const (
-	maxUndoHistory     = 128
-	inspectorMinCols   = 32
-	minCanvasForSplit  = 42
-	defaultViewportCol = 96
-	defaultViewportRow = 28
+	maxUndoHistory           = 128
+	inspectorMinCols         = 32
+	minCanvasForSplit        = 42
+	defaultViewportCol       = 96
+	defaultViewportRow       = 28
+	maxKittyPlaceholderCells = 297
+	requestCellSizeCSI       = "\x1b[16t"
 )
 
 // CommitFunc is invoked whenever an editor mutation produces a complete,
@@ -154,6 +156,9 @@ type Model struct {
 	spaceHeld     bool
 
 	pic                 *ntpicture.Picture
+	picAutoMode         bool
+	kittyGridOverflow   bool
+	kittyPrevAutoMode   bool
 	lastCanvasCols      int
 	lastCanvasRows      int
 	vectorDirty         bool
@@ -255,7 +260,7 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 		RetireDelay: -1,
 		Render: ntpicture.Config{
 			Transient:   true,
-			Fit:         ntpicture.FitContain,
+			Fit:         ntpicture.FitFill,
 			Background:  theme.CanvasBG,
 			KittyFormat: ntpicture.KittyFormatZlib,
 		},
@@ -283,6 +288,7 @@ func New(spec *nodegraph.Spec, reg *nodegraph.Registry, opts Options) *Model {
 		rows:            rows,
 		showInspector:   opts.ShowInspector,
 		pic:             pic,
+		picAutoMode:     true,
 		vectorDirty:     true,
 	}
 
@@ -802,22 +808,31 @@ func (m *Model) SetScreenOffset(col, row int) {
 // If the user has not manually panned or zoomed the camera yet, SetSize also
 // refits the initial camera framing to the newly reported terminal dimensions.
 func (m *Model) SetSize(cols, rows int) tea.Cmd {
-	cols = max(20, cols)
-	rows = max(8, rows)
+	cols = max(4, cols)
+	rows = max(3, rows)
 	if cols == m.cols && rows == m.rows {
+		if m.mode == RenderVector && m.pic != nil && !m.pic.Visible() {
+			m.vectorDirty = true
+			return tea.Batch(m.syncPictureSize(), m.refreshVectorIfReady())
+		}
 		return nil
 	}
 	m.cols = cols
 	m.rows = rows
+	m.lastPureClickAt = time.Time{}
 	if !m.userMovedCamera {
 		m.fitCameraInitial()
 	}
 	m.vectorDirty = true
 	cmd := m.syncPictureSize()
 	if m.mode == RenderVector {
-		return tea.Batch(cmd, m.refreshVectorPicture())
+		return tea.Batch(cmd, m.refreshVectorIfReady())
 	}
 	return cmd
+}
+
+func (m *Model) bodyRows() int {
+	return max(1, m.rows-2)
 }
 
 // SetMode switches between RenderVector and RenderGrid.
@@ -827,9 +842,12 @@ func (m *Model) SetMode(mode RenderMode) tea.Cmd {
 	}
 	m.mode = mode
 	m.statusMsg = fmt.Sprintf("Canvas mode: %s", mode)
+	if !m.userMovedCamera {
+		m.fitCameraInitial()
+	}
 	if mode == RenderVector {
 		m.vectorDirty = true
-		return tea.Batch(m.syncPictureSize(), m.refreshVectorPicture())
+		return tea.Batch(m.syncPictureSize(), m.refreshVectorIfReady())
 	}
 	if m.pic != nil {
 		return m.pic.SetVisible(false)
@@ -851,10 +869,13 @@ func (m *Model) ToggleKittyMode() tea.Cmd {
 	if m.pic == nil || m.mode != RenderVector {
 		return nil
 	}
+	m.picAutoMode = false
+	m.kittyGridOverflow = false
 	cmd := m.pic.ToggleMode()
+	szCmd := m.syncPictureSize()
 	m.vectorDirty = true
 	m.statusMsg = fmt.Sprintf("Vector backend: %v", m.pic.Mode())
-	return tea.Batch(cmd, m.refreshVectorPicture())
+	return tea.Batch(cmd, szCmd, m.refreshVectorIfReady())
 }
 
 // SetSpec replaces the editor's spec externally (e.g., on disk reload).
@@ -1121,7 +1142,7 @@ func (m *Model) AutoLayout() (tea.Cmd, error) {
 	}
 	m.FitToView()
 	if m.mode == RenderVector {
-		return tea.Batch(cmd, m.refreshVectorPicture()), nil
+		return tea.Batch(cmd, m.refreshVectorIfReady()), nil
 	}
 	return cmd, nil
 }
@@ -1129,6 +1150,7 @@ func (m *Model) AutoLayout() (tea.Cmd, error) {
 // FitToView frames all nodes and groups inside the current canvas viewport.
 func (m *Model) FitToView() {
 	m.userMovedCamera = false
+	m.lastPureClickAt = time.Time{}
 	m.fitCameraInitial()
 	m.vectorDirty = true
 }
@@ -1138,7 +1160,7 @@ func (m *Model) viewportCenterScreen() (sx, sy float64) {
 	if canvasCols <= 0 {
 		canvasCols = m.cols
 	}
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 	if m.mode == RenderGrid {
 		return float64(max(1, canvasCols)) * GridCellWorldW * 0.5, float64(max(1, bodyRows)) * GridCellWorldH * 0.5
 	}
@@ -1150,11 +1172,12 @@ func (m *Model) viewportCenterScreen() (sx, sy float64) {
 // viewport and schedules a canvas refresh.
 func (m *Model) ZoomBy(factor float64) tea.Cmd {
 	m.userMovedCamera = true
+	m.lastPureClickAt = time.Time{}
 	cx, cy := m.viewportCenterScreen()
 	m.cam.ZoomAt(factor, cx, cy)
 	m.vectorDirty = true
 	if m.mode == RenderVector {
-		return m.refreshVectorPicture()
+		return m.refreshVectorIfReady()
 	}
 	return nil
 }
@@ -1164,6 +1187,7 @@ func (m *Model) ZoomBy(factor float64) tea.Cmd {
 // the current viewport center anchored otherwise.
 func (m *Model) SetZoom(targetZoom float64) tea.Cmd {
 	m.userMovedCamera = true
+	m.lastPureClickAt = time.Time{}
 	z := min(MaxZoom, max(MinZoom, targetZoom))
 	anchorWorld := m.viewportCenterWorld()
 	if m.scene != nil {
@@ -1187,7 +1211,7 @@ func (m *Model) SetZoom(targetZoom float64) tea.Cmd {
 	m.cam.PanY = anchorWorld.Y - cy/z
 	m.vectorDirty = true
 	if m.mode == RenderVector {
-		return m.refreshVectorPicture()
+		return m.refreshVectorIfReady()
 	}
 	return nil
 }
@@ -1198,7 +1222,7 @@ func (m *Model) FocusSelection() tea.Cmd {
 	if m.scene == nil {
 		m.FitToView()
 		if m.mode == RenderVector {
-			return m.refreshVectorPicture()
+			return m.refreshVectorIfReady()
 		}
 		return nil
 	}
@@ -1220,17 +1244,18 @@ func (m *Model) FocusSelection() tea.Cmd {
 	if bounds.W <= 0 || bounds.H <= 0 {
 		m.FitToView()
 		if m.mode == RenderVector {
-			return m.refreshVectorPicture()
+			return m.refreshVectorIfReady()
 		}
 		return nil
 	}
 	m.userMovedCamera = true
+	m.lastPureClickAt = time.Time{}
 	canvasCols, _ := m.splitColumns()
 	if canvasCols <= 0 {
 		canvasCols = m.cols
 	}
-	bodyRows := max(4, m.rows-2)
-	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+	bodyRows := m.bodyRows()
+	pxW, pxH := m.canvasEffectiveSize(canvasCols, bodyRows)
 	m.cam.FitBounds(bounds.Expand(32, 24), pxW, pxH)
 	if m.cam.Zoom > 1.35 {
 		m.cam.Zoom = 1.35
@@ -1242,7 +1267,7 @@ func (m *Model) FocusSelection() tea.Cmd {
 	}
 	m.vectorDirty = true
 	if m.mode == RenderVector {
-		return m.refreshVectorPicture()
+		return m.refreshVectorIfReady()
 	}
 	return nil
 }
@@ -1538,6 +1563,16 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 			})
 		}
 
+	case ntpicture.ErrorMsg:
+		if m.pic != nil && ev.Owner == m.pic {
+			if m.pic.Mode() == ntpicture.PictureKitty {
+				m.kittyGridOverflow = true
+				m.kittyPrevAutoMode = m.picAutoMode
+				cmds = append(cmds, m.pic.SetMode(ntpicture.PictureGlyph), m.syncPictureSize())
+				m.vectorDirty = true
+			}
+		}
+
 	case vectorRefreshTickMsg:
 		m.vectorTickScheduled = false
 		if m.mode == RenderVector && m.vectorDirty {
@@ -1551,7 +1586,13 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
+		if m.drag.kind == dragPan || m.drag.kind == dragZoom {
+			m.drag = dragState{}
+		}
 		cmds = append(cmds, m.SetSize(ev.Width, ev.Height))
+		if m.mode == RenderVector && m.pic != nil {
+			cmds = append(cmds, tea.Raw(requestCellSizeCSI))
+		}
 
 	case tea.KeyPressMsg:
 		if cmd := m.handleKeyPress(ev); cmd != nil {
@@ -1586,6 +1627,18 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 		}
 	}
 
+	if m.mode == RenderVector && m.pic != nil {
+		canvasCols, _ := m.splitColumns()
+		bodyRows := m.bodyRows()
+		wantVis := canvasCols > 0 && bodyRows > 0
+		if canvasCols != m.lastCanvasCols || bodyRows != m.lastCanvasRows || wantVis != m.pic.Visible() {
+			if cmd := m.syncPictureSize(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			m.vectorDirty = true
+		}
+	}
+
 	if m.mode == RenderVector && m.vectorDirty {
 		if coalesceVector || m.vectorTickScheduled {
 			if cmd := m.scheduleVectorRefresh(); cmd != nil {
@@ -1606,9 +1659,7 @@ func (m *Model) Update(msg tea.Msg) (*Model, tea.Cmd) {
 // View renders the complete editor surface (canvas + optional docked inspector
 // or active modal overlay + status footer) to an exact (cols x rows) string.
 func (m *Model) View() string {
-	headerLines := 1
-	footerLines := 1
-	bodyRows := max(4, m.rows-headerLines-footerLines)
+	bodyRows := m.bodyRows()
 	canvasCols, inspectorCols := m.splitColumns()
 
 	header := m.renderHeaderBar(m.cols)
@@ -1617,7 +1668,11 @@ func (m *Model) View() string {
 	var body string
 	if inspectorCols > 0 {
 		inspStr := m.renderSidePanel(inspectorCols, bodyRows)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, canvasStr, inspStr)
+		if canvasCols > 0 {
+			body = lipgloss.JoinHorizontal(lipgloss.Top, canvasStr, inspStr)
+		} else {
+			body = inspStr
+		}
 	} else {
 		body = canvasStr
 	}
@@ -1644,15 +1699,31 @@ func (m *Model) syncPictureSize() tea.Cmd {
 		return nil
 	}
 	canvasCols, _ := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
-	if canvasCols <= 0 {
+	bodyRows := m.bodyRows()
+	if canvasCols <= 0 || bodyRows <= 0 {
+		m.lastCanvasCols = 0
+		m.lastCanvasRows = 0
 		return m.pic.SetVisible(false)
+	}
+	var cmds []tea.Cmd
+	oversizedForKitty := canvasCols > maxKittyPlaceholderCells || bodyRows > maxKittyPlaceholderCells
+	if oversizedForKitty && m.pic.Mode() == ntpicture.PictureKitty {
+		m.kittyGridOverflow = true
+		m.kittyPrevAutoMode = m.picAutoMode
+		cmds = append(cmds, m.pic.SetMode(ntpicture.PictureGlyph))
 	}
 	m.lastCanvasCols = canvasCols
 	m.lastCanvasRows = bodyRows
-	visCmd := m.pic.SetVisible(m.mode == RenderVector)
-	szCmd := m.pic.SetSize(canvasCols, bodyRows)
-	return tea.Batch(visCmd, szCmd)
+	cmds = append(cmds, m.pic.SetVisible(m.mode == RenderVector), m.pic.SetSize(canvasCols, bodyRows))
+	if !oversizedForKitty && m.kittyGridOverflow {
+		m.kittyGridOverflow = false
+		if m.kittyPrevAutoMode {
+			cmds = append(cmds, m.pic.SetMode(ntpicture.PictureAuto))
+		} else {
+			cmds = append(cmds, m.pic.SetMode(ntpicture.PictureKitty))
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) scheduleVectorRefresh() tea.Cmd {
@@ -1682,18 +1753,26 @@ func (m *Model) canvasVectorPixelSize(canvasCols, bodyRows int) (pxW, pxH int) {
 	return rawW, rawH
 }
 
+func (m *Model) canvasEffectiveSize(canvasCols, bodyRows int) (int, int) {
+	if m.mode == RenderGrid {
+		return max(64, max(1, canvasCols)*int(GridCellWorldW)), max(64, max(1, bodyRows)*int(GridCellWorldH))
+	}
+	return m.canvasVectorPixelSize(canvasCols, bodyRows)
+}
+
 func (m *Model) refreshVectorPicture() tea.Cmd {
 	m.vectorDirty = false
 	if m.pic == nil || m.mode != RenderVector {
 		return nil
 	}
 	canvasCols, _ := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 	if canvasCols <= 0 || bodyRows <= 0 {
 		return m.pic.SetVisible(false)
 	}
 	var szCmd tea.Cmd
-	if canvasCols != m.lastCanvasCols || bodyRows != m.lastCanvasRows || !m.pic.Visible() {
+	pCols, pRows := m.pic.Size()
+	if canvasCols != m.lastCanvasCols || bodyRows != m.lastCanvasRows || pCols != canvasCols || pRows != bodyRows || !m.pic.Visible() {
 		szCmd = m.syncPictureSize()
 	}
 
@@ -1773,8 +1852,17 @@ func (m *Model) renderCanvasArea(cols, rows int) string {
 		return ""
 	}
 	if m.mode == RenderVector && m.pic != nil {
-		if view := m.pic.View(); view != "" {
-			return padBlockExact(view, cols, rows)
+		pCols, pRows := m.pic.Size()
+		if pCols == cols && pRows == rows {
+			m.pic.ResetViewport()
+			if view := m.pic.View(); view != "" {
+				return padBlockExact(view, cols, rows)
+			}
+		} else if pCols >= cols && pRows >= rows {
+			m.pic.SetViewport(ntpicture.Viewport{Width: cols, Height: rows})
+			if view := m.pic.View(); view != "" {
+				return padBlockExact(view, cols, rows)
+			}
 		}
 	}
 	hud := fmt.Sprintf("GRID  %d%%  (%d,%d)  %dn %de",
@@ -1813,7 +1901,7 @@ func (m *Model) rebuildScene() {
 	}
 	if m.ctxMenu != nil && len(m.ctxMenu.actions) > 0 {
 		canvasCols, _ := m.splitColumns()
-		bodyRows := max(4, m.rows-2)
+		bodyRows := m.bodyRows()
 		items := make([]string, len(m.ctxMenu.actions))
 		for i, a := range m.ctxMenu.actions {
 			items[i] = a.label
@@ -1862,9 +1950,9 @@ func (m *Model) fitCameraInitial() {
 	if canvasCols <= 0 {
 		canvasCols = m.cols
 	}
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 	if m.scene != nil && m.scene.WorldBounds.W > 0 {
-		pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
+		pxW, pxH := m.canvasEffectiveSize(canvasCols, bodyRows)
 		m.cam.FitBounds(m.scene.WorldBounds, pxW, pxH)
 	} else {
 		m.cam = DefaultCamera()
@@ -1876,7 +1964,7 @@ func (m *Model) viewportCenterWorld() Point {
 	if canvasCols <= 0 {
 		canvasCols = m.cols
 	}
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 	if m.mode == RenderGrid {
 		return m.cam.GridToWorld(float64(canvasCols)*0.5, float64(bodyRows)*0.5)
 	}
@@ -1949,34 +2037,55 @@ func (m *Model) sanitizeSelection() {
 
 // Mouse handling
 
-func (m *Model) mouseToCanvasWorld(ev tea.Mouse) (Point, Point, bool) {
+func (m *Model) mouseToCanvasScreenUnclamped(ev tea.Mouse) (worldPt, screenPt Point, inCanvas bool) {
 	localCol := ev.X - m.offsetX
 	localRow := ev.Y - m.offsetY - 1 // subtract 1-row header bar
 	canvasCols, _ := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
-	if localCol < 0 || localCol >= canvasCols || localRow < 0 || localRow >= bodyRows {
+	bodyRows := m.bodyRows()
+	inCanvas = localCol >= 0 && localCol < canvasCols && localRow >= 0 && localRow < bodyRows
+	effCols := max(1, canvasCols)
+	effRows := max(1, bodyRows)
+	if m.mode == RenderGrid {
+		screenPt = Point{X: float64(localCol) * GridCellWorldW, Y: float64(localRow) * GridCellWorldH}
+		worldPt = m.cam.GridToWorld(float64(localCol), float64(localRow))
+		return worldPt, screenPt, inCanvas
+	}
+	pxW, pxH := m.canvasVectorPixelSize(effCols, effRows)
+	sx := (float64(localCol) + 0.5) * (float64(pxW) / float64(effCols))
+	sy := (float64(localRow) + 0.5) * (float64(pxH) / float64(effRows))
+	return m.cam.ScreenToWorld(sx, sy), Point{X: sx, Y: sy}, inCanvas
+}
+
+func (m *Model) mouseToCanvasWorld(ev tea.Mouse) (Point, Point, bool) {
+	worldPt, screenPt, inCanvas := m.mouseToCanvasScreenUnclamped(ev)
+	if !inCanvas {
 		return Point{}, Point{}, false
 	}
+	return worldPt, screenPt, true
+}
+
+func (m *Model) canvasCellWorldSize() (cellWorldW, cellWorldH float64) {
+	z := m.cam.normalized().Zoom
 	if m.mode == RenderGrid {
-		screenPt := Point{X: float64(localCol) * GridCellWorldW, Y: float64(localRow) * GridCellWorldH}
-		worldPt := m.cam.GridToWorld(float64(localCol), float64(localRow))
-		return worldPt, screenPt, true
+		return GridCellWorldW / z, GridCellWorldH / z
 	}
-	pxW, pxH := m.canvasVectorPixelSize(canvasCols, bodyRows)
-	sx := (float64(localCol) + 0.5) * (float64(pxW) / float64(canvasCols))
-	sy := (float64(localRow) + 0.5) * (float64(pxH) / float64(bodyRows))
-	return m.cam.ScreenToWorld(sx, sy), Point{X: sx, Y: sy}, true
+	canvasCols, _ := m.splitColumns()
+	bodyRows := m.bodyRows()
+	effCols := max(1, canvasCols)
+	effRows := max(1, bodyRows)
+	pxW, pxH := m.canvasVectorPixelSize(effCols, effRows)
+	return (float64(pxW) / float64(effCols)) / z, (float64(pxH) / float64(effRows)) / z
+}
+
+func (m *Model) wireSnapRadius() float64 {
+	cw, ch := m.canvasCellWorldSize()
+	return max(PortHitRadius*1.6, min(48.0, math.Hypot(cw, ch)*0.65))
 }
 
 func (m *Model) hitTestAt(worldPt Point) HitResult {
 	z := m.cam.normalized().Zoom
-	portR := max(PortHitRadius, PortHitRadius/z)
-	wireR := max(WireHitThreshold, WireHitThreshold/z)
-	if m.mode == RenderGrid {
-		portR = max(portR, GridCellWorldH*0.65/z)
-		wireR = max(wireR, GridCellWorldH*0.55/z)
-	}
-	return m.scene.HitTestScaled(worldPt.X, worldPt.Y, portR, wireR)
+	cellW, cellH := m.canvasCellWorldSize()
+	return m.scene.HitTestViewport(worldPt.X, worldPt.Y, z, cellW, cellH)
 }
 
 func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
@@ -2000,7 +2109,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 	}
 
 	canvasCols, inspCols := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 
 	// 2. Side-panel clicks (Inspector, Palette, Quick-Connect, Help).
 	if inspCols > 0 && localCol >= canvasCols && localCol < m.cols && localRow >= 1 && localRow <= bodyRows {
@@ -2147,6 +2256,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 									AnchorType: srcAnchor.Type,
 									AnchorPos:  srcAnchor.Center,
 									CursorPos:  worldPt,
+									SnapRadius: m.wireSnapRadius(),
 									Kind:       e.Kind,
 								},
 							}
@@ -2170,6 +2280,7 @@ func (m *Model) handleMouseClick(ev tea.Mouse) tea.Cmd {
 				AnchorType: hit.Port.Type,
 				AnchorPos:  hit.Port.Center,
 				CursorPos:  worldPt,
+				SnapRadius: m.wireSnapRadius(),
 			},
 		}
 		m.rebuildScene()
@@ -2389,7 +2500,7 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 	// mouse movement produces zero terminal traffic or row cursor hijacking).
 	if m.drag.kind == dragNone {
 		canvasCols, _ := m.splitColumns()
-		bodyRows := max(4, m.rows-2)
+		bodyRows := m.bodyRows()
 
 		// Context-menu hover tracking.
 		if m.ctxMenu != nil && localCol >= 0 && localCol < canvasCols && localRow >= 1 && localRow <= bodyRows {
@@ -2464,44 +2575,19 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 		return nil
 	}
 
-	worldPt, screenPt, inCanvas := m.mouseToCanvasWorld(ev)
+	worldPt, screenPt, inCanvas := m.mouseToCanvasScreenUnclamped(ev)
 	if !inCanvas && m.drag.kind != dragPan && m.drag.kind != dragZoom && m.drag.kind != dragMarquee && m.drag.kind != dragParamSlider {
 		return nil
 	}
 
 	switch m.drag.kind {
 	case dragParamSlider:
-		if !inCanvas {
-			localCol := ev.X - m.offsetX
-			canvasCols, _ := m.splitColumns()
-			if m.mode == RenderGrid {
-				worldPt = m.cam.GridToWorld(float64(localCol), 0)
-			} else {
-				pxW, _ := m.canvasVectorPixelSize(max(1, canvasCols), max(4, m.rows-2))
-				sx := (float64(localCol) + 0.5) * (float64(pxW) / float64(max(1, canvasCols)))
-				worldPt = m.cam.ScreenToWorld(sx, 0)
-			}
-		}
 		m.drag.moved = true
 		return m.scrubInlineSliderAt(worldPt.X)
 
 	case dragZoom:
-		// Compute continuous screen-space delta even if cursor drags past canvas edge.
-		localCol := ev.X - m.offsetX
-		localRow := ev.Y - m.offsetY - 1
-		canvasCols, _ := m.splitColumns()
-		bodyRows := max(4, m.rows-2)
-		var curSX, curSY float64
-		if m.mode == RenderGrid {
-			curSX = float64(localCol) * GridCellWorldW
-			curSY = float64(localRow) * GridCellWorldH
-		} else {
-			pxW, pxH := m.canvasVectorPixelSize(max(1, canvasCols), bodyRows)
-			curSX = (float64(localCol) + 0.5) * (float64(pxW) / float64(max(1, canvasCols)))
-			curSY = (float64(localRow) + 0.5) * (float64(pxH) / float64(bodyRows))
-		}
 		// Dragging up (-dy) or right (+dx) zooms in smoothly around startScreen/startWorld.
-		delta := (m.drag.startScreenY - curSY) + (curSX-m.drag.startScreenX)*0.65
+		delta := (m.drag.startScreenY - screenPt.Y) + (screenPt.X-m.drag.startScreenX)*0.65
 		m.drag.moved = true
 		m.userMovedCamera = true
 		nextZoom := min(MaxZoom, max(MinZoom, m.drag.startZoom*math.Pow(1.0055, delta)))
@@ -2655,6 +2741,7 @@ func (m *Model) handleMouseMotion(ev tea.Mouse) tea.Cmd {
 	case dragWire:
 		m.drag.moved = true
 		m.drag.wire.CursorPos = worldPt
+		m.drag.wire.SnapRadius = m.wireSnapRadius()
 		m.rebuildScene()
 		m.perf.DragMoves++
 		m.emitPerfEvent(PerfEvent{
@@ -2721,6 +2808,7 @@ func (m *Model) handleMouseRelease(ev tea.Mouse) tea.Cmd {
 		worldPt, _, inCanvas := m.mouseToCanvasWorld(ev)
 		if inCanvas {
 			m.drag.wire.CursorPos = worldPt
+			m.drag.wire.SnapRadius = m.wireSnapRadius()
 			m.rebuildScene()
 		}
 		var target *PortAnchor
@@ -2786,7 +2874,7 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 	localCol := ev.X - m.offsetX
 	localRow := ev.Y - m.offsetY
 	canvasCols, inspCols := m.splitColumns()
-	bodyRows := max(4, m.rows-2)
+	bodyRows := m.bodyRows()
 	forceZoomMod := ev.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModSuper) != 0
 
 	// Scroll side panel lists when wheeling over the docked panel (unless Ctrl/Alt/Cmd is held to zoom!).
@@ -2828,6 +2916,7 @@ func (m *Model) handleMouseWheel(ev tea.Mouse) tea.Cmd {
 		}
 	}
 	// Shift+Wheel pans vertically; Ctrl/Alt/Cmd+Wheel or plain Wheel zooms smoothly!
+	m.lastPureClickAt = time.Time{}
 	if ev.Mod&tea.ModShift != 0 && !forceZoomMod {
 		switch ev.Button {
 		case tea.MouseWheelUp:

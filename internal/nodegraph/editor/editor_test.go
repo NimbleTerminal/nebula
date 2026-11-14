@@ -5,6 +5,7 @@ package editor
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -13,6 +14,8 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula/internal/nodegraph"
 )
@@ -1505,5 +1508,257 @@ edges:
 	gridText := RenderSceneGrid(ed.Scene(), ed.Camera(), 120, 42, DefaultTheme(), "GRID TEXT").Render(image.Rect(0, 0, 120, 42))
 	if !strings.Contains(gridText, "id | score") {
 		t.Fatalf("expected RenderSceneGrid text preview to contain 'id | score'")
+	}
+}
+
+func pumpEditorCmds(ed *Model, cmd tea.Cmd, maxRounds int) []tea.Msg {
+	var seen []tea.Msg
+	queue := []tea.Cmd{cmd}
+	for round := 0; round < maxRounds && len(queue) > 0; round++ {
+		cur := queue
+		queue = nil
+		for _, c := range cur {
+			if c == nil {
+				continue
+			}
+			msg := c()
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			// Do not auto-fire 16ms debounce ticks immediately unless needed; feed all immediate results.
+			seen = append(seen, msg)
+			_, next := ed.Update(msg)
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+	}
+	return seen
+}
+
+func TestEditorMouseHitAccuracyAcrossResizesAndZooms(t *testing.T) {
+	reg, profile := newTestRegistry()
+	minZero := 0.0
+	maxTwo := 2.0
+	reg.MustRegister(nodegraph.TypeDef{
+		ID:          nodegraph.MustParseTypeID("transform/grade@1"),
+		Description: "Color grade node with float slider.",
+		Inlets:      []nodegraph.PortDef{{Name: "in", Type: nodegraph.TypeBytes, Required: true}},
+		Outlets:     []nodegraph.PortDef{{Name: "out", Type: nodegraph.TypeDocument}},
+		Params: []nodegraph.ParamDef{
+			{Name: "gain", Type: nodegraph.ParamNumber, Default: 1.0, Min: &minZero, Max: &maxTwo},
+		},
+		Backends: []string{"nebula"},
+	})
+
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: zoom-resize-hit-test
+nodes:
+  src:
+    type: source/http@1
+    capabilities: [net:example.com]
+    params:
+      url: https://example.com/feed.json
+    ui: {x: 40, y: 25}
+  grade:
+    type: transform/grade@1
+    params:
+      gain: 1.0
+    ui: {x: 360, y: 25}
+  view:
+    type: surface/view@1
+    ui: {x: 680, y: 25}
+edges:
+  - from: src.body
+    to: grade.in
+  - from: grade.out
+    to: view.document
+    kind: frame
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	sess := ntpicture.NewTerminalSession(ntpicture.TerminalOptions{
+		Kitty:           ntpicture.KittyCapabilitySupported,
+		CellPixelWidth:  18,
+		CellPixelHeight: 40, // macOS Retina cell taller than HeaderHeight(30), CollapsedNodeHeight(36), and badges(16)
+	})
+	defer sess.Close()
+
+	ed := New(spec, reg, Options{
+		BackendProfile: profile,
+		Mode:           RenderVector,
+		PictureSession: sess,
+		Width:          120,
+		Height:         36,
+	})
+	defer func() {
+		if cmd := ed.Close(); cmd != nil {
+			_ = cmd()
+		}
+	}()
+
+	pumpEditorCmds(ed, ed.Init(), 24)
+
+	// 1. Vector canvas must use FitFill (never FitContain) so non-1:2 Retina font cells
+	// and half-block glyph fallbacks never letterbox/pillarbox away from mouse cells.
+	if gotFit := ed.Picture().Fit(); gotFit != ntpicture.FitFill {
+		t.Fatalf("expected editor Picture Fit == FitFill, got %v", gotFit)
+	}
+
+	// Helper mapping world (wx, wy) to editor cell (col, row) in Vector mode.
+	worldToVectorCell := func(wx, wy float64) (int, int) {
+		canvasCols, _ := ed.splitColumns()
+		bodyRows := ed.bodyRows()
+		pxW, pxH := ed.canvasVectorPixelSize(canvasCols, bodyRows)
+		sp := ed.Camera().WorldToScreen(wx, wy)
+		col := int(math.Floor(sp.X / (float64(pxW) / float64(canvasCols))))
+		row := int(math.Floor(sp.Y / (float64(pxH) / float64(bodyRows))))
+		return col, row + 1 // +1 for header toolbar row
+	}
+	clickCell := func(col, row int) {
+		_, c1 := ed.Update(tea.MouseClickMsg{X: col, Y: row, Button: tea.MouseLeft})
+		_, c2 := ed.Update(tea.MouseReleaseMsg{X: col, Y: row, Button: tea.MouseLeft})
+		pumpEditorCmds(ed, tea.Batch(c1, c2), 16)
+	}
+
+	// 2. WindowSizeMsg must emit CSI 16 t ("\x1b[16t") to re-query cell pixel metrics after Cmd++/Cmd+-.
+	_, resizeCmd := ed.Update(tea.WindowSizeMsg{Width: 132, Height: 40})
+	msgs := pumpEditorCmds(ed, resizeCmd, 16)
+	sawCellSizeQuery := false
+	for _, m := range msgs {
+		if raw, ok := m.(tea.RawMsg); ok && strings.Contains(fmt.Sprint(raw.Msg), "\x1b[16t") {
+			sawCellSizeQuery = true
+			break
+		}
+	}
+	if !sawCellSizeQuery {
+		t.Fatalf("expected WindowSizeMsg in RenderVector mode to emit CSI 16 t cell-pixel query, saw %d msgs", len(msgs))
+	}
+
+	// 3. Ultrawide resize (> 297 Kitty placeholder limit) falls back cleanly to PictureGlyph
+	// without geometry ErrorMsg desync, and shrinking back restores PictureKitty!
+	_, wideCmd := ed.Update(tea.WindowSizeMsg{Width: 320, Height: 70})
+	for _, m := range pumpEditorCmds(ed, wideCmd, 24) {
+		if errMsg, ok := m.(ntpicture.ErrorMsg); ok && errMsg.Owner == ed.Picture() {
+			t.Fatalf("unexpected ntpicture.ErrorMsg on 320x70 ultrawide resize: %v", errMsg.Err)
+		}
+	}
+	if pCols, pRows := ed.Picture().Size(); pCols != 320 || pRows != 68 {
+		t.Fatalf("ultrawide Picture.Size() = %dx%d, want 320x68", pCols, pRows)
+	}
+	if ed.Picture().Mode() != ntpicture.PictureGlyph {
+		t.Fatalf("expected PictureGlyph fallback above 297 cols, got %v", ed.Picture().Mode())
+	}
+
+	_, shrinkCmd := ed.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	pumpEditorCmds(ed, shrinkCmd, 24)
+	if ed.Picture().Mode() != ntpicture.PictureKitty {
+		t.Fatalf("expected PictureKitty restored after shrinking to 120x36, got %v", ed.Picture().Mode())
+	}
+
+	// 4. Across extreme zoom levels (0.15x .. 3.5x), clicking a connected node's header or
+	// body must ALWAYS select the node and NEVER hijack HitPort or unplug its incoming wire!
+	for _, z := range []float64{0.15, 0.22, 0.35, 0.60, 1.0, 2.2, 3.5} {
+		ed.SelectNode("grade")
+		pumpEditorCmds(ed, ed.SetZoom(z), 16)
+		ed.sel = Selection{}
+		ed.rebuildScene()
+
+		gBox := ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+		// Click header title interior (left-center of header bar, near connected grade.in inlet!).
+		hdrCol, hdrRow := worldToVectorCell(gBox.Bounds.X+gBox.Bounds.W*0.38, gBox.Bounds.Y+min(gBox.Bounds.H*0.4, 14))
+		clickCell(hdrCol, hdrRow)
+
+		if ed.Selection().PrimaryNode() != "grade" {
+			t.Fatalf("zoom=%.2f: clicking grade header at cell (%d,%d) failed to select grade (sel=%+v)",
+				z, hdrCol, hdrRow, ed.Selection())
+		}
+		if len(ed.Spec().Edges) != 2 {
+			t.Fatalf("zoom=%.2f: clicking grade header accidentally unplugged incoming wire! edges=%v",
+				z, ed.Spec().Edges)
+		}
+	}
+
+	// 5. Sub-cell Retina quantization test (Zoom=1.0, Pan=0, CellPixelSize=18x40):
+	// Node "grade" is at Y=25 -> Header=[25,55], ParamsBadge=[32,48], Collapsed=[25,61].
+	// Terminal row 0 midpoint is wy=20 (<25!) and row 1 midpoint is wy=60 (>48!).
+	// Clicking the cell where ParamsBadge and CollapseBadge are painted MUST still trigger them!
+	ed.cam = Camera{PanX: 0, PanY: 0, Zoom: 1.0}
+	ed.userMovedCamera = true
+	gBox := ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	paramsCol, paramsRow := worldToVectorCell(
+		gBox.ParamsBadgeRect.X+gBox.ParamsBadgeRect.W*0.5,
+		gBox.ParamsBadgeRect.Y+gBox.ParamsBadgeRect.H*0.5,
+	)
+	clickCell(paramsCol, paramsRow)
+	if !ed.IsNodeParamsExpanded("grade") {
+		t.Fatalf("Retina sub-cell click at (%d,%d) failed to toggle grade inline params drawer", paramsCol, paramsRow)
+	}
+
+	// Scrub the inline "gain" slider even when its 18px track sits inside a 40px Retina cell!
+	gBox = ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	if len(gBox.ParamRows) == 0 {
+		t.Fatal("expected inline ParamRows on grade")
+	}
+	track := gBox.ParamRows[0].TrackRect
+	sCol0, sRow := worldToVectorCell(track.X+track.W*0.20, track.Y+track.H*0.5)
+	sCol1, _ := worldToVectorCell(track.X+track.W*0.85, track.Y+track.H*0.5)
+	ed.Update(tea.MouseClickMsg{X: sCol0, Y: sRow, Button: tea.MouseLeft})
+	ed.Update(tea.MouseMotionMsg{X: sCol1, Y: sRow, Button: tea.MouseLeft})
+	ed.Update(tea.MouseReleaseMsg{X: sCol1, Y: sRow, Button: tea.MouseLeft})
+	gotGain := inlineAnyToFloat(ed.Spec().Nodes["grade"].Params["gain"])
+	if gotGain < 1.35 {
+		t.Fatalf("expected Retina sub-cell slider scrub to increase gain > 1.35, got %v", gotGain)
+	}
+
+	// Collapse "grade" (which has an outlet!) and verify clicking '▸' on the collapsed card
+	// uncollapses it instead of getting blocked by the stacked outlet port!
+	gBox = ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	colCollapse, rowCollapse := worldToVectorCell(
+		gBox.CollapseBadgeRect.X+gBox.CollapseBadgeRect.W*0.5,
+		gBox.CollapseBadgeRect.Y+gBox.CollapseBadgeRect.H*0.5,
+	)
+	clickCell(colCollapse, rowCollapse)
+	if !ed.Scene().Nodes[ed.Scene().NodeByID["grade"]].Collapsed {
+		t.Fatal("expected clicking collapse glyph to collapse grade")
+	}
+	gCollapsed := ed.Scene().Nodes[ed.Scene().NodeByID["grade"]]
+	colExpand, rowExpand := worldToVectorCell(
+		gCollapsed.Bounds.X+gCollapsed.Bounds.W-12,
+		gCollapsed.Bounds.Y+gCollapsed.Bounds.H*0.5,
+	)
+	clickCell(colExpand, rowExpand)
+	if ed.Scene().Nodes[ed.Scene().NodeByID["grade"]].Collapsed {
+		t.Fatal("regression: clicking '▸' on collapsed node with outlets failed to uncollapse (hijacked by stacked outlet port)")
+	}
+
+	// 6. Panning across the top header bar (outside canvas Y=0) must continue smoothly without jumping Pan to (0,0)!
+	ed.cam = Camera{PanX: 120, PanY: 80, Zoom: 1.0}
+	ed.userMovedCamera = true
+	ed.Update(tea.MouseClickMsg{X: 30, Y: 15, Button: tea.MouseMiddle})
+	ed.Update(tea.MouseMotionMsg{X: 32, Y: 0, Button: tea.MouseMiddle}) // Y=0 is header bar (!inCanvas)
+	ed.Update(tea.MouseReleaseMsg{X: 32, Y: 0, Button: tea.MouseMiddle})
+	camAfterPan := ed.Camera()
+	// Moving X from 30 -> 32 (+2 cols * 18px = +36px) should shift PanX from 120 to ~84 (NEVER jump by 30*18=540!).
+	if math.Abs(camAfterPan.PanX-84) > 25 {
+		t.Fatalf("regression: panning cursor over header bar jumped PanX to %.1f (want ~84)", camAfterPan.PanX)
+	}
+
+	// 7. Extreme narrow resize (22x6) never soft-wraps header/footer or overflows terminal height.
+	ed.Update(tea.WindowSizeMsg{Width: 22, Height: 6})
+	narrowLines := strings.Split(ed.View(), "\n")
+	if len(narrowLines) != 6 {
+		t.Fatalf("22x6 narrow editor View() produced %d lines, want exact 6", len(narrowLines))
+	}
+	for i, ln := range narrowLines {
+		if w := ansi.StringWidth(ln); w > 22 {
+			t.Fatalf("22x6 narrow editor line %d width = %d > 22", i, w)
+		}
 	}
 }

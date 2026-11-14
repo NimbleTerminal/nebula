@@ -808,9 +808,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
-		m.cols = max(40, ev.Width)
-		m.rows = max(12, ev.Height)
+		m.cols = max(20, ev.Width)
+		m.rows = max(4, ev.Height)
+		m.draggingDivider = false
 		cmds = append(cmds, m.applyPaneGeometry())
+		if m.session != nil {
+			cmds = append(cmds, tea.Raw("\x1b[16t"))
+		}
 		return m, tea.Batch(cmds...)
 
 	case tea.KeyPressMsg:
@@ -849,6 +853,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			switch key {
 			case "\\", "F":
+				m.draggingDivider = false
 				m.layout = (m.layout + 1) % 3
 				cmds = append(cmds, m.applyPaneGeometry())
 				return m, tea.Batch(cmds...)
@@ -1042,9 +1047,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Forward input & resize events to the Graph Editor when visible.
-	if m.layout != LayoutOutputFull && m.editor != nil {
-		if _, isWinSize := msg.(tea.WindowSizeMsg); !isWinSize {
+	// Forward user input events to the Graph Editor when visible, and ALWAYS
+	// forward async ntpicture / terminal session events even while in
+	// LayoutOutputFull so in-flight canvas jobs never orphan or deadlock Busy.
+	if m.editor != nil {
+		isInput := isStudioInputOrResizeMsg(msg)
+		if !isInput || (m.layout != LayoutOutputFull && !isWindowSizeMsg(msg)) {
 			prevTap := m.activeViewerTapNode()
 			_, cmd := m.editor.Update(msg)
 			if cmd != nil {
@@ -1057,6 +1065,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, tea.Batch(cmds...)
+}
+
+func isWindowSizeMsg(msg tea.Msg) bool {
+	_, ok := msg.(tea.WindowSizeMsg)
+	return ok
+}
+
+func isStudioInputOrResizeMsg(msg tea.Msg) bool {
+	switch msg.(type) {
+	case tea.WindowSizeMsg,
+		tea.KeyPressMsg,
+		tea.KeyReleaseMsg,
+		tea.MouseClickMsg,
+		tea.MouseMotionMsg,
+		tea.MouseReleaseMsg,
+		tea.MouseWheelMsg:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *Model) executeStudioButton(id string) tea.Cmd {
@@ -1079,12 +1107,15 @@ func (m *Model) executeStudioButton(id string) tea.Cmd {
 	case "dock":
 		return m.ToggleParamsDock()
 	case "split":
+		m.draggingDivider = false
 		m.layout = LayoutSplit
 		return m.applyPaneGeometry()
 	case "graph":
+		m.draggingDivider = false
 		m.layout = LayoutGraphFull
 		return m.applyPaneGeometry()
 	case "output":
+		m.draggingDivider = false
 		m.layout = LayoutOutputFull
 		return m.applyPaneGeometry()
 	}
@@ -1096,6 +1127,10 @@ func absInt(x int) int {
 		return -x
 	}
 	return x
+}
+
+func (m *Model) bodyHeight() int {
+	return max(3, m.rows-1)
 }
 
 func (m *Model) paneWidths() (leftCols, rightCols int) {
@@ -1118,7 +1153,7 @@ func (m *Model) paneWidths() (leftCols, rightCols int) {
 
 func (m *Model) applyPaneGeometry() tea.Cmd {
 	leftW, _ := m.paneWidths()
-	bodyH := max(6, m.rows-1) // 1 top studio bar
+	bodyH := m.bodyHeight() // 1 top studio bar
 	var cmds []tea.Cmd
 
 	if m.editor != nil {
@@ -1142,7 +1177,7 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 		return nil
 	}
 	_, rightW := m.paneWidths()
-	bodyH := max(6, m.rows-1)
+	bodyH := m.bodyHeight()
 	wantVis := rightW > 0 && m.viewerHasRaster()
 	if !wantVis {
 		if !m.lastSurfVisible {
@@ -1177,21 +1212,35 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 			wantFit = m.lastSurfaceFit
 		}
 	}
+	oversized := previewCols > 297 || previewRows > 297
+	if oversized {
+		wantMode = "glyph"
+	}
+	applyMode := func() {
+		if wantMode != m.appliedPicMode {
+			m.appliedPicMode = wantMode
+			switch wantMode {
+			case "glyph", "halfblock":
+				cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureGlyph))
+			case "kitty":
+				cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureKitty))
+			default:
+				cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureAuto))
+			}
+		}
+	}
+	if oversized {
+		// Switch out of Kitty before growing past the 297-cell placeholder grid.
+		applyMode()
+	}
 	if previewCols != m.lastSurfCols || previewRows != m.lastSurfRows {
 		m.lastSurfCols = previewCols
 		m.lastSurfRows = previewRows
 		cmds = append(cmds, m.surfacePic.SetSize(previewCols, previewRows))
 	}
-	if wantMode != m.appliedPicMode {
-		m.appliedPicMode = wantMode
-		switch wantMode {
-		case "glyph", "halfblock":
-			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureGlyph))
-		case "kitty":
-			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureKitty))
-		default:
-			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureAuto))
-		}
+	if !oversized {
+		// Shrink cell dimensions first so restoring Kitty passes geometry validation.
+		applyMode()
 	}
 	if wantFit != m.appliedPicFit {
 		m.appliedPicFit = wantFit
@@ -1210,7 +1259,7 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 // View implements tea.Model.
 func (m *Model) View() tea.View {
 	topBar := m.renderStudioBar(m.cols)
-	bodyH := max(6, m.rows-1)
+	bodyH := m.bodyHeight()
 	leftW, rightW := m.paneWidths()
 
 	var body string
@@ -1261,12 +1310,12 @@ func (m *Model) renderStudioBar(width int) string {
 		{id: "save", label: "Save" + dirtyMark},
 	}
 
-	curCol := lipgloss.Width(left)
+	curCol := ansi.StringWidth(left)
 	m.topButtons = m.topButtons[:0]
 	parts := []string{left}
 	for _, p := range pills {
 		txt := " " + p.label + " "
-		pw := len([]rune(txt))
+		pw := ansi.StringWidth(txt)
 		if curCol+pw+1 > width {
 			break
 		}

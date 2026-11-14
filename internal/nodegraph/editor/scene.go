@@ -433,6 +433,7 @@ type WireDragPreview struct {
 	AnchorType nodegraph.DataType
 	AnchorPos  Point
 	CursorPos  Point
+	SnapRadius float64
 	SnapTarget *PortAnchor
 	Kind       string
 }
@@ -937,7 +938,16 @@ func (sc *Scene) findPort(nodeID, portName string, isOutlet bool) (PortAnchor, b
 
 func (sc *Scene) findSnapPort(drag *WireDragPreview) *PortAnchor {
 	wantOutlet := !drag.FromOutlet
-	bestDist := PortHitRadius * 1.6
+	maxDist := max(PortHitRadius*1.6, drag.SnapRadius)
+	unconnectedSlack := 0.0
+	if !wantOutlet {
+		// When terminal cell quantization spans multiple stacked inlets on a card,
+		// prefer an open compatible inlet over an already-wired sibling inside the
+		// same snap neighborhood unless the connected inlet is the only one in range
+		// or much closer.
+		unconnectedSlack = max(PortRowHeight*0.85, maxDist*0.45)
+	}
+	bestScore := math.MaxFloat64
 	var best *PortAnchor
 	for i := len(sc.Nodes) - 1; i >= 0; i-- {
 		nb := &sc.Nodes[i]
@@ -954,8 +964,15 @@ func (sc *Scene) findSnapPort(drag *WireDragPreview) *PortAnchor {
 				continue
 			}
 			d := math.Hypot(p.Center.X-drag.CursorPos.X, p.Center.Y-drag.CursorPos.Y)
-			if d <= bestDist {
-				bestDist = d
+			if d > maxDist {
+				continue
+			}
+			score := d
+			if !wantOutlet && p.Connected {
+				score += unconnectedSlack
+			}
+			if score < bestScore {
+				bestScore = score
 				cp := *p
 				best = &cp
 			}
@@ -1148,6 +1165,445 @@ func (sc *Scene) HitTestScaled(wx, wy, portRadius, wireRadius float64) HitResult
 	}
 
 	return HitResult{Kind: HitNone}
+}
+
+// HitTestViewport resolves the topmost interactive element at (wx, wy) while
+// accounting for camera zoom (matching the vector renderer's LOD visibility and
+// painted header height) and terminal cell quantization (cellWorldW x cellWorldH
+// around the clicked cell center).
+func (sc *Scene) HitTestViewport(wx, wy, zoom, cellWorldW, cellWorldH float64) HitResult {
+	if sc == nil {
+		return HitResult{}
+	}
+	if zoom <= 0 || math.IsNaN(zoom) || math.IsInf(zoom, 0) {
+		zoom = 1.0
+	}
+	cellW := max(0.0, cellWorldW)
+	cellH := max(0.0, cellWorldH)
+	if math.IsNaN(cellW) || math.IsInf(cellW, 0) {
+		cellW = 0
+	}
+	if math.IsNaN(cellH) || math.IsInf(cellH, 0) {
+		cellH = 0
+	}
+	cellRect := Rect{
+		X: wx - cellW*0.5,
+		Y: wy - cellH*0.5,
+		W: cellW,
+		H: cellH,
+	}
+
+	// Pass 1a: Tight directional port socket check across visible nodes (picking
+	// closest socket center, tie-breaking by topmost draw order), unless an upper
+	// node's visible header badge or inline control explicitly contains (wx, wy).
+	bestPortDist := math.MaxFloat64
+	var bestPort *PortAnchor
+	for i := len(sc.Nodes) - 1; i >= 0; i-- {
+		nb := &sc.Nodes[i]
+		if nb.GroupHidden {
+			continue
+		}
+		if nodeControlContainsPoint(nb, wx, wy, zoom) {
+			break
+		}
+		if port, d, ok := portHitOnNode(nb, wx, wy, zoom, cellW, cellH); ok && d < bestPortDist-1e-6 {
+			bestPortDist = d
+			cp := port
+			bestPort = &cp
+		}
+	}
+	if bestPort != nil {
+		return HitResult{
+			Kind:   HitPort,
+			NodeID: bestPort.NodeID,
+			Port:   *bestPort,
+		}
+	}
+
+	// Pass 1b: Top-to-bottom exact z-order check for node cards containing (wx, wy).
+	for i := len(sc.Nodes) - 1; i >= 0; i-- {
+		nb := &sc.Nodes[i]
+		if nb.GroupHidden {
+			continue
+		}
+		if nb.Bounds.Contains(wx, wy) {
+			return resolveNodeHit(*nb, wx, wy, zoom, cellRect)
+		}
+	}
+
+	// Pass 2: Sub-cell quantization recovery when terminal cell midpoint (wx, wy)
+	// falls outside a sub-cell card (e.g. collapsed card on Retina or zoomed-out
+	// card smaller than one terminal cell) that is painted inside cellRect.
+	if cellRect.W > 0 && cellRect.H > 0 {
+		bestNodeIdx := -1
+		bestNodeDist := math.MaxFloat64
+		for i := len(sc.Nodes) - 1; i >= 0; i-- {
+			nb := &sc.Nodes[i]
+			if nb.GroupHidden || !cardQuantizedCellHit(wx, wy, cellRect, nb.Bounds) {
+				continue
+			}
+			d := pointToRectDist(wx, wy, nb.Bounds)
+			if d < bestNodeDist {
+				bestNodeDist = d
+				bestNodeIdx = i
+			}
+		}
+		if bestNodeIdx >= 0 {
+			nb := sc.Nodes[bestNodeIdx]
+			cx := clampFloat(wx, nb.Bounds.X+0.5, nb.Bounds.X+max(0.5, nb.Bounds.W-0.5))
+			cy := clampFloat(wy, nb.Bounds.Y+0.5, nb.Bounds.Y+max(0.5, nb.Bounds.H-0.5))
+			return resolveNodeHit(nb, cx, cy, zoom, cellRect)
+		}
+	}
+
+	// Pass 3: Wires (analytic distance to sampled cubic Bezier, bounded in world space).
+	wireR := max(WireHitThreshold, min(30.0, max(WireHitThreshold/zoom, math.Hypot(cellW, cellH)*0.48)))
+	bestWireDist := wireR
+	var hitWire *nodegraph.EdgeSpec
+	for i := len(sc.Wires) - 1; i >= 0; i-- {
+		w := sc.Wires[i]
+		if d := distanceToBezier(Point{X: wx, Y: wy}, w.FromPos, w.Ctrl1, w.Ctrl2, w.ToPos); d <= bestWireDist {
+			bestWireDist = d
+			cp := w.Edge
+			hitWire = &cp
+		}
+	}
+	if hitWire != nil {
+		return HitResult{
+			Kind: HitWire,
+			Edge: *hitWire,
+		}
+	}
+
+	// Pass 4: Group headers (or collapsed group pills), exact first then sub-cell Y overlap.
+	hdrHitH := max(GroupHeaderHeight, min(56.0, max(16.0/zoom, cellH*0.55)))
+	for i := len(sc.Groups) - 1; i >= 0; i-- {
+		gb := sc.Groups[i]
+		headerRect := Rect{X: gb.Bounds.X, Y: gb.Bounds.Y, W: gb.Bounds.W, H: hdrHitH}
+		if gb.Collapsed {
+			headerRect = gb.Bounds
+		}
+		if headerRect.Contains(wx, wy) {
+			toggle := gb.Bounds.W*zoom >= 42 && wx >= gb.Bounds.X+gb.Bounds.W-28
+			return HitResult{
+				Kind:           HitGroup,
+				GroupID:        gb.ID,
+				InHeader:       true,
+				ToggleCollapse: toggle,
+			}
+		}
+	}
+	if cellRect.W > 0 && cellRect.H > 0 {
+		bestGroupIdx := -1
+		bestGroupDist := math.MaxFloat64
+		for i := len(sc.Groups) - 1; i >= 0; i-- {
+			gb := sc.Groups[i]
+			headerRect := Rect{X: gb.Bounds.X, Y: gb.Bounds.Y, W: gb.Bounds.W, H: hdrHitH}
+			if gb.Collapsed {
+				headerRect = gb.Bounds
+			}
+			if !cardQuantizedCellHit(wx, wy, cellRect, headerRect) {
+				continue
+			}
+			if d := pointToRectDist(wx, wy, headerRect); d < bestGroupDist {
+				bestGroupDist = d
+				bestGroupIdx = i
+			}
+		}
+		if bestGroupIdx >= 0 {
+			gb := sc.Groups[bestGroupIdx]
+			toggle := gb.Bounds.W*zoom >= 42 && wx >= gb.Bounds.X+gb.Bounds.W-28
+			return HitResult{
+				Kind:           HitGroup,
+				GroupID:        gb.ID,
+				InHeader:       true,
+				ToggleCollapse: toggle,
+			}
+		}
+	}
+
+	return HitResult{Kind: HitNone}
+}
+
+func nodeControlContainsPoint(nb *NodeBox, wx, wy, zoom float64) bool {
+	if !nb.Bounds.Contains(wx, wy) {
+		return false
+	}
+	if nb.Bounds.W*zoom >= 42 {
+		collapseRect := nb.CollapseBadgeRect
+		if collapseRect.W <= 0 {
+			collapseRect = Rect{
+				X: nb.Bounds.X + nb.Bounds.W - 22,
+				Y: nb.Bounds.Y,
+				W: 22,
+				H: min(nb.Bounds.H, HeaderHeight),
+			}
+		}
+		if collapseRect.Contains(wx, wy) {
+			return true
+		}
+	}
+	if !nb.Collapsed && zoom >= 0.48 && nb.Bounds.W*zoom >= 84 {
+		for _, br := range []Rect{nb.PreviewBadgeRect, nb.ParamsBadgeRect, nb.ViewerBadgeRect} {
+			if br.W > 0 && br.Contains(wx, wy) {
+				return true
+			}
+		}
+	}
+	if !nb.Collapsed && zoom >= 0.42 && nb.ParamsOpen {
+		for rIdx := range nb.ParamRows {
+			if nb.ParamRows[rIdx].ControlRect.Contains(wx, wy) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func portHitOnNode(nb *NodeBox, wx, wy, zoom, cellW, cellH float64) (PortAnchor, float64, bool) {
+	if nodeControlContainsPoint(nb, wx, wy, zoom) {
+		return PortAnchor{}, 0, false
+	}
+
+	// Keep vertical port reach bounded near the card so large zoomed-out cells
+	// above or below a card never steal clicks from neighboring rows.
+	if wy < nb.Bounds.Y-max(PortHitRadius, cellH*0.52) || wy > nb.Bounds.Y+nb.Bounds.H+max(PortHitRadius, cellH*0.52) {
+		return PortAnchor{}, 0, false
+	}
+	// On expanded cards tall enough to separate the header band from port rows,
+	// clicks inside the upper header bar belong to the node header, never a port.
+	if !nb.Collapsed && (cellH <= 0 || nb.Bounds.H >= cellH*1.45) {
+		if wy < nb.Bounds.Y+HeaderHeight-max(3.0, cellH*0.18) {
+			return PortAnchor{}, 0, false
+		}
+	}
+
+	// Outside the card border there is no body competition, so allow comfortable reach.
+	// Inside the card border:
+	// - Below zoom 0.30 (overview mode where port labels are hidden) or when the entire
+	//   card is narrower than ~2.8 terminal cells, keep inward reach at the border so
+	//   cells centered inside the card always select/drag the node rather than detaching wires.
+	// - Otherwise allow up to half a terminal cell inward while always preserving at least
+	//   max(cellW*1.2, 56% of card width) in the card center for node selection/dragging.
+	outerRX := max(PortHitRadius, cellW*0.60, min(36.0, 9.0/zoom))
+	var innerRXIn, innerRXOut float64
+	switch {
+	case zoom < 0.30 || (cellW > 0 && nb.Bounds.W < cellW*2.8):
+		innerRXIn = min(6.0, nb.Bounds.W*0.04)
+		innerRXOut = min(5.0, nb.Bounds.W*0.04)
+	case nb.Collapsed:
+		// On collapsed cards, outlets sit at (X+W, Y+15) right next to the '▸' expand
+		// glyph at [X+W-22, X+W-4]; keep inward outlet reach on the border so '▸' works.
+		innerRXIn = min(max(6.0, cellW*0.52), nb.Bounds.W*0.18)
+		innerRXOut = min(5.0, nb.Bounds.W*0.08)
+	default:
+		maxInner := max(6.0, (nb.Bounds.W-max(cellW*1.2, nb.Bounds.W*0.56))*0.5)
+		innerRXIn = min(maxInner, max(PortHitRadius, cellW*0.52, min(18.0, 6.5/zoom)))
+		innerRXOut = innerRXIn
+	}
+	portRY := max(PortHitRadius, cellH*0.55, min(PortRowHeight*0.80, 9.0/zoom))
+	maxDiag := math.Hypot(outerRX, portRY)
+
+	bestDist := maxDiag
+	var hit *PortAnchor
+
+	for j := range nb.Outlets {
+		p := &nb.Outlets[j]
+		dxIn := p.Center.X - wx
+		dxOut := wx - p.Center.X
+		if dxIn > innerRXOut || dxOut > outerRX || math.Abs(wy-p.Center.Y) > portRY {
+			continue
+		}
+		if d := math.Hypot(wx-p.Center.X, wy-p.Center.Y); d <= bestDist {
+			bestDist = d
+			cp := *p
+			hit = &cp
+		}
+	}
+	for j := range nb.Inlets {
+		p := &nb.Inlets[j]
+		dxIn := wx - p.Center.X
+		dxOut := p.Center.X - wx
+		if dxIn > innerRXIn || dxOut > outerRX || math.Abs(wy-p.Center.Y) > portRY {
+			continue
+		}
+		if d := math.Hypot(wx-p.Center.X, wy-p.Center.Y); d <= bestDist {
+			bestDist = d
+			cp := *p
+			hit = &cp
+		}
+	}
+	if hit == nil {
+		return PortAnchor{}, 0, false
+	}
+	return *hit, bestDist, true
+}
+
+func resolveNodeHit(nb NodeBox, wx, wy, zoom float64, cellRect Rect) HitResult {
+	effectiveHdrH := min(nb.Bounds.H, max(HeaderHeight, 13.0/zoom))
+	inHeader := wy <= nb.Bounds.Y+effectiveHdrH
+
+	// 1. Header badges & collapse toggle (gated by the same LOD visibility thresholds as render_vector.go).
+	showCollapse := nb.Bounds.W*zoom >= 42
+	showBadges := !nb.Collapsed && zoom >= 0.48 && nb.Bounds.W*zoom >= 84
+	type badgeCandidate struct {
+		kind string
+		rect Rect
+	}
+	var candidates []badgeCandidate
+	if showCollapse {
+		collapseRect := nb.CollapseBadgeRect
+		if collapseRect.W <= 0 {
+			collapseRect = Rect{
+				X: nb.Bounds.X + nb.Bounds.W - 22,
+				Y: nb.Bounds.Y,
+				W: 22,
+				H: min(nb.Bounds.H, HeaderHeight),
+			}
+		}
+		candidates = append(candidates, badgeCandidate{kind: "collapse", rect: collapseRect})
+	}
+	if showBadges {
+		if nb.PreviewBadgeRect.W > 0 {
+			candidates = append(candidates, badgeCandidate{kind: "preview", rect: nb.PreviewBadgeRect})
+		}
+		if nb.ParamsBadgeRect.W > 0 {
+			candidates = append(candidates, badgeCandidate{kind: "params", rect: nb.ParamsBadgeRect})
+		}
+		if nb.ViewerBadgeRect.W > 0 {
+			candidates = append(candidates, badgeCandidate{kind: "viewer", rect: nb.ViewerBadgeRect})
+		}
+	}
+
+	bestBadgeKind := ""
+	bestBadgeDist := math.MaxFloat64
+	bestBadgeCenterDist := math.MaxFloat64
+	for _, c := range candidates {
+		exact := c.rect.Contains(wx, wy)
+		// At low zoom (<0.45) require an exact hit on Collapse so clicking small overview cards selects/drags cleanly.
+		if !exact && (zoom < 0.45 || !subControlOverlapsCell(cellRect, c.rect)) {
+			continue
+		}
+		d := pointToRectDist(wx, wy, c.rect)
+		cd := math.Hypot(wx-(c.rect.X+c.rect.W*0.5), wy-(c.rect.Y+c.rect.H*0.5))
+		if d < bestBadgeDist-1e-6 || (math.Abs(d-bestBadgeDist) <= 1e-6 && cd < bestBadgeCenterDist) {
+			bestBadgeDist = d
+			bestBadgeCenterDist = cd
+			bestBadgeKind = c.kind
+		}
+	}
+
+	// 2. Inline parameter & preview drawer controls (drawn when !nb.Collapsed && zoom >= 0.42).
+	if !nb.Collapsed && zoom >= 0.42 {
+		bestRowIdx := -1
+		bestRowDist := bestBadgeDist
+		for rIdx := range nb.ParamRows {
+			row := nb.ParamRows[rIdx]
+			if !nb.ParamsOpen {
+				break
+			}
+			if !row.ControlRect.Contains(wx, wy) && !subControlOverlapsCell(cellRect, row.ControlRect) {
+				continue
+			}
+			if d := pointToRectDist(wx, wy, row.ControlRect); d < bestRowDist-1e-6 {
+				bestRowDist = d
+				bestRowIdx = rIdx
+			}
+		}
+		if bestRowIdx >= 0 {
+			row := nb.ParamRows[bestRowIdx]
+			cx := clampFloat(wx, row.ControlRect.X+0.5, row.ControlRect.X+max(0.5, row.ControlRect.W-0.5))
+			cy := clampFloat(wy, row.ControlRect.Y+0.5, row.ControlRect.Y+max(0.5, row.ControlRect.H-0.5))
+			act := classifyInlineParamHit(row, cx, cy)
+			if act != ParamActionNone {
+				cp := row
+				return HitResult{
+					Kind:        HitNode,
+					NodeID:      nb.ID,
+					ParamKey:    row.Key,
+					ParamAction: act,
+					ParamRow:    &cp,
+				}
+			}
+		}
+
+		if bestBadgeKind == "" {
+			if nb.ParamsOpen && nb.ParamsHeaderRect.W > 0 && (nb.ParamsHeaderRect.Contains(wx, wy) || subControlOverlapsCell(cellRect, nb.ParamsHeaderRect)) {
+				return HitResult{
+					Kind:         HitNode,
+					NodeID:       nb.ID,
+					ToggleParams: true,
+				}
+			}
+			if nb.PreviewOpen && nb.PreviewHeaderRect.W > 0 && (nb.PreviewHeaderRect.Contains(wx, wy) || subControlOverlapsCell(cellRect, nb.PreviewHeaderRect)) {
+				return HitResult{
+					Kind:          HitNode,
+					NodeID:        nb.ID,
+					TogglePreview: true,
+				}
+			}
+		}
+	}
+
+	if bestBadgeKind != "" {
+		return HitResult{
+			Kind:           HitNode,
+			NodeID:         nb.ID,
+			InHeader:       true,
+			ToggleCollapse: bestBadgeKind == "collapse",
+			TogglePreview:  bestBadgeKind == "preview",
+			ToggleParams:   bestBadgeKind == "params",
+			ToggleViewer:   bestBadgeKind == "viewer",
+		}
+	}
+
+	return HitResult{
+		Kind:     HitNode,
+		NodeID:   nb.ID,
+		InHeader: inHeader,
+	}
+}
+
+func cardQuantizedCellHit(wx, wy float64, cell, target Rect) bool {
+	if !rectOverlapsCell(cell, target) {
+		return false
+	}
+	// On any axis where target spans >= 1.15 terminal cells, at least one cell
+	// midpoint is guaranteed to fall inside target, so require the cursor midpoint
+	// on that axis to stay inside target (preventing large cards/groups from
+	// stealing empty-canvas marquee clicks next to their borders). When target is
+	// smaller than ~1 cell on an axis (e.g. collapsed card on Retina or zoomed-out
+	// overview card, or a sub-cell header badge sticking near the top edge), cell
+	// overlap recovers the hit cleanly.
+	hitX := (wx >= target.X && wx <= target.X+target.W) || target.W < cell.W*1.15
+	hitY := (wy >= target.Y && wy <= target.Y+target.H) || target.H < cell.H*1.15 ||
+		(wy < target.Y && target.Y-wy <= min(cell.H*0.5, HeaderHeight*0.6))
+	return hitX && hitY
+}
+
+func rectOverlapsCell(cell, target Rect) bool {
+	if cell.W <= 0 || cell.H <= 0 || target.W <= 0 || target.H <= 0 {
+		return false
+	}
+	return cell.X < target.X+target.W &&
+		cell.X+cell.W > target.X &&
+		cell.Y < target.Y+target.H &&
+		cell.Y+cell.H > target.Y
+}
+
+func subControlOverlapsCell(cell, ctrl Rect) bool {
+	if !rectOverlapsCell(cell, ctrl) {
+		return false
+	}
+	ovW := min(cell.X+cell.W, ctrl.X+ctrl.W) - max(cell.X, ctrl.X)
+	ovH := min(cell.Y+cell.H, ctrl.Y+ctrl.H) - max(cell.Y, ctrl.Y)
+	return ovW >= min(ctrl.W*0.25, cell.W*0.25) && ovH >= min(ctrl.H*0.25, cell.H*0.25)
+}
+
+func pointToRectDist(px, py float64, r Rect) float64 {
+	dx := max(0.0, max(r.X-px, px-(r.X+r.W)))
+	dy := max(0.0, max(r.Y-py, py-(r.Y+r.H)))
+	return math.Hypot(dx, dy)
 }
 
 // AutoLayoutOps computes deterministic left-to-right topological column

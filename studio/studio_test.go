@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -970,5 +971,247 @@ edges:
 	view := st.View().Content
 	if lines := strings.Split(view, "\n"); len(lines) != 30 {
 		t.Fatalf("expected exact 30 rows in Studio View(), got %d", len(lines))
+	}
+}
+
+func pumpStudioCmds(st *Model, cmd tea.Cmd, maxRounds int) {
+	queue := []tea.Cmd{cmd}
+	for round := 0; round < maxRounds && len(queue) > 0; round++ {
+		cur := queue
+		queue = nil
+		for _, c := range cur {
+			if c == nil {
+				continue
+			}
+			msg := c()
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			// Skip blocking engine wait pump ticks in synchronous UI command drain.
+			if _, isPump := msg.(pumpTickMsg); isPump {
+				continue
+			}
+			_, next := st.Update(msg)
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+	}
+}
+
+func TestStudioResizeZoomAndLayoutSwitchMouseHitPoints(t *testing.T) {
+	specPath := filepath.Join(t.TempDir(), "studio-resize-zoom.yaml")
+	rawYAML := []byte(`version: 1
+name: studio-resize-zoom
+nodes:
+  video:
+    type: source/video@1
+    params:
+      fps: 0
+      height: 48
+      source: synth:cyber
+      width: 80
+    ui: {x: 40, y: 60}
+  srt:
+    type: source/subtitles@1
+    params:
+      path: synth:chorus
+    ui: {x: 40, y: 260}
+  cue_sync:
+    type: transform/cue-sync@1
+    ui: {x: 340, y: 180}
+  lyrics_fx:
+    type: transform/tuiffects@1
+    params:
+      box_height: 8
+      box_width: 48
+    ui: {x: 640, y: 180}
+  stage_out:
+    type: surface/video@1
+    capabilities:
+      - gpu
+    params:
+      columns: 44
+      fit: cover
+      hud: false
+      max_rows: 16
+      mode: glyph
+    ui: {x: 960, y: 120}
+edges:
+  - from: srt.cues
+    to: cue_sync.cues
+  - from: video.meta
+    to: cue_sync.meta
+  - from: cue_sync.cue
+    to: lyrics_fx.cue
+  - from: video.frame
+    to: stage_out.texture
+  - from: video.meta
+    to: stage_out.meta
+`)
+	if err := os.WriteFile(specPath, rawYAML, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	spec, err := nodegraph.ParseYAML(rawYAML)
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 18, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec: spec,
+		SpecPath:    specPath,
+		Catalog:     nodes.DefaultCatalog(),
+		Policy: nebula.Policy{
+			Grants:     []nodegraph.Capability{{Kind: "gpu"}},
+			GPUBackend: nebula.GPUBackendSoftware,
+		},
+		Clock:  clk,
+		Mode:   editor.RenderVector,
+		Layout: LayoutSplit,
+		Width:  132,
+		Height: 38,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	_, c := st.Update(tea.WindowSizeMsg{Width: 132, Height: 38})
+	pumpStudioCmds(st, c, 24)
+	_ = st.Editor().Picture().SetCellSize(18, 40) // Retina terminal font metrics
+
+	// 1. Trigger an in-flight Vector canvas update, immediately switch to LayoutOutputFull,
+	// drain async ntpicture jobs, then switch back to LayoutSplit (exact same leftW x bodyH!):
+	// editor.Picture() MUST NOT deadlock Busy==true and MUST restore Visible()==true!
+	zoomCmd := st.Editor().ZoomBy(0.85)
+	_, outLayoutCmd := st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // Split -> GraphFull
+	pumpStudioCmds(st, outLayoutCmd, 12)
+	_, outLayoutCmd = st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // GraphFull -> OutputFull (while zoomCmd in flight!)
+	pumpStudioCmds(st, tea.Batch(zoomCmd, outLayoutCmd), 32)
+	if st.Editor().Picture().Status().Busy {
+		t.Fatal("regression: editor Picture stayed Busy==true while in LayoutOutputFull (async job dropped!)")
+	}
+	_, backSplitCmd := st.Update(tea.KeyPressMsg{Code: '\\', Text: "\\"}) // OutputFull -> Split
+	pumpStudioCmds(st, backSplitCmd, 24)
+	if !st.Editor().Picture().Visible() {
+		t.Fatal("regression: editor Picture stayed Visible()==false after returning from LayoutOutputFull to LayoutSplit")
+	}
+
+	// 2. Resize torture sequence (normal -> Retina large -> 320x72 ultrawide >297 Kitty limit -> compact -> split divider drag)
+	// combined with MouseWheel zoom-out and zoom-in!
+	for _, sz := range [][2]int{{168, 46}, {320, 72}, {88, 24}, {144, 40}} {
+		_, rc := st.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		pumpStudioCmds(st, rc, 24)
+		lines := strings.Split(st.View().Content, "\n")
+		if len(lines) != sz[1] {
+			t.Fatalf("resize %dx%d produced %d lines, want %d", sz[0], sz[1], len(lines), sz[1])
+		}
+	}
+
+	// Drag split divider 6 columns to the left, then zoom out & back in with MouseWheel over the canvas.
+	leftW, _ := st.paneWidths()
+	st.Update(tea.MouseClickMsg{X: leftW, Y: 10, Button: tea.MouseLeft})
+	_, divCmd := st.Update(tea.MouseMotionMsg{X: leftW - 6, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: leftW - 6, Y: 10, Button: tea.MouseLeft})
+	pumpStudioCmds(st, divCmd, 20)
+
+	for range 6 {
+		_, wc := st.Update(tea.MouseWheelMsg{X: 28, Y: 16, Button: tea.MouseWheelDown})
+		pumpStudioCmds(st, wc, 8)
+	}
+	for range 3 {
+		_, wc := st.Update(tea.MouseWheelMsg{X: 28, Y: 16, Button: tea.MouseWheelUp})
+		pumpStudioCmds(st, wc, 8)
+	}
+
+	// Helper converting world coordinates into Studio terminal screen coordinates (col, row).
+	worldToStudioCell := func(wx, wy float64) (int, int) {
+		edLeftW, _ := st.paneWidths()
+		bodyH := st.bodyHeight()
+		edBodyRows := max(1, bodyH-2)
+		cw, ch := st.Editor().Picture().CellPixelSize()
+		pxW := max(64, edLeftW*cw)
+		pxH := max(64, edBodyRows*ch)
+		if maxEdge := max(pxW, pxH); maxEdge > editor.MaxVectorEdgePx {
+			scale := float64(editor.MaxVectorEdgePx) / float64(maxEdge)
+			pxW = max(64, int(math.Round(float64(pxW)*scale)))
+			pxH = max(64, int(math.Round(float64(pxH)*scale)))
+		}
+		sp := st.Editor().Camera().WorldToScreen(wx, wy)
+		col := int(math.Floor(sp.X / (float64(pxW) / float64(edLeftW))))
+		row := int(math.Floor(sp.Y/(float64(pxH)/float64(edBodyRows)))) + 2 // +1 Studio top bar, +1 Editor header bar
+		return col, row
+	}
+
+	// 3. Click and drag "lyrics_fx" node header after all resizes + divider drag + wheel zooms:
+	// must select "lyrics_fx", move its UI position, and NOT unplug cue_sync.cue -> lyrics_fx.cue!
+	lBox := st.Editor().Scene().Nodes[st.Editor().Scene().NodeByID["lyrics_fx"]]
+	nx, ny := worldToStudioCell(lBox.Bounds.X+lBox.Bounds.W*0.42, lBox.Bounds.Y+14)
+	st.Update(tea.MouseClickMsg{X: nx, Y: ny, Button: tea.MouseLeft})
+	st.Update(tea.MouseMotionMsg{X: nx + 3, Y: ny + 2, Button: tea.MouseLeft})
+	_, relCmd := st.Update(tea.MouseReleaseMsg{X: nx + 3, Y: ny + 2, Button: tea.MouseLeft})
+	pumpStudioCmds(st, relCmd, 16)
+
+	if gotSel := st.Editor().Selection().PrimaryNode(); gotSel != "lyrics_fx" {
+		t.Fatalf("expected clicking lyrics_fx after resize+zoom to select 'lyrics_fx', got %q", gotSel)
+	}
+	if !st.dirtyDisk {
+		t.Fatal("expected dragging lyrics_fx node to mark Studio dirtyDisk=true")
+	}
+
+	// 4. Drag a wire from lyrics_fx.overlay outlet -> stage_out.overlay inlet at zoomed-out camera!
+	lBox = st.Editor().Scene().Nodes[st.Editor().Scene().NodeByID["lyrics_fx"]]
+	sBox := st.Editor().Scene().Nodes[st.Editor().Scene().NodeByID["stage_out"]]
+	var fromOut, toIn editor.PortAnchor
+	for _, out := range lBox.Outlets {
+		if out.Name == "overlay" {
+			fromOut = out
+		}
+	}
+	for _, in := range sBox.Inlets {
+		if in.Name == "overlay" {
+			toIn = in
+		}
+	}
+	ox, oy := worldToStudioCell(fromOut.Center.X, fromOut.Center.Y)
+	ix, iy := worldToStudioCell(toIn.Center.X, toIn.Center.Y)
+	st.Update(tea.MouseClickMsg{X: ox, Y: oy, Button: tea.MouseLeft})
+	st.Update(tea.MouseMotionMsg{X: ix, Y: iy, Button: tea.MouseLeft})
+	_, wireCmd := st.Update(tea.MouseReleaseMsg{X: ix, Y: iy, Button: tea.MouseLeft})
+	pumpStudioCmds(st, wireCmd, 16)
+
+	wantOverlayEdge := nodegraph.EdgeSpec{
+		From: nodegraph.PortRef{Node: "lyrics_fx", Port: "overlay"},
+		To:   nodegraph.PortRef{Node: "stage_out", Port: "overlay"},
+	}
+	if !slices.Contains(st.Editor().Spec().Edges, wantOverlayEdge) {
+		t.Fatalf("expected mouse wire drag after resize+zoom to connect %v; edges=%v", wantOverlayEdge, st.Editor().Spec().Edges)
+	}
+
+	// 5. Click top-bar "Save*" pill right after wide-rune "⚡Bang" — verifies exact display-width hit bounds!
+	_ = st.View()
+	var saveBtn *topBarButton
+	for i := range st.topButtons {
+		if st.topButtons[i].id == "save" {
+			saveBtn = &st.topButtons[i]
+			break
+		}
+	}
+	if saveBtn == nil {
+		t.Fatal("expected 'save' button in Studio topButtons")
+	}
+	// Click the very first column of "Save*" (which previously missed due to ⚡ rune width 2 vs 1!).
+	st.Update(tea.MouseClickMsg{X: saveBtn.startCol, Y: 0, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: saveBtn.startCol, Y: 0, Button: tea.MouseLeft})
+	if st.dirtyDisk {
+		t.Fatal("regression: clicking startCol of Save* pill after ⚡Bang failed to save spec (wide-rune column drift!)")
 	}
 }

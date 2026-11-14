@@ -270,7 +270,7 @@ func (m *Model) dockScreenBounds() (x, y, w, h int, visible bool) {
 	if rightW <= 0 {
 		return 0, 0, 0, 0, false
 	}
-	bodyH := max(6, m.rows-1)
+	bodyH := m.bodyHeight()
 	hdrRows, contentRows, dockRows := m.rightPaneLayout(bodyH)
 	if dockRows <= 0 {
 		return 0, 0, 0, 0, false

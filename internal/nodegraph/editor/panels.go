@@ -14,6 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"nimbleterminal.dev/nebula/internal/nodegraph"
 )
@@ -903,6 +904,10 @@ func (m *Model) handleFieldEditKey(ev tea.KeyPressMsg) tea.Cmd {
 // Chrome & Side Panel Views
 
 func (m *Model) renderHeaderBar(width int) string {
+	if width <= 0 {
+		m.headerButtons = m.headerButtons[:0]
+		return ""
+	}
 	syncBadge := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#052E16")).
@@ -952,13 +957,13 @@ func (m *Model) renderHeaderBar(width int) string {
 		{id: "help", label: "?"},
 	}
 
-	curCol := lipgloss.Width(syncBadge) + lipgloss.Width(title)
+	curCol := ansi.StringWidth(syncBadge) + ansi.StringWidth(title)
 	m.headerButtons = m.headerButtons[:0]
 	parts := []string{syncBadge, title}
 
 	for _, b := range buttons {
 		text := " " + b.label + " "
-		pillW := len([]rune(text))
+		pillW := ansi.StringWidth(text)
 		if curCol+pillW+1 > width {
 			break
 		}
@@ -994,14 +999,24 @@ func (m *Model) renderHeaderBar(width int) string {
 	}
 
 	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
-	return lipgloss.NewStyle().
+	if ansi.StringWidth(row) > width {
+		row = ansi.Truncate(row, width, "")
+	}
+	rendered := lipgloss.NewStyle().
 		Width(width).
 		MaxWidth(width).
 		Background(lipgloss.Color("#0F172A")).
 		Render(row)
+	if idx := strings.IndexByte(rendered, '\n'); idx >= 0 {
+		rendered = rendered[:idx]
+	}
+	return rendered
 }
 
 func (m *Model) renderFooterBar(width int) string {
+	if width <= 0 {
+		return ""
+	}
 	msg := m.statusMsg
 	fg := "#94A3B8"
 	if m.lastErr != nil {
@@ -1030,10 +1045,16 @@ func (m *Model) renderFooterBar(width int) string {
 	if idx := strings.IndexByte(rendered, '\n'); idx >= 0 {
 		rendered = rendered[:idx]
 	}
+	if ansi.StringWidth(rendered) > width {
+		rendered = ansi.Truncate(rendered, width, "")
+	}
 	return rendered
 }
 
 func (m *Model) renderSidePanel(cols, rows int) string {
+	if cols <= 0 || rows <= 0 {
+		return ""
+	}
 	var lines []string
 	var headerTitle string
 	headerColor := color.NRGBA{R: 30, G: 41, B: 59, A: 255}
@@ -1042,29 +1063,34 @@ func (m *Model) renderSidePanel(cols, rows int) string {
 	case focusPalette:
 		headerTitle = "NODE PALETTE"
 		headerColor = rgb(67, 56, 202)
-		lines = m.renderPaletteLines(cols - 2)
+		lines = m.renderPaletteLines(max(1, cols-2))
 	case focusQuickConnect:
 		headerTitle = "QUICK CONNECT"
 		headerColor = rgb(14, 116, 144)
-		lines = m.renderQuickConnectLines(cols - 2)
+		lines = m.renderQuickConnectLines(max(1, cols-2))
 	case focusHelp:
 		headerTitle = "EDITOR SHORTCUTS"
 		headerColor = rgb(51, 65, 85)
-		lines = m.renderHelpLines(cols - 2)
+		lines = m.renderHelpLines(max(1, cols-2))
 	default:
 		headerTitle = "INSPECTOR"
 		if m.focus == focusInspector {
 			headerColor = rgb(2, 132, 199)
 		}
-		lines = m.renderInspectorLines(cols - 2)
+		lines = m.renderInspectorLines(max(1, cols-2))
 	}
 
-	innerHdrW := max(4, cols-2)
+	innerHdrW := max(1, cols-2)
 	closeBtn := "[×]"
-	maxTitle := max(1, innerHdrW-len([]rune(closeBtn))-1)
-	titleTrim := truncateASCII(headerTitle, maxTitle)
-	pad := max(1, innerHdrW-len([]rune(titleTrim))-len([]rune(closeBtn)))
-	hdrLine := titleTrim + strings.Repeat(" ", pad) + closeBtn
+	var hdrLine string
+	if innerHdrW <= ansi.StringWidth(closeBtn) {
+		hdrLine = ansi.Truncate(closeBtn, innerHdrW, "")
+	} else {
+		maxTitle := max(1, innerHdrW-ansi.StringWidth(closeBtn)-1)
+		titleTrim := truncateASCII(headerTitle, maxTitle)
+		pad := max(1, innerHdrW-ansi.StringWidth(titleTrim)-ansi.StringWidth(closeBtn))
+		hdrLine = ansi.Truncate(titleTrim+strings.Repeat(" ", pad)+closeBtn, innerHdrW, "")
+	}
 
 	hdrStyle := lipgloss.NewStyle().
 		Width(cols).
@@ -1082,13 +1108,21 @@ func (m *Model) renderSidePanel(cols, rows int) string {
 		Padding(0, 1)
 
 	out := make([]string, 0, rows)
-	out = append(out, hdrStyle.Render(hdrLine))
+	firstRow := firstLine(hdrStyle.Render(hdrLine))
+	if ansi.StringWidth(firstRow) > cols {
+		firstRow = ansi.Truncate(firstRow, cols, "")
+	}
+	out = append(out, firstRow)
 	for i := 0; i < rows-1; i++ {
 		line := ""
 		if i < len(lines) {
 			line = lines[i]
 		}
-		out = append(out, bodyStyle.Render(padOrTruncate(line, max(1, cols-2))))
+		rendered := firstLine(bodyStyle.Render(padOrTruncate(line, max(1, cols-2))))
+		if ansi.StringWidth(rendered) > cols {
+			rendered = ansi.Truncate(rendered, cols, "")
+		}
+		out = append(out, rendered)
 	}
 	return strings.Join(out, "\n")
 }

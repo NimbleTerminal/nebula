@@ -10,6 +10,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"nimbleterminal.dev/ntcanvas"
 )
 
@@ -629,18 +630,17 @@ func setClippedRowText(grid *ntcanvas.GraphemeGrid, minCol, maxCol, row int, tex
 	grid.SetTextWithStyle(image.Pt(start, row), string(slice), style)
 }
 
-func truncateASCII(s string, maxChars int) string {
-	if maxChars <= 0 {
+func truncateASCII(s string, maxCols int) string {
+	if maxCols <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= maxChars {
+	if ansi.StringWidth(s) <= maxCols {
 		return s
 	}
-	if maxChars <= 1 {
-		return string(r[:maxChars])
+	if maxCols <= 1 {
+		return ansi.Truncate(s, maxCols, "")
 	}
-	return string(r[:maxChars-1]) + "…"
+	return ansi.Truncate(s, maxCols, "…")
 }
 
 func padOrTruncate(s string, width int) string {
@@ -648,9 +648,9 @@ func padOrTruncate(s string, width int) string {
 		return ""
 	}
 	t := truncateASCII(s, width)
-	r := []rune(t)
-	if len(r) < width {
-		return t + strings.Repeat(" ", width-len(r))
+	w := ansi.StringWidth(t)
+	if w < width {
+		return t + strings.Repeat(" ", width-w)
 	}
 	return t
 }
