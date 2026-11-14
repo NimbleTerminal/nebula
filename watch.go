@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // DefaultWatchInterval is the default polling cadence for WatchSpecFile.

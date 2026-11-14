@@ -9,7 +9,7 @@ import (
 	"math"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // TimelineLFOID is the node type identifier for the PTS-locked envelope & LFO modulator.

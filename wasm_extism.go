@@ -23,8 +23,8 @@ import (
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/sys"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/internal/wasmabi"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 var (

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // HTTPSourceID is the node type identifier for the capability-scoped HTTP poller.

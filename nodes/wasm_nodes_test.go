@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestWASMHNTypesetterParityWithNativeGo(t *testing.T) {

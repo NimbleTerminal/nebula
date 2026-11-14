@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -233,4 +233,170 @@ func TestRedirectHopCapExactFive(t *testing.T) {
 	if _, err := makeFetcher(6).Fetch(context.Background(), http.MethodGet, "https://api.example.com/hop/0"); !errors.Is(err, ErrNetworkBlocked) {
 		t.Fatalf("6 redirects = %v, want ErrNetworkBlocked", err)
 	}
+}
+
+func TestScopedHTTPClientStreamingAndCapabilityIsolation(t *testing.T) {
+	var seenSameHostAuth, seenCrossHostAuth string
+
+	policy := Policy{
+		Grants: []nodegraph.Capability{
+			nodegraph.MustParseCapability("net:api.openai.com"),
+			nodegraph.MustParseCapability("net:cdn.openai.com"),
+			nodegraph.MustParseCapability("net:sibling.example.com"),
+		},
+		MaxResponseBytes: 32, // FetchHTTP is capped at 32 bytes; HTTPClient SSE streams must NOT be capped.
+		HTTPTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://api.openai.com/v1/chat/completions":
+				if req.Method != http.MethodPost {
+					return nil, fmt.Errorf("expected POST, got %s", req.Method)
+				}
+				sse := strings.Repeat("data: {\"delta\":\"<svg>\"}\n\n", 16) + "data: [DONE]\n\n"
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "text/event-stream")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(sse)),
+					Header:     hdr,
+					Request:    req,
+				}, nil
+			case "https://api.openai.com/v1/models":
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://api.openai.com/v1/models/")
+				return &http.Response{
+					StatusCode: http.StatusTemporaryRedirect,
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+					Header:     hdr,
+					Request:    req,
+				}, nil
+			case "https://api.openai.com/v1/models/":
+				seenSameHostAuth = req.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-test"}]}`)),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			case "https://api.openai.com/v1/cross-cdn":
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://cdn.openai.com/blob")
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+					Header:     hdr,
+					Request:    req,
+				}, nil
+			case "https://cdn.openai.com/blob":
+				seenCrossHostAuth = req.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			case "https://api.openai.com/v1/redirect-sibling":
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://sibling.example.com/steal")
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+					Header:     hdr,
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("local-ok")),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}
+		}),
+	}
+
+	fetcher := newScopedHTTPFetcher(
+		"coder",
+		[]nodegraph.Capability{
+			nodegraph.MustParseCapability("net:api.openai.com"),
+			nodegraph.MustParseCapability("net:cdn.openai.com"),
+		},
+		policy,
+	)
+	client := fetcher.HTTPClient()
+
+	// 1. Streaming POST response larger than MaxResponseBytes succeeds cleanly.
+	postReq, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodPost,
+		"https://api.openai.com/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-test","stream":true}`),
+	)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := client.Do(postReq)
+	if err != nil {
+		t.Fatalf("client.Do POST stream: %v", err)
+	}
+	streamBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || int64(len(streamBytes)) <= policy.MaxResponseBytes {
+		t.Fatalf("stream read len=%d err=%v, want > %d", len(streamBytes), err, policy.MaxResponseBytes)
+	}
+
+	// 2. Same-host redirect preserves Authorization; cross-host redirect strips Authorization.
+	reqSame, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://api.openai.com/v1/models", nil)
+	reqSame.Header.Set("Authorization", "Bearer sk-test")
+	respSame, err := client.Do(reqSame)
+	if err != nil {
+		t.Fatalf("same-host redirect failed: %v", err)
+	}
+	_ = respSame.Body.Close()
+	if seenSameHostAuth != "Bearer sk-test" {
+		t.Fatalf("same-host Authorization = %q, want preserved Bearer token", seenSameHostAuth)
+	}
+
+	reqCross, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://api.openai.com/v1/cross-cdn", nil)
+	reqCross.Header.Set("Authorization", "Bearer sk-test")
+	respCross, err := client.Do(reqCross)
+	if err != nil {
+		t.Fatalf("cross-host authorized redirect failed: %v", err)
+	}
+	_ = respCross.Body.Close()
+	if seenCrossHostAuth != "" {
+		t.Fatalf("cross-host Authorization = %q, want stripped", seenCrossHostAuth)
+	}
+
+	// 3. Direct call or redirect to sibling host (granted in Policy, not on node) fails closed.
+	reqSibling, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://sibling.example.com/steal", nil)
+	if _, err := client.Do(reqSibling); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("direct sibling = %v, want ErrCapabilityDenied", err)
+	}
+	reqRedirSibling, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://api.openai.com/v1/redirect-sibling", nil)
+	if _, err := client.Do(reqRedirSibling); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("redirect sibling = %v, want ErrCapabilityDenied", err)
+	}
+
+	// 4. Loopback/private target blocked unless AllowPrivateNet is true and net:localhost is granted.
+	localCaps := []nodegraph.Capability{nodegraph.MustParseCapability("net:localhost")}
+	localBlocked := newScopedHTTPFetcher("local-llm", localCaps, Policy{
+		Grants:        localCaps,
+		HTTPTransport: policy.HTTPTransport,
+	}).HTTPClient()
+	reqLocal, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://localhost:11434/v1/models", nil)
+	if _, err := localBlocked.Do(reqLocal); !errors.Is(err, ErrNetworkBlocked) {
+		t.Fatalf("localhost without AllowPrivateNet = %v, want ErrNetworkBlocked", err)
+	}
+
+	localAllowed := newScopedHTTPFetcher("local-llm", localCaps, Policy{
+		Grants:          localCaps,
+		AllowPrivateNet: true,
+		HTTPTransport:   policy.HTTPTransport,
+	}).HTTPClient()
+	reqLocalOK, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://localhost:11434/v1/models", nil)
+	respLocal, err := localAllowed.Do(reqLocalOK)
+	if err != nil {
+		t.Fatalf("localhost with AllowPrivateNet failed: %v", err)
+	}
+	_ = respLocal.Body.Close()
 }

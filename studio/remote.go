@@ -12,7 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // ErrStudioClosed is returned when a remote bridge request arrives after Studio shutdown.

@@ -10,7 +10,7 @@ import (
 	"sync"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // GPUFilterID is the node type identifier for the GPU post-processing filter node.

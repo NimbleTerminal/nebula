@@ -15,7 +15,7 @@ import (
 	"nimbleterminal.dev/ntvideo"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // SubtitleSourceID is the node type identifier for the SRT / WebVTT subtitle source.

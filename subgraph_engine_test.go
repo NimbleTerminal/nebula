@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func buildSubgraphTestCatalog(t *testing.T, offsetCreated *atomic.Int64, scaleCreated *atomic.Int64) *Catalog {

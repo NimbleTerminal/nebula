@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/ngmcp"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/ngmcp"
 )
 
 // StudioStore adapts a live Nebula Studio RemoteBridge to ngmcp.DocumentStore

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestM12WalkthroughAndCanonicalYAML(t *testing.T) {

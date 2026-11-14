@@ -13,7 +13,7 @@ import (
 	"nimbleterminal.dev/nt3d"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // NT3DSurfaceID is the node type identifier for the 3D & GPU terminal surface.

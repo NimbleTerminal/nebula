@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
 
 // Package mcp implements the Nebula Model Context Protocol (MCP) server,
-// composing internal/nodegraph/ngmcp's pure authoring tools ("list", "read",
+// composing nimbleterminal.dev/ntnodegraph/ngmcp's pure authoring tools ("list", "read",
 // "validate", "edit") with confined workspace file persistence, fail-closed
 // Nebula runtime execution ("run"), and live Nebula Studio co-editing.
 package mcp
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"sync"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/ngmcp"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/ngmcp"
 )
 
 // ErrPathEscapesWorkspace is returned when an MCP target path attempts to

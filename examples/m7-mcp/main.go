@@ -4,7 +4,7 @@
 // Command m7-mcp is the Milestone 7 runnable example demonstrating agentic
 // authoring, validation, fail-closed capability enforcement, bounded runtime
 // execution, and live Nebula Studio co-editing over the Model Context Protocol
-// (MCP) using internal/nodegraph/ngmcp and nebula/mcp.
+// (MCP) using nimbleterminal.dev/ntnodegraph/ngmcp and nebula/mcp.
 package main
 
 import (
@@ -24,12 +24,12 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
-	"nimbleterminal.dev/nebula/internal/nodegraph/ngmcp"
 	"nimbleterminal.dev/nebula/mcp"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
+	"nimbleterminal.dev/ntnodegraph/ngmcp"
 )
 
 //go:embed hn-mcp.yaml

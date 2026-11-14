@@ -17,7 +17,7 @@ import (
 
 	nthtmldoc "nimbleterminal.dev/nthtml/document"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // Sentinel errors for runtime values and boundary coercions.

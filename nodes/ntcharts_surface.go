@@ -23,7 +23,7 @@ import (
 	"github.com/mattn/go-runewidth"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // NTChartsSurfaceID is the node type identifier for the ntcharts terminal & raster chart surface.

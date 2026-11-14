@@ -22,8 +22,8 @@ import (
 	"syscall/js"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/internal/wasmabi"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 const (

@@ -6,13 +6,17 @@ package nebula
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 type noopNode struct{}
@@ -658,4 +662,187 @@ edges:
 			t.Fatalf("FaultedNodes = %d, want 1", eng.Stats().FaultedNodes)
 		}
 	})
+}
+
+type agentCoderTestNode struct {
+	host  HostServices
+	calls int
+}
+
+func (n *agentCoderTestNode) Close() error { return nil }
+
+func (n *agentCoderTestNode) OnInput(ctx context.Context, inlet string, val Value, state InletState, out Emitter) error {
+	n.calls++
+	inStr, _ := val.StringVal()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://llm.example.com/v1/chat/completions", strings.NewReader(inStr))
+	if err != nil {
+		return err
+	}
+	resp, err := n.host.HTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	prevSVG := ""
+	if prev, ok := state.Get("svg"); ok {
+		prevSVG, _ = prev.StringVal()
+	}
+	return out.Emit(ctx, "svg", MustStringValue(fmt.Sprintf("%s|inlet=%s|prev=%s", string(body), inlet, prevSVG)))
+}
+
+type svgDocTestNode struct{}
+
+func (svgDocTestNode) Close() error { return nil }
+
+func (svgDocTestNode) OnInput(ctx context.Context, _ string, val Value, _ InletState, out Emitter) error {
+	raw, _ := val.StringVal()
+	normalized := "<svg>" + raw + "</svg>"
+	if err := out.Emit(ctx, "svg", MustStringValue(normalized)); err != nil {
+		return err
+	}
+	if !strings.Contains(raw, "inlet=repair") {
+		return out.Emit(ctx, "error", MustStringValue("needs-repair"))
+	}
+	return nil
+}
+
+func TestAgentNamespaceColdInletFeedbackAndScopedHTTPClient(t *testing.T) {
+	cat := NewCatalog()
+	var coderInst *agentCoderTestNode
+
+	cat.MustRegister(NodeDescriptor{
+		TypeDef: nodegraph.TypeDef{
+			ID: nodegraph.MustParseTypeID("agent/svg-coder@1"),
+			Inlets: []nodegraph.PortDef{
+				{Name: "prompt", Type: nodegraph.TypeString},
+				{Name: "svg", Type: nodegraph.TypeString},
+				{Name: "repair", Type: nodegraph.TypeString},
+			},
+			Outlets: []nodegraph.PortDef{
+				{Name: "svg", Type: nodegraph.TypeString},
+			},
+			Capabilities: []nodegraph.CapabilityRule{
+				{Kind: "net", RequireScope: true},
+			},
+		},
+		InletHot: map[string]bool{
+			"prompt": true,
+			"svg":    false,
+			"repair": true,
+		},
+		Factory: func(init NodeInit) (Node, error) {
+			coderInst = &agentCoderTestNode{host: init.Host}
+			return coderInst, nil
+		},
+	})
+	cat.MustRegister(NodeDescriptor{
+		TypeDef: nodegraph.TypeDef{
+			ID: nodegraph.MustParseTypeID("transform/svg-doc@1"),
+			Inlets: []nodegraph.PortDef{
+				{Name: "svg", Type: nodegraph.TypeString, Required: true},
+			},
+			Outlets: []nodegraph.PortDef{
+				{Name: "svg", Type: nodegraph.TypeString},
+				{Name: "error", Type: nodegraph.TypeString},
+			},
+		},
+		Factory: func(NodeInit) (Node, error) { return svgDocTestNode{}, nil },
+	})
+
+	spec, err := nodegraph.ParseYAML([]byte(`
+version: 1
+name: svgpad-agent-loop
+nodes:
+  coder:
+    type: agent/svg-coder@1
+    capabilities: [net:llm.example.com]
+  doc:
+    type: transform/svg-doc@1
+edges:
+  - from: coder.svg
+    to: doc.svg
+  - from: doc.svg
+    to: coder.svg
+  - from: doc.error
+    to: coder.repair
+    kind: frame
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := NewManualClock(time.Unix(0, 0))
+	var tapped []string
+	eng, err := NewEngine(spec, cat, EngineOptions{
+		Clock: clk,
+		Policy: Policy{
+			Grants: []nodegraph.Capability{nodegraph.MustParseCapability("net:llm.example.com")},
+			HTTPTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("gen")),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		},
+		Tap: TapConfig{
+			WatchedNodes: map[string]string{"doc": "svg"},
+		},
+		OnTap: func(ev OutletTapEvent) {
+			s, _ := ev.Value.StringVal()
+			tapped = append(tapped, s)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine with agent/* + cold-inlet feedback failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- eng.Run(ctx) }()
+
+	// Wave 1: send prompt; doc emits normalized SVG into coder.svg (cold) and error onto frame edge.
+	if err := eng.SendInput(ctx, "coder", "prompt", MustStringValue("draw")); err != nil {
+		t.Fatalf("SendInput(prompt): %v", err)
+	}
+	if coderInst.calls != 1 {
+		t.Fatalf("after wave 1: coder calls = %d, want 1 (cold svg inlet must not re-fire coder)", coderInst.calls)
+	}
+	if eng.Stats().ColdUpdates != 1 {
+		t.Fatalf("ColdUpdates = %d, want 1", eng.Stats().ColdUpdates)
+	}
+
+	// Wave 2: advance 1 frame so doc.error -> coder.repair fires with latched cold svg state!
+	if _, err := clk.Advance(ctx, 16*time.Millisecond); err != nil {
+		t.Fatalf("Advance: %v", err)
+	}
+	if err := eng.Barrier(ctx); err != nil {
+		t.Fatalf("Barrier: %v", err)
+	}
+	if coderInst.calls != 2 {
+		t.Fatalf("after frame repair tick: coder calls = %d, want 2", coderInst.calls)
+	}
+	if len(tapped) != 2 || !strings.Contains(tapped[1], "prev=<svg>gen|inlet=prompt|prev=</svg>") {
+		t.Fatalf("unexpected tapped doc.svg sequence: %v", tapped)
+	}
+
+	// Hot-inlet synchronous cycle (replacing frame edge with signal) must still be rejected!
+	if _, err := eng.ApplyEdits(
+		ctx,
+		nodegraph.Disconnect(nodegraph.MustParsePortRef("doc.error"), nodegraph.MustParsePortRef("coder.repair"), "frame"),
+		nodegraph.Connect(nodegraph.MustParsePortRef("doc.error"), nodegraph.MustParsePortRef("coder.repair"), "signal"),
+	); !errors.Is(err, nodegraph.ErrCycleDetected) {
+		t.Fatalf("hot-inlet signal cycle = %v, want ErrCycleDetected", err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Engine.Run: %v", err)
+	}
 }

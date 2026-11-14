@@ -10,7 +10,7 @@ import (
 
 	"nimbleterminal.dev/nebula"
 	"nimbleterminal.dev/nebula/internal/hntypeset"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // HNTypesetterID is the native Go Hacker News typesetter node type identifier.

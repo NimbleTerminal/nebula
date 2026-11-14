@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/nodes"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestM9BrowserPresetsCanonicalAndWalkthrough(t *testing.T) {

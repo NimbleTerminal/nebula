@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"syscall/js"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func exportCanonicalYAML(spec *nodegraph.Spec, data []byte) (string, error) {

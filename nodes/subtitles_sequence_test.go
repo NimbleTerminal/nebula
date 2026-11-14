@@ -17,8 +17,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/nodes"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestSubtitleSourceInlineWebVTTAndFailClosedCapabilities(t *testing.T) {

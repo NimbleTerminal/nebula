@@ -12,7 +12,7 @@ import (
 	"net/http"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 //go:embed gpu-3d-studio.yaml

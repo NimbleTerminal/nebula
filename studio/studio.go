@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
 
 // Package studio implements the interactive Split-Pane Nebula Studio TUI,
-// connecting the MIT-licensed ntnodegraph visual editor (internal/nodegraph/editor)
+// connecting the MIT-licensed ntnodegraph visual editor (nimbleterminal.dev/ntnodegraph/editor)
 // to a live running Nebula Engine so declarative graph edits hot-reload in real
 // time alongside live surface output and runtime telemetry.
 package studio
@@ -27,9 +27,9 @@ import (
 	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
 	"nimbleterminal.dev/nebula/nodes"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 // LayoutMode controls how the Graph Editor and Live Surface Output panes share
@@ -383,7 +383,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 	m.initParamsDock(max(28, cols/3), 12)
 
 	ed := editor.New(eng.Spec(), cat.SharedRegistry(), editor.Options{
-		BackendProfile: *nebula.BackendProfile(),
+		BackendProfile: *cat.BackendProfile(),
 		Library:        cat.Library(),
 		Mode:           cfg.Mode,
 		Layout:         cfg.GraphLayout,

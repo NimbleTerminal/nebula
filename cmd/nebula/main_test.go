@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/nodes"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestCLISubcommands(t *testing.T) {

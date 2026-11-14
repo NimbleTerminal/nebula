@@ -18,7 +18,7 @@ import (
 	"strings"
 	"syscall/js"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func openPlatformVideoDecoder(ctx context.Context, cfg platformVideoConfig) (videoFrameStream, error) {

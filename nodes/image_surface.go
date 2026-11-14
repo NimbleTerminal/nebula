@@ -17,7 +17,7 @@ import (
 	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // ImageSurfaceID is the node type identifier for the terminal raster image surface.

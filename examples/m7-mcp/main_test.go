@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/nodes"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestM7MCPSpecCanonicalAndDemoWalkthrough(t *testing.T) {

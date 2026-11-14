@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
-	"nimbleterminal.dev/nebula/internal/nodegraph/ngmcp"
 	"nimbleterminal.dev/nebula/mcp"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
+	"nimbleterminal.dev/ntnodegraph/ngmcp"
 )
 
 const sampleStoriesJSON = `[

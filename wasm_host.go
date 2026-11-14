@@ -15,8 +15,8 @@ import (
 	"slices"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/internal/wasmabi"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // Default safety bounds for sandboxed WebAssembly modules.

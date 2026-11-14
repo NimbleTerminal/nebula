@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // NodeConstructor instantiates a runtime Node for a validated graph node.
@@ -256,8 +257,38 @@ func (c *Catalog) DeleteSubgraph(id nodegraph.TypeID) error {
 	return nil
 }
 
+func (c *Catalog) backendProfileLocked() *nodegraph.BackendProfile {
+	p := BackendProfile()
+	p.CycleBreakingEdge = func(edge nodegraph.EdgeSpec, _, toDef nodegraph.TypeDef) bool {
+		desc, ok := c.descs[toDef.ID]
+		if !ok {
+			return false
+		}
+		return !desc.IsInletHot(edge.To.Port)
+	}
+	return p
+}
+
+// BackendProfile returns Nebula's BackendProfile bound to c's hot/cold inlet
+// rules so static validation permits Max/MSP-style feedback edges into cold
+// (state-only) inlets while rejecting synchronous hot-inlet cycles.
+func (c *Catalog) BackendProfile() *nodegraph.BackendProfile {
+	p := BackendProfile()
+	if c == nil {
+		return p
+	}
+	p.CycleBreakingEdge = func(edge nodegraph.EdgeSpec, _, toDef nodegraph.TypeDef) bool {
+		desc, ok := c.Lookup(toDef.ID)
+		if !ok {
+			return false
+		}
+		return !desc.IsInletHot(edge.To.Port)
+	}
+	return p
+}
+
 func (c *Catalog) syncSubgraphsLocked() error {
-	defs, err := c.lib.SyncRegistry(c.reg, nodegraph.ValidateOptions{Backend: BackendProfile()})
+	defs, err := c.lib.SyncRegistry(c.reg, nodegraph.ValidateOptions{Backend: c.backendProfileLocked()})
 	if err != nil {
 		return err
 	}
@@ -529,6 +560,7 @@ type FileHost interface {
 // instantiated node. A node never receives authority granted to sibling nodes.
 type HostServices interface {
 	FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error)
+	HTTPClient() *http.Client
 	FS() FileHost
 	GPU() GPUHost
 	Output() io.Writer

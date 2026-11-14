@@ -19,7 +19,7 @@ import (
 	"nimbleterminal.dev/nt3d"
 	"nimbleterminal.dev/ntgpuimage"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // GPU safety bounds for untrusted graph specifications and frame loops.

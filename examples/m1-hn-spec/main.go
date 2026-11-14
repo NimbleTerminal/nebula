@@ -15,7 +15,7 @@ import (
 	"io"
 	"os"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 //go:embed hn-frontpage.yaml

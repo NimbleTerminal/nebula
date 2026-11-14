@@ -17,7 +17,7 @@ import (
 	"nimbleterminal.dev/nt3d"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 type testInputNode struct {

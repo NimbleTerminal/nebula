@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // FilterTransformID is the node type identifier for the JSON collection keyword filter.

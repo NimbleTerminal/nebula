@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 type sourceTrigger struct {

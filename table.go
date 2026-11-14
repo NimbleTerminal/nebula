@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // Bounded limits enforced on every runtime Table and tabular parser.

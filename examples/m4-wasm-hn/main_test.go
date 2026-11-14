@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestM4WASMHNExample(t *testing.T) {

@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // Video safety bounds for untrusted container headers and frame streams.

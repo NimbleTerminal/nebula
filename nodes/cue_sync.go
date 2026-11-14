@@ -16,7 +16,7 @@ import (
 	"nimbleterminal.dev/ntvideo"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // CueSyncID is the node type identifier for the PTS-locked subtitle cue synchronizer.

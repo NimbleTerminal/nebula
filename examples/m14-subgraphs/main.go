@@ -36,10 +36,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 //go:embed graph.yaml

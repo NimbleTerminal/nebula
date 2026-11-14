@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // Default network safety bounds for capability-scoped host HTTP fetches.
@@ -153,12 +153,31 @@ type HTTPResponse struct {
 }
 
 type scopedHTTPFetcher struct {
-	nodeID   string
-	nodeCaps []nodegraph.Capability
-	policy   Policy
-	client   *http.Client
-	maxBytes int64
-	timeout  time.Duration
+	nodeID    string
+	nodeCaps  []nodegraph.Capability
+	policy    Policy
+	transport http.RoundTripper
+	client    *http.Client
+	maxBytes  int64
+	timeout   time.Duration
+}
+
+type scopedRoundTripper struct {
+	fetcher *scopedHTTPFetcher
+	base    http.RoundTripper
+}
+
+func (rt *scopedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: nil HTTP request or URL", ErrNetworkBlocked)
+	}
+	if err := rt.fetcher.authorizeURL(req.URL); err != nil {
+		return nil, err
+	}
+	if isSyncWASMCall(req.Context()) && rt.fetcher.policy.HTTPTransport == nil {
+		return nil, errors.New("nebula: synchronous WASM guest fetch_http unavailable over async browser fetch; wire source/http@1 upstream")
+	}
+	return rt.base.RoundTrip(req)
 }
 
 func newScopedHTTPFetcher(nodeID string, nodeCaps []nodegraph.Capability, policy Policy) *scopedHTTPFetcher {
@@ -179,26 +198,40 @@ func newScopedHTTPFetcher(nodeID string, nodeCaps []nodegraph.Capability, policy
 		timeout:  timeout,
 	}
 
-	transport := policy.HTTPTransport
-	if transport == nil {
-		transport = newSafeHTTPTransport(policy.AllowPrivateNet)
+	baseTransport := policy.HTTPTransport
+	if baseTransport == nil {
+		baseTransport = newSafeHTTPTransport(policy.AllowPrivateNet)
 	}
-
+	f.transport = &scopedRoundTripper{
+		fetcher: f,
+		base:    baseTransport,
+	}
 	f.client = &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > defaultMaxRedirects {
-				return fmt.Errorf("%w: exceeded %d redirects", ErrNetworkBlocked, defaultMaxRedirects)
-			}
-			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("%w: refused HTTPS to HTTP redirect downgrade", ErrNetworkBlocked)
-			}
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-			return f.authorizeURL(req.URL)
-		},
+		Transport:     f.transport,
+		CheckRedirect: f.checkRedirect,
 	}
 	return f
+}
+
+func (f *scopedHTTPFetcher) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > defaultMaxRedirects {
+		return fmt.Errorf("%w: exceeded %d redirects", ErrNetworkBlocked, defaultMaxRedirects)
+	}
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("%w: refused HTTPS to HTTP redirect downgrade", ErrNetworkBlocked)
+	}
+	if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Host, req.URL.Host) {
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+	}
+	return f.authorizeURL(req.URL)
+}
+
+func (f *scopedHTTPFetcher) HTTPClient() *http.Client {
+	return &http.Client{
+		Transport:     f.transport,
+		CheckRedirect: f.checkRedirect,
+	}
 }
 
 func (f *scopedHTTPFetcher) authorizeURL(u *url.URL) error {

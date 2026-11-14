@@ -8,7 +8,7 @@ import (
 	"fmt"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // LogSurfaceID is the node type identifier for the diagnostic log sink surface.

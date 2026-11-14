@@ -19,8 +19,8 @@ import (
 	"github.com/mattn/go-runewidth"
 	"nimbleterminal.dev/ntimgui"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 func newStudioDockTheme() ntimgui.Theme {

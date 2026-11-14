@@ -17,20 +17,17 @@ require (
 	github.com/gogpu/gputypes v0.8.2
 	github.com/gogpu/wgpu v0.34.5
 	github.com/mattn/go-runewidth v0.0.31
-	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/spf13/pflag v1.1.0
-	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/tetratelabs/wazero v1.12.0
-	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/image v0.48.0
 	nimbleterminal.dev/booba v0.13.0
 	nimbleterminal.dev/nt3d v0.9.0
-	nimbleterminal.dev/ntcanvas v0.1.4
 	nimbleterminal.dev/ntfonts v0.3.1
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
 	nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9
 	nimbleterminal.dev/ntmediabox v0.2.0
+	nimbleterminal.dev/ntnodegraph v0.1.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0
 	nimbleterminal.dev/ntvideo v0.5.1
@@ -57,15 +54,18 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
+	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef // indirect
 	github.com/tetratelabs/wabin v0.0.0-20230304001439-f6f874872834 // indirect
 	github.com/xo/terminfo v1.3.1 // indirect
 	github.com/zkrebbekx/go-mermaid v0.1.6 // indirect
 	go.opentelemetry.io/proto/otlp v1.3.1 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	nimbleterminal.dev/ntcanvas v0.1.4 // indirect
 	nimbleterminal.dev/ntconfine v0.2.0 // indirect
 	nimbleterminal.dev/ntconfine/pkg/confine v0.2.0 // indirect
 	nimbleterminal.dev/ntmediabox/pkg/mediabox v0.2.0 // indirect
@@ -77,6 +77,9 @@ replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-2026
 
 // Vector rendering fork used by nttypeset and ntsvg (same as nthtml).
 replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.0
+
+// Local sibling ntnodegraph checkout (standalone MIT component).
+replace nimbleterminal.dev/ntnodegraph => ../ntnodegraph
 
 // Local sibling ntvideo checkout carrying unreleased v0.6.0 subtitle & overlay APIs.
 replace nimbleterminal.dev/ntvideo => ../ntvideo

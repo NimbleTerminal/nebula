@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 //go:embed testdata/testprobe.wasm.gz

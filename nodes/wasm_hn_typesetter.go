@@ -5,7 +5,7 @@ package nodes
 
 import (
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // WASMHNTypesetterID is the sandboxed WASI Hacker News typesetter node type

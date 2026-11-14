@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial
 
 // Command m6-editor is the Milestone 6 runnable example showcasing the
-// MIT-licensed ntnodegraph visual editor (internal/nodegraph/editor) connected
+// MIT-licensed ntnodegraph visual editor (nimbleterminal.dev/ntnodegraph/editor) connected
 // live to a running Nebula instance via Nebula Studio (studio).
 //
 // When run in an interactive terminal, it launches the full Split-Pane Studio
@@ -33,10 +33,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 //go:embed hn-studio.yaml

@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 //go:embed stdlib/*.yaml

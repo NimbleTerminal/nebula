@@ -23,7 +23,7 @@ import (
 
 	"nimbleterminal.dev/ntmediabox"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 var (

@@ -1,8 +1,12 @@
 # Changelog
 
-All notable changes to `nebula` and `internal/nodegraph` are documented in this file.
+All notable changes to `nebula` are documented in this file (standalone `ntnodegraph` changes are tracked in `nimbleterminal.dev/ntnodegraph/CHANGELOG.md`).
 
 ## [Unreleased]
+
+### Changed & Added (2026-11-14 — Standalone `nimbleterminal.dev/ntnodegraph` Extraction & Agent Node Hooks)
+- `ntnodegraph` extraction: extracted `internal/nodegraph`, `internal/nodegraph/editor`, and `internal/nodegraph/ngmcp` into the standalone MIT-licensed module `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) and rewired `nebula`, `nodes`, `studio`, `mcp`, `cmd/nebula`, and `examples/*` to import `nimbleterminal.dev/ntnodegraph` (`go.mod`, `Taskfile.yml`, `THIRD_PARTY_NOTICES.md`).
+- `nebula`: added `nodegraph.NamespaceAgent` (`"agent"`) to `BackendProfile()`, added `Catalog.BackendProfile()` binding `BackendProfile.CycleBreakingEdge` to `NodeDescriptor.IsInletHot` so Max/MSP-style state feedback edges into cold inlets validate cleanly while hot-inlet cycles still require `kind: frame`, and added capability-scoped `HostServices.HTTPClient() *http.Client` (`node.go`, `policy.go`, `engine.go`) enforcing per-node `net:<host>` grants, cross-host redirect re-authorization & credential stripping, and private-IP SSRF dial guards across streaming HTTP/SSE requests (enabling external LLM/agent node packs such as `nebula-apps`).
 
 ### Added (2026-11-13 — Milestone 14: Composable Subgraphs (`graph/*`) & Component Libraries)
 - `internal/nodegraph`: MIT-licensed composable subgraph & component library engine (`subgraph.go`, `spec.go`, `codec.go`, `validate.go`, `edit.go`, `diff.go`, `registry.go`, `schema/v1.schema.json`, `FuzzSubgraphFlatten`), adding `component_version`, multi-target fan-out `ExposedPortSpec.Targets` on `inlets`, 1:1 static parameter forwarding (`ExposedParamSpec`, `Spec.Params` with `target` XOR `targets`), `Library` (`ComponentEntry`, `SyncRegistry`, `LibraryJSON`), `SynthesizeComponentTypeDef` (with fail-closed static & `HostFromURLParam` capability roll-up and `OuterCapabilitiesCoverInner`), bounded `Flatten` (`MaxSubgraphDepth = 8`, `FlattenReport` provenance), `ExtractSubgraph` & `PromoteGroupToSubgraph`, and boundary `EditOp`s (`SetComponentVersion`, `ExposeInlet`, `RemoveInlet`, `ExposeOutlet`, `RemoveOutlet`, `ExposeParam`, `RemoveParam`).

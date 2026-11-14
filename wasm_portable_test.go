@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
 	"nimbleterminal.dev/nebula/internal/wasmabi"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func TestValueWireBridgeAndFrameCopyProhibition(t *testing.T) {

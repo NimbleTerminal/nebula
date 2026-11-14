@@ -8,12 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 const (
@@ -272,7 +273,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 
 	backend := opts.Backend
 	if backend == nil {
-		backend = BackendProfile()
+		backend = cat.BackendProfile()
 	}
 	canonSpec := spec.Canonicalize()
 	baseReg := cat.BaseRegistry()
@@ -1298,6 +1299,10 @@ type nodeHost struct {
 
 func (h *nodeHost) FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error) {
 	return h.fetcher.Fetch(ctx, method, rawURL)
+}
+
+func (h *nodeHost) HTTPClient() *http.Client {
+	return h.fetcher.HTTPClient()
 }
 
 func (h *nodeHost) FS() FileHost {

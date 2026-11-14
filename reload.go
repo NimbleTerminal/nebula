@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"sync"
 
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // ReloadReport summarizes a completed live graph hot reload on an Engine.

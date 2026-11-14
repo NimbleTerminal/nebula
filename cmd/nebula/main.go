@@ -21,11 +21,11 @@ import (
 	"github.com/spf13/pflag"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
 	"nimbleterminal.dev/nebula/mcp"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
 var version = "dev"
@@ -215,14 +215,14 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	report, err := nodegraph.Validate(spec, cat.SharedRegistry(), nodegraph.ValidateOptions{
-		Backend: nebula.BackendProfile(),
+		Backend: cat.BackendProfile(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
 		return 1
 	}
 	if _, _, err := nodegraph.Flatten(spec, cat.SharedRegistry(), cat.Library(), nodegraph.FlattenOptions{
-		Backend: nebula.BackendProfile(),
+		Backend: cat.BackendProfile(),
 	}); err != nil {
 		fmt.Fprintf(stderr, "nebula validate: %v\n", err)
 		return 1

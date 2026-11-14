@@ -21,7 +21,7 @@ import (
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // GPUScene3DID is the node type identifier for the offscreen 3D WebGPU scene node.

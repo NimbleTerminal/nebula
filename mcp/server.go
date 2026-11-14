@@ -19,11 +19,11 @@ import (
 	"time"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
-	"nimbleterminal.dev/nebula/internal/nodegraph/editor"
-	"nimbleterminal.dev/nebula/internal/nodegraph/ngmcp"
 	"nimbleterminal.dev/nebula/nodes"
 	"nimbleterminal.dev/nebula/studio"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
+	"nimbleterminal.dev/ntnodegraph/editor"
+	"nimbleterminal.dev/ntnodegraph/ngmcp"
 )
 
 // Default and ceiling bounds for MCP runtime execution ("run" tool).
@@ -164,7 +164,7 @@ func NewServer(cfg Config) (*Server, error) {
 		Instructions: instructions,
 		Registry:     cat.SharedRegistry(),
 		Library:      cat.Library(),
-		Backend:      nebula.BackendProfile(),
+		Backend:      cat.BackendProfile(),
 		Store:        store,
 		Limits:       cfg.Limits,
 		AutoLayout:   nebulaAutoLayout,

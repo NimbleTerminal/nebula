@@ -15,7 +15,7 @@ import (
 	"nimbleterminal.dev/nttypeset"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // NTHTMLSurfaceID is the node type identifier for the NT HTML document surface.

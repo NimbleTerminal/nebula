@@ -3,7 +3,7 @@
 
 package nebula
 
-import "nimbleterminal.dev/nebula/internal/nodegraph"
+import nodegraph "nimbleterminal.dev/ntnodegraph"
 
 // Edge delivery kinds supported by the Nebula runtime.
 const (
@@ -36,6 +36,7 @@ func BackendProfile() *nodegraph.BackendProfile {
 			nodegraph.NamespaceWASM,
 			nodegraph.NamespaceGPU,
 			nodegraph.NamespaceGraph,
+			nodegraph.NamespaceAgent,
 		},
 		Capabilities: []string{
 			"net",

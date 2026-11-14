@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs
+  WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -84,14 +84,6 @@ tasks:
       DURATION: '{{default "5s" .DURATION}}'
       TARGETS: >-
         .:FuzzHotReload
-        ./internal/nodegraph:FuzzParseYAML
-        ./internal/nodegraph:FuzzParseJSON
-        ./internal/nodegraph:FuzzParseDataType
-        ./internal/nodegraph:FuzzParseTypeID
-        ./internal/nodegraph:FuzzSubgraphFlatten
-        ./internal/nodegraph/editor:FuzzEditorInteractions
-        ./internal/nodegraph/ngmcp:FuzzHandleJSON
-        ./internal/nodegraph/ngmcp:FuzzDecodePatchOps
         ./internal/wasmabi:FuzzDecodeWireValue
         ./nodes:FuzzHNTypesetter
         ./nodes:FuzzFilterTransform
@@ -151,7 +143,7 @@ tasks:
       GOOS: js
       GOARCH: wasm
     cmds:
-      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/nodegraph ./internal/nodegraph/editor ./internal/nodegraph/ngmcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs'
+      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs'
 
   build-wasm:
     desc: Build the browser Nebula Studio WebAssembly binary

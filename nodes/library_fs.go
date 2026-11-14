@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 // MaxLibraryFiles caps the number of component spec files loaded from a single

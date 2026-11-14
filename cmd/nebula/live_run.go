@@ -19,7 +19,7 @@ import (
 	"nimbleterminal.dev/ntpicture"
 
 	"nimbleterminal.dev/nebula"
-	"nimbleterminal.dev/nebula/internal/nodegraph"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func isInteractiveTerminal(stdin io.Reader, stdout io.Writer) bool {
