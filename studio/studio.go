@@ -221,6 +221,11 @@ type Model struct {
 	lastRasterNodeID     string
 	lastSurfaceID        string
 	lastSurfaceRGBA      *image.RGBA
+	lastSurfaceMode      string
+	lastSurfaceFit       string
+	lastSurfaceOverlay   *nebula.CellOverlay
+	appliedPicMode       string
+	appliedPicFit        string
 	hasRasterFrame       bool
 	surfaceDirty         bool
 	surfacePresentedOnce bool
@@ -395,6 +400,16 @@ func (m *Model) LastSurfaceTTY() string {
 	return m.lastTTY
 }
 
+// LastSurfaceMode returns the latest dynamic presentation mode reported by a raster surface.
+func (m *Model) LastSurfaceMode() string {
+	return m.lastSurfaceMode
+}
+
+// LastSurfaceOverlay returns the latest CellOverlay reported by a raster surface.
+func (m *Model) LastSurfaceOverlay() *nebula.CellOverlay {
+	return m.lastSurfaceOverlay
+}
+
 // ActiveViewerTap returns the node ID currently routed to Studio's right-pane Viewer (or "" when showing the final surface).
 func (m *Model) ActiveViewerTap() string {
 	return m.activeViewerTapNode()
@@ -514,6 +529,9 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			m.hasRasterFrame = true
 			m.lastRasterNodeID = ev.NodeID
 			m.lastSurfaceRGBA = ev.Frame.RGBA()
+			m.lastSurfaceMode = ev.RenderMode
+			m.lastSurfaceFit = ev.Fit
+			m.lastSurfaceOverlay = ev.Overlay
 			dedicatedOtherTTY := m.lastTTY != "" && !m.lastTTYFromRaster && m.lastTTYNodeID != "" && m.lastTTYNodeID != ev.NodeID
 			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") && !dedicatedOtherTTY {
 				m.lastTTY = ev.TTY
@@ -530,6 +548,7 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 				m.hasRasterFrame = false
 				m.lastRasterNodeID = ""
 				m.lastSurfaceRGBA = nil
+				m.lastSurfaceOverlay = nil
 			}
 			if !strings.Contains(ev.TTY, "\x1b_G") {
 				m.lastTTY = ev.TTY
@@ -1147,10 +1166,43 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 		m.lastSurfVisible = true
 		cmds = append(cmds, m.surfacePic.SetVisible(true))
 	}
+
+	wantMode := "auto"
+	wantFit := "contain"
+	if m.activeViewerTapNode() == "" && !m.abCompare {
+		if m.lastSurfaceMode != "" {
+			wantMode = m.lastSurfaceMode
+		}
+		if m.lastSurfaceFit != "" {
+			wantFit = m.lastSurfaceFit
+		}
+	}
 	if previewCols != m.lastSurfCols || previewRows != m.lastSurfRows {
 		m.lastSurfCols = previewCols
 		m.lastSurfRows = previewRows
 		cmds = append(cmds, m.surfacePic.SetSize(previewCols, previewRows))
+	}
+	if wantMode != m.appliedPicMode {
+		m.appliedPicMode = wantMode
+		switch wantMode {
+		case "glyph", "halfblock":
+			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureGlyph))
+		case "kitty":
+			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureKitty))
+		default:
+			cmds = append(cmds, m.surfacePic.SetMode(ntpicture.PictureAuto))
+		}
+	}
+	if wantFit != m.appliedPicFit {
+		m.appliedPicFit = wantFit
+		switch wantFit {
+		case "cover":
+			cmds = append(cmds, m.surfacePic.SetFit(ntpicture.FitCover))
+		case "fill":
+			cmds = append(cmds, m.surfacePic.SetFit(ntpicture.FitFill))
+		default:
+			cmds = append(cmds, m.surfacePic.SetFit(ntpicture.FitContain))
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -1343,7 +1395,12 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 		}
 	} else {
 		if m.hasRasterFrame && m.surfacePic != nil && m.surfacePic.View() != "" {
-			picLines := strings.Split(m.surfacePic.View(), "\n")
+			picView := m.surfacePic.View()
+			if m.lastSurfaceOverlay != nil && m.lastSurfaceOverlay.Active {
+				picRows := strings.Count(picView, "\n") + 1
+				picView = nebula.CompositeCellOverlay(picView, max(8, cols-2), picRows, m.lastSurfaceOverlay)
+			}
+			picLines := strings.Split(picView, "\n")
 			surfaceLines = append(surfaceLines, picLines...)
 			picLineCount = len(picLines)
 			renderedPic = true

@@ -141,6 +141,8 @@ type liveRunModel struct {
 	scrollY     int
 	surfaceID   string
 	surfaceMode string
+	surfaceFit  string
+	lastOverlay *nebula.CellOverlay
 	hasRaster   bool
 	lastTTY     string
 	ttyIsRaster bool
@@ -325,27 +327,47 @@ func (m *liveRunModel) applyGeometry() tea.Cmd {
 	)
 }
 
-func (m *liveRunModel) syncSurfaceMode(nodeID string) tea.Cmd {
+func (m *liveRunModel) syncSurfaceMode(ev *nebula.FrameRenderEvent) tea.Cmd {
 	mode := "auto"
-	if sp := m.eng.Spec(); sp != nil {
-		if nspec, ok := sp.Nodes[nodeID]; ok && nspec.Params != nil {
-			if raw, ok := nspec.Params["mode"].(string); ok && raw != "" {
-				mode = raw
+	fit := "contain"
+	if ev != nil {
+		if ev.RenderMode != "" {
+			mode = ev.RenderMode
+		} else if sp := m.eng.Spec(); sp != nil {
+			if nspec, ok := sp.Nodes[ev.NodeID]; ok && nspec.Params != nil {
+				if raw, ok := nspec.Params["mode"].(string); ok && raw != "" {
+					mode = raw
+				}
 			}
 		}
+		if ev.Fit != "" {
+			fit = ev.Fit
+		}
 	}
-	if mode == m.surfaceMode {
-		return nil
+	var cmds []tea.Cmd
+	if mode != m.surfaceMode {
+		m.surfaceMode = mode
+		switch mode {
+		case "glyph", "halfblock":
+			cmds = append(cmds, m.pic.SetMode(ntpicture.PictureGlyph))
+		case "kitty":
+			cmds = append(cmds, m.pic.SetMode(ntpicture.PictureKitty))
+		default:
+			cmds = append(cmds, m.pic.SetMode(ntpicture.PictureAuto))
+		}
 	}
-	m.surfaceMode = mode
-	switch mode {
-	case "glyph", "halfblock":
-		return m.pic.SetMode(ntpicture.PictureGlyph)
-	case "kitty":
-		return m.pic.SetMode(ntpicture.PictureKitty)
-	default:
-		return m.pic.SetMode(ntpicture.PictureAuto)
+	if fit != m.surfaceFit {
+		m.surfaceFit = fit
+		switch fit {
+		case "cover":
+			cmds = append(cmds, m.pic.SetFit(ntpicture.FitCover))
+		case "fill":
+			cmds = append(cmds, m.pic.SetFit(ntpicture.FitFill))
+		default:
+			cmds = append(cmds, m.pic.SetFit(ntpicture.FitContain))
+		}
 	}
+	return tea.Batch(cmds...)
 }
 
 func (m *liveRunModel) drainEvents() tea.Cmd {
@@ -387,7 +409,8 @@ func (m *liveRunModel) drainEvents() tea.Cmd {
 
 	if frameEv != nil && frameEv.Frame != nil {
 		m.surfaceID = frameEv.NodeID
-		cmds = append(cmds, m.syncSurfaceMode(frameEv.NodeID))
+		m.lastOverlay = frameEv.Overlay
+		cmds = append(cmds, m.syncSurfaceMode(frameEv))
 		if !m.hasRaster {
 			m.hasRaster = true
 			cmds = append(cmds, m.applyGeometry())
@@ -498,7 +521,12 @@ func (m *liveRunModel) View() tea.View {
 	var lines []string
 	renderedPic := false
 	if m.hasRaster && m.pic != nil && m.pic.View() != "" {
-		lines = append(lines, strings.Split(m.pic.View(), "\n")...)
+		picView := m.pic.View()
+		if m.lastOverlay != nil && m.lastOverlay.Active {
+			picRows := strings.Count(picView, "\n") + 1
+			picView = nebula.CompositeCellOverlay(picView, max(8, m.cols), picRows, m.lastOverlay)
+		}
+		lines = append(lines, strings.Split(picView, "\n")...)
 		renderedPic = true
 	}
 	if m.lastTTY != "" && (!renderedPic || !m.ttyIsRaster) {

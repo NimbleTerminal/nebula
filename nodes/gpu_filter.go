@@ -16,7 +16,7 @@ import (
 // GPUFilterID is the node type identifier for the GPU post-processing filter node.
 var GPUFilterID = nodegraph.MustParseTypeID("gpu/filter@1")
 
-// GPUFilterEffects lists the 14 curated WGSL + CPU-fallback post-processing
+// GPUFilterEffects lists the 16 curated WGSL + CPU-fallback post-processing
 // shader presets supported by gpu/filter@1.
 var GPUFilterEffects = []string{
 	"bloom",
@@ -33,6 +33,8 @@ var GPUFilterEffects = []string{
 	"kaleidoscope",
 	"chroma_key",
 	"glitch",
+	"swirl",
+	"wipe_down",
 }
 
 // GPUFilterDescriptor returns the NodeDescriptor for gpu/filter@1.
@@ -45,7 +47,7 @@ func GPUFilterDescriptor() nebula.NodeDescriptor {
 				{Name: "texture", Type: textureRGBA8Type, Required: true, Description: "Primary GPU-resident RGBA8 texture (hot)."},
 				{Name: "aux", Type: textureRGBA8Type, Description: "Optional secondary GPU texture for blend, chroma_key, or temporal feedback compositing (cold)."},
 				{Name: "strength", Type: nodegraph.TypeNumber, Description: "Dynamic effect strength override 0..2 (cold)."},
-				{Name: "phase", Type: nodegraph.TypeNumber, Description: "Optional animation phase override for kaleidoscope and glitch (cold; defaults to elapsed seconds)."},
+				{Name: "phase", Type: nodegraph.TypeNumber, Description: "Optional animation phase override for swirl, kaleidoscope, and glitch (cold; defaults to elapsed seconds)."},
 			},
 			Outlets: []nodegraph.PortDef{
 				{Name: "texture", Type: textureRGBA8Type, Description: "Post-processed GPU-resident RGBA8 texture."},

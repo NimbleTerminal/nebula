@@ -243,6 +243,32 @@ func (e *Engine) applyReload(
 		}
 	}
 
+	// Passively seed unset inlet latches on added/restarted nodes from surviving
+	// upstream nodes' last non-event, non-texture emissions so one-shot upstream
+	// sources (such as source/subtitles@1 or transform/toggle@1) remain available
+	// to restarted downstream transforms without firing extra reload waves.
+	for _, ne := range nextEdges {
+		if ne.fromType.Base == nodegraph.BaseEvent || ne.fromType.Base == nodegraph.BaseTexture ||
+			ne.toType.Base == nodegraph.BaseEvent || ne.toType.Base == nodegraph.BaseTexture {
+			continue
+		}
+		srcNR := nextNodes[ne.from.Node]
+		dstNR := nextNodes[ne.to.Node]
+		if srcNR == nil || dstNR == nil || srcNR != e.nodes[ne.from.Node] {
+			continue
+		}
+		if _, alreadySet := dstNR.inlets[ne.to.Port]; alreadySet {
+			continue
+		}
+		lastVal, hasLast := srcNR.lastOutlets[ne.from.Port]
+		if !hasLast {
+			continue
+		}
+		if coerced, cErr := CoerceValue(lastVal, ne.fromType, ne.toType, ne.compatibility, ne.coercion, nil); cErr == nil {
+			dstNR.inlets[ne.to.Port] = coerced
+		}
+	}
+
 	// Retire removed and restarted nodes in reverse topological order:
 	// 1. Signal cancellation on all retired SourceNodes concurrently.
 	// 2. Wait for each SourceNode goroutine to exit, then Close() its Node once.

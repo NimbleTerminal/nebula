@@ -380,3 +380,113 @@ func FuzzY4MVideoDecode(f *testing.F) {
 		}
 	})
 }
+
+type fuzzCollectEmitter struct {
+	values map[string]nebula.Value
+}
+
+func (e *fuzzCollectEmitter) Emit(_ context.Context, outlet string, v nebula.Value) error {
+	if e.values == nil {
+		e.values = make(map[string]nebula.Value, 4)
+	}
+	e.values[outlet] = v
+	return nil
+}
+
+func FuzzSubtitlesAndCueOverlay(f *testing.F) {
+	f.Add([]byte("1\n00:00:00,200 --> 00:00:02,000\n♪ Never gonna give you up ♪\n\n2\n00:00:02,100 --> 00:00:04,000\n<b>Never</b> gonna let you down\n"), uint16(800), uint8(0))
+	f.Add([]byte("WEBVTT\n\n00:00:00.100 --> 00:00:01.900\nHello \x1b[31mANSI\x1b[0m \u202ebidi\n"), uint16(500), uint8(1))
+	f.Add([]byte("1\n00:00:05,000 --> 00:00:01,000\ninverted\n"), uint16(1200), uint8(2))
+	f.Add([]byte(""), uint16(0), uint8(3))
+
+	f.Fuzz(func(t *testing.T, data []byte, ptsMillis uint16, presetIdx uint8) {
+		if len(data) > 32<<10 || !utf8.Valid(data) {
+			return
+		}
+		preset := TuiffectsPresets[int(presetIdx)%len(TuiffectsPresets)]
+
+		subRaw, err := newSubtitleSourceNode(nebula.NodeInit{
+			ID:   "fuzz-srt",
+			Type: SubtitleSourceID,
+			Params: nebula.NewParams(map[string]any{
+				"path":   "",
+				"data":   string(data),
+				"format": "auto",
+			}),
+		})
+		if err != nil {
+			return
+		}
+		sub := subRaw.(*SubtitleSourceNode)
+		subOut := &fuzzCollectEmitter{}
+		if err := sub.Run(context.Background(), subOut); err != nil {
+			return
+		}
+		cuesVal, ok := subOut.values["cues"]
+		if !ok {
+			return
+		}
+		tbl, ok := cuesVal.Table()
+		if !ok || tbl == nil {
+			t.Fatalf("source/subtitles emitted invalid table value")
+		}
+
+		syncRaw, err := newCueSyncNode(nebula.NodeInit{
+			ID:     "fuzz-sync",
+			Type:   CueSyncID,
+			Params: nebula.NewParams(nil),
+		})
+		if err != nil {
+			t.Fatalf("newCueSyncNode: %v", err)
+		}
+		syncNode := syncRaw.(*CueSyncNode)
+		state := nebula.NewInletState(map[string]nebula.Value{"cues": cuesVal})
+		ptsVal, err := nebula.NumberValue(float64(ptsMillis) / 1000.0)
+		if err != nil {
+			return
+		}
+		syncOut := &fuzzCollectEmitter{}
+		if err := syncNode.OnInput(context.Background(), "pts", ptsVal, state, syncOut); err != nil {
+			t.Fatalf("CueSyncNode.OnInput failed on valid cue table: %v", err)
+		}
+		cueVal, ok := syncOut.values["cue"]
+		if !ok {
+			t.Fatalf("CueSyncNode did not emit cue JSON")
+		}
+
+		fxRaw, err := newTuiffectsNode(nebula.NodeInit{
+			ID:   "fuzz-fx",
+			Type: TuiffectsID,
+			Params: nebula.NewParams(map[string]any{
+				"preset":     preset,
+				"box_width":  40,
+				"box_height": 6,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("newTuiffectsNode: %v", err)
+		}
+		fxNode := fxRaw.(*TuiffectsNode)
+		fxOut := &fuzzCollectEmitter{}
+		if err := fxNode.OnInput(context.Background(), "cue", cueVal, nebula.NewInletState(nil), fxOut); err != nil {
+			t.Fatalf("TuiffectsNode.OnInput failed: %v", err)
+		}
+		ovVal, ok := fxOut.values["overlay"]
+		if !ok {
+			t.Fatalf("TuiffectsNode did not emit overlay JSON")
+		}
+		rawOV, ok := ovVal.JSON()
+		if !ok || !utf8.Valid(rawOV) || !json.Valid(rawOV) {
+			t.Fatalf("TuiffectsNode emitted invalid overlay JSON")
+		}
+		ov, err := nebula.DecodeCellOverlayJSON(rawOV)
+		if err != nil {
+			t.Fatalf("DecodeCellOverlayJSON failed on emitted overlay: %v", err)
+		}
+		baseGrid := "HEADER\n123456\n123456\n123456\n123456\n123456"
+		comp := nebula.CompositeCellOverlay(baseGrid, 40, 6, ov)
+		if !utf8.ValidString(comp) {
+			t.Fatalf("CompositeCellOverlay produced invalid UTF-8")
+		}
+	})
+}

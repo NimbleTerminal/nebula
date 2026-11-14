@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const preset = process.argv[2] || 'gpu-3d';
-assert.ok(['gpu-3d', 'video-fx', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
+assert.ok(['gpu-3d', 'video-fx', 'lyric-fx', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
 
 const storage = new Map();
 Object.defineProperty(globalThis, 'localStorage', {

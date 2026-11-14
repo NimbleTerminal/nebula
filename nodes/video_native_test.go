@@ -260,3 +260,82 @@ edges:
 		})
 	}
 }
+
+func TestSubtitleSourceFileHostAndSymlinkEscapeBlocked(t *testing.T) {
+	allowedDir := t.TempDir()
+	secretDir := t.TempDir()
+
+	srtBody := "1\n00:00:00,250 --> 00:00:02,000\nNever gonna give you up\n\n2\n00:00:02,100 --> 00:00:04,000\nNever gonna let you down\n"
+	goodSRT := filepath.Join(allowedDir, "lyrics.srt")
+	if err := os.WriteFile(goodSRT, []byte(srtBody), 0o600); err != nil {
+		t.Fatalf("WriteFile goodSRT: %v", err)
+	}
+	secretSRT := filepath.Join(secretDir, "secret.srt")
+	if err := os.WriteFile(secretSRT, []byte(srtBody), 0o600); err != nil {
+		t.Fatalf("WriteFile secretSRT: %v", err)
+	}
+	escapeLink := filepath.Join(allowedDir, "escape.srt")
+	if err := os.Symlink(secretSRT, escapeLink); err != nil {
+		t.Skipf("symlink unsupported on host: %v", err)
+	}
+
+	grantScope := filepath.ToSlash(allowedDir) + "/*"
+	policy := nebula.Policy{
+		Grants: []nodegraph.Capability{{Kind: "fs", Scope: grantScope}},
+	}
+
+	// 1. Symlink escaping allowedDir is rejected fail-closed at construction.
+	specEscape, err := nodegraph.ParseYAML([]byte(fmt.Sprintf(`version: 1
+name: subtitle-symlink-escape
+nodes:
+  srt:
+    type: source/subtitles@1
+    capabilities:
+      - fs:%s
+    params:
+      path: %s
+`, grantScope, filepath.ToSlash(escapeLink))))
+	if err != nil {
+		t.Fatalf("ParseYAML escape: %v", err)
+	}
+	if _, err := nebula.NewEngine(specEscape, nodes.DefaultCatalog(), nebula.EngineOptions{Policy: policy}); !errors.Is(err, nebula.ErrCapabilityDenied) {
+		t.Fatalf("expected ErrCapabilityDenied on symlink escape, got %v", err)
+	}
+
+	// 2. Regular .srt file inside allowedDir loads and emits cue sheet cleanly.
+	specGood, err := nodegraph.ParseYAML([]byte(fmt.Sprintf(`version: 1
+name: subtitle-good-fs
+nodes:
+  srt:
+    type: source/subtitles@1
+    capabilities:
+      - fs:%s
+    params:
+      path: %s
+  log:
+    type: surface/log@1
+edges:
+  - from: srt.meta
+    to: log.in
+`, grantScope, filepath.ToSlash(goodSRT))))
+	if err != nil {
+		t.Fatalf("ParseYAML good: %v", err)
+	}
+	var outBuf bytes.Buffer
+	eng, err := nebula.NewEngine(specGood, nodes.DefaultCatalog(), nebula.EngineOptions{
+		Policy:               policy,
+		Output:               &outBuf,
+		StopAfterFirstRender: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine good: %v", err)
+	}
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("Engine.Run good: %v", err)
+	}
+	rawNode, _ := eng.Node("srt")
+	subNode := rawNode.(*nodes.SubtitleSourceNode)
+	if subNode.LastTable() == nil || subNode.LastTable().NumRows() != 2 {
+		t.Fatalf("expected 2 parsed cues from local .srt file, got %v", subNode.LastTable())
+	}
+}

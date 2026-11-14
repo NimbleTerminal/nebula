@@ -1,0 +1,155 @@
+version: 1
+name: m13-rick-subtitles
+description: Declarative representation of ntrick's PTS-locked video, SRT subtitle sync, tuiffects lyric animations, radial WGSL swirl, smoothstep stage curtain, and per-cue Kitty/Glyph alternation.
+groups:
+  lyrics_lane:
+    label: PTS-Locked Subtitle & tuiffects Lane
+    nodes: [cue_sync, lyrics_fx, mode_flip, srt]
+  video_fx:
+    label: WGSL Radial Swirl & Stage Curtain
+    nodes: [curtain, swirl, timeline_mod]
+nodes:
+  clock:
+    type: source/timer@1
+    params:
+      interval: 42ms
+    ui:
+      x: 40
+      y: 80
+      label: 24Hz Genlock
+  cue_sync:
+    type: transform/cue-sync@1
+    params:
+      entrance_ratio: 0.4
+      lead_ms: 0
+      loop: true
+      max_entrance_ms: 1500
+    ui:
+      x: 580
+      y: 340
+      label: PTS Cue Cursor
+  curtain:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: wipe_down
+      strength: 0
+      threshold: 0.55
+    ui:
+      x: 1140
+      y: 80
+      label: 800ms Stage Curtain
+  lyrics_fx:
+    type: transform/tuiffects@1
+    params:
+      box_height: 8
+      box_width: 56
+      float_cols: 2
+      float_rows: 2
+      palette: alternate_ntrick
+      preset: cycle_ntrick
+    ui:
+      x: 860
+      y: 340
+      label: tuiffects Lyric Animator
+  mode_flip:
+    type: transform/toggle@1
+    params:
+      emit_initial: true
+      values:
+        - kitty
+        - glyph
+    ui:
+      x: 860
+      y: 520
+      label: Kitty ⇄ Glyph Cycler
+  srt:
+    type: source/subtitles@1
+    params:
+      format: auto
+      path: synth:chorus
+      sandbox: false
+    ui:
+      x: 300
+      y: 360
+      label: Chorus SRT Track
+  stage_out:
+    type: surface/video@1
+    capabilities: [gpu]
+    params:
+      columns: 56
+      fit: cover
+      hud: false
+      max_rows: 16
+      mode: auto
+      title: Nebula M13 · PTS-Locked Subtitles & tuiffects
+    ui:
+      x: 1420
+      y: 180
+      label: Stage Surface
+  swirl:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: swirl
+      strength: 0
+      threshold: 0.55
+    ui:
+      x: 860
+      y: 80
+      label: Radial Bilinear Swirl
+  timeline_mod:
+    type: transform/timeline-lfo@1
+    params:
+      curtain_ms: 800
+      swirl_amp: 1.8
+      swirl_hz: 0.13528
+      swirl_ramp_ms: 1200
+    ui:
+      x: 580
+      y: 160
+      label: Curtain & Swirl LFO
+  video:
+    type: source/video@1
+    params:
+      decoder: auto
+      fps: 0
+      height: 135
+      loop: true
+      source: synth:cyber
+      width: 240
+    ui:
+      x: 300
+      y: 60
+      label: Stage Video Source
+edges:
+  - from: clock.tick
+    to: video.trigger
+  - from: cue_sync.cue
+    to: lyrics_fx.cue
+  - from: cue_sync.cue_enter
+    to: mode_flip.trigger
+  - from: curtain.texture
+    to: stage_out.texture
+  - from: lyrics_fx.overlay
+    to: stage_out.overlay
+  - from: mode_flip.value
+    to: stage_out.mode
+  - from: srt.cues
+    to: cue_sync.cues
+  - from: swirl.texture
+    to: curtain.texture
+  - from: timeline_mod.curtain
+    to: curtain.strength
+  - from: timeline_mod.swirl_phase
+    to: swirl.phase
+  - from: timeline_mod.swirl_strength
+    to: swirl.strength
+  - from: video.frame
+    to: swirl.texture
+  - from: video.meta
+    to: cue_sync.meta
+  - from: video.meta
+    to: stage_out.meta
+  - from: video.meta
+    to: timeline_mod.meta

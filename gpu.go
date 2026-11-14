@@ -1645,25 +1645,68 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 		return vec4<f32>(clamp(mix(despilled, bg, matte), vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
 	}
 
-	// effect == 13u: digital broadcast glitch slice tear + RGB split
-	let band = floor(uv.y * (14.0 + 10.0 * strength));
-	let n = fract(sin(band * 91.7 + floor(phase * 9.0) * 47.3) * 43758.5453);
-	let cutoff = max(threshold * 0.85, 1.0 - 0.45 * clamp(strength, 0.0, 1.5));
-	var tear = 0.0;
-	if n > cutoff {
-		tear = (fract(n * 13.7) - 0.5) * 0.18 * strength;
+	if effect == 13u {
+		// digital broadcast glitch slice tear + RGB split
+		let band = floor(uv.y * (14.0 + 10.0 * strength));
+		let n = fract(sin(band * 91.7 + floor(phase * 9.0) * 47.3) * 43758.5453);
+		let cutoff = max(threshold * 0.85, 1.0 - 0.45 * clamp(strength, 0.0, 1.5));
+		var tear = 0.0;
+		if n > cutoff {
+			tear = (fract(n * 13.7) - 0.5) * 0.18 * strength;
+		}
+		let split = (0.004 + abs(tear) * 0.35) * strength;
+		let guv = vec2<f32>(uv.x + tear, uv.y);
+		var outRGB = vec3<f32>(
+			sampleSrc(guv + vec2<f32>(split, 0.0)).r,
+			sampleSrc(guv).g,
+			sampleSrc(guv - vec2<f32>(split, 0.0)).b
+		);
+		if n > 0.92 && strength > 0.05 {
+			outRGB = mix(outRGB, vec3<f32>(1.0) - outRGB.bgr, 0.35 * clamp(strength, 0.0, 1.0));
+		}
+		return vec4<f32>(clamp(outRGB, vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
 	}
-	let split = (0.004 + abs(tear) * 0.35) * strength;
-	let guv = vec2<f32>(uv.x + tear, uv.y);
-	var outRGB = vec3<f32>(
-		sampleSrc(guv + vec2<f32>(split, 0.0)).r,
-		sampleSrc(guv).g,
-		sampleSrc(guv - vec2<f32>(split, 0.0)).b
-	);
-	if n > 0.92 && strength > 0.05 {
-		outRGB = mix(outRGB, vec3<f32>(1.0) - outRGB.bgr, 0.35 * clamp(strength, 0.0, 1.0));
+
+	if effect == 14u {
+		// inscribed radial bilinear swirl (ntrick parity: angle = strength * sin(phase) * (1 - r)^2)
+		let wf = max(1.0, u.texel.z);
+		let hf = max(1.0, u.texel.w);
+		let cx = 0.5 * wf;
+		let cy = 0.5 * hf;
+		let radius = max(1.0, min(cx, cy));
+		let dx = uv.x * wf - cx;
+		let dy = uv.y * hf - cy;
+		let r = length(vec2<f32>(dx, dy)) / radius;
+		let angle = strength * sin(phase);
+		if r >= 1.0 || abs(angle) < 0.0005 {
+			return base;
+		}
+		let falloff = (1.0 - r) * (1.0 - r);
+		let theta = angle * falloff;
+		let sn = sin(theta);
+		let cs = cos(theta);
+		let sx = clamp((cx + dx * cs - dy * sn) / wf, 0.0, 1.0);
+		let sy = clamp((cy + dx * sn + dy * cs) / hf, 0.0, 1.0);
+		return sampleSrc(vec2<f32>(sx, sy));
 	}
-	return vec4<f32>(clamp(outRGB, vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
+
+	// effect == 15u: top-down smooth curtain wipe reveal over aux or dark stage backdrop
+	let reveal = clamp(strength, 0.0, 1.0);
+	if reveal >= 0.9999 {
+		return base;
+	}
+	var bg = vec3<f32>(0.04, 0.05, 0.09) * (0.75 + 0.25 * (1.0 - uv.y));
+	if hasAux > 0.5 {
+		bg = sampleAux(uv).rgb;
+	}
+	if reveal <= 0.0001 {
+		return vec4<f32>(bg, base.a);
+	}
+	let feather = 0.004 + 0.04 * threshold;
+	let vis = 1.0 - smoothstep(reveal - feather, reveal + feather, uv.y);
+	let hem = exp(-abs(uv.y - reveal) / max(0.006, feather)) * 0.22;
+	let outRGB = clamp(mix(bg, base.rgb, vis) + vec3<f32>(0.95, 0.65, 0.30) * hem, vec3<f32>(0.0), vec3<f32>(1.0));
+	return vec4<f32>(outRGB, base.a);
 }
 `
 
@@ -2025,6 +2068,10 @@ func filterEffectID(name string) (uint32, error) {
 		return 12, nil
 	case "glitch":
 		return 13, nil
+	case "swirl":
+		return 14, nil
+	case "wipe_down":
+		return 15, nil
 	default:
 		return 0, fmt.Errorf("%w: unsupported gpu/filter effect %q", nodegraph.ErrInvalidParam, name)
 	}
@@ -2392,7 +2439,7 @@ func evalFilterSoftwareInto(out, src, aux *image.NRGBA, effectID uint32, strengt
 				og = clamp01(dg*(1.0-matte) + bgg*matte)
 				ob = clamp01(db*(1.0-matte) + bgb*matte)
 
-			default: // 13: glitch
+			case 13: // glitch
 				band := math.Floor(uvy * (14.0 + 10.0*strength))
 				n := fract(math.Sin(band*91.7+math.Floor(phase*9.0)*47.3) * 43758.5453)
 				cutoff := math.Max(threshold*0.85, 1.0-0.45*math.Max(0.0, math.Min(1.5, strength)))
@@ -2412,6 +2459,41 @@ func evalFilterSoftwareInto(out, src, aux *image.NRGBA, effectID uint32, strengt
 					or = clamp01(or*(1.0-wInv) + ir*wInv)
 					og = clamp01(og*(1.0-wInv) + ig*wInv)
 					ob = clamp01(ob*(1.0-wInv) + ib*wInv)
+				}
+
+			case 14: // swirl
+				cx, cy := 0.5*wf, 0.5*hf
+				radius := math.Max(1.0, math.Min(cx, cy))
+				dx, dy := uvx*wf-cx, uvy*hf-cy
+				r := math.Hypot(dx, dy) / radius
+				angle := strength * math.Sin(phase)
+				if r < 1.0 && math.Abs(angle) >= 0.0005 {
+					falloff := (1.0 - r) * (1.0 - r)
+					sn, cs := math.Sincos(angle * falloff)
+					sx := clamp01((cx + dx*cs - dy*sn) / wf)
+					sy := clamp01((cy + dx*sn + dy*cs) / hf)
+					sr, sg, sb, sa := sampleUV(src, sx, sy)
+					or, og, ob, ba = sr, sg, sb, sa
+				}
+
+			default: // 15: wipe_down
+				reveal := clamp01(strength)
+				if reveal < 0.9999 {
+					fade := 0.75 + 0.25*(1.0-uvy)
+					bgr, bgg, bgb := 0.04*fade, 0.05*fade, 0.09*fade
+					if aux != nil {
+						bgr, bgg, bgb, _ = sampleUV(aux, uvx, uvy)
+					}
+					if reveal <= 0.0001 {
+						or, og, ob = bgr, bgg, bgb
+					} else {
+						feather := 0.004 + 0.04*threshold
+						vis := 1.0 - smoothstep(reveal-feather, reveal+feather, uvy)
+						hem := math.Exp(-math.Abs(uvy-reveal)/math.Max(0.006, feather)) * 0.22
+						or = clamp01(bgr*(1.0-vis) + br*vis + 0.95*hem)
+						og = clamp01(bgg*(1.0-vis) + bg*vis + 0.65*hem)
+						ob = clamp01(bgb*(1.0-vis) + bb*vis + 0.30*hem)
+					}
 				}
 			}
 

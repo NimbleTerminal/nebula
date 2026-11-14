@@ -8,6 +8,7 @@ require (
 	charm.land/bubbles/v2 v2.2.1
 	charm.land/bubbletea/v2 v2.1.1
 	charm.land/lipgloss/v2 v2.1.0
+	github.com/Gaurav-Gosain/tuiffects v0.7.1
 	github.com/NimbleMarkets/ntcharts/v2 v2.9.0
 	github.com/charmbracelet/x/ansi v0.11.9
 	github.com/charmbracelet/x/term v0.2.2
@@ -32,6 +33,7 @@ require (
 	nimbleterminal.dev/ntmediabox v0.2.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0
+	nimbleterminal.dev/ntvideo v0.5.1
 )
 
 require (
@@ -75,5 +77,8 @@ replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-2026
 
 // Vector rendering fork used by nttypeset and ntsvg (same as nthtml).
 replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.0
+
+// Local sibling ntvideo checkout carrying unreleased v0.6.0 subtitle & overlay APIs.
+replace nimbleterminal.dev/ntvideo => ../ntvideo
 
 tool nimbleterminal.dev/booba/cmd/booba-assets

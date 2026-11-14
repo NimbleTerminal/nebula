@@ -30,6 +30,9 @@ var chartsStudioYAML []byte
 //go:embed video-fx-studio.yaml
 var videoFXStudioYAML []byte
 
+//go:embed lyric-fx-studio.yaml
+var lyricFXStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -53,6 +56,13 @@ var presets = []Preset{
 		Title:       "GPU Video Compositor & Cinema FX Studio",
 		Description: "Broadcast chroma-key reel + WGSL plasma backdrop -> chroma_key -> cinema grade -> CRT -> surface/video@1.",
 		SpecYAML:    videoFXStudioYAML,
+		Grants:      []string{"gpu"},
+	},
+	{
+		ID:          "lyric-fx",
+		Title:       "PTS Subtitles, tuiffects & Stage Curtain Studio",
+		Description: "SRT subtitles + PTS cue cursor -> tuiffects lyric animations + WGSL swirl & curtain + Kitty/Glyph toggle.",
+		SpecYAML:    lyricFXStudioYAML,
 		Grants:      []string{"gpu"},
 	},
 	{
@@ -86,7 +96,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, video-fx, wasm-hn, live-hn, or charts)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, video-fx, lyric-fx, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

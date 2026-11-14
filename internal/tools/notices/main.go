@@ -42,6 +42,8 @@ func run() error {
 		"./examples/m9-browser",
 		"./examples/m10-charts",
 		"./examples/m11-gpu-video",
+		"./examples/m12-inspector-tap",
+		"./examples/m13-rick-subtitles",
 	)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

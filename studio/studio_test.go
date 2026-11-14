@@ -859,3 +859,116 @@ edges:
 		t.Fatal("expected 'q' to return non-nil quit command")
 	}
 }
+
+func TestStudioLiveSurfaceOverlayAndDynamicMode(t *testing.T) {
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: studio-m13-overlay
+nodes:
+  video:
+    type: source/video@1
+    params:
+      fps: 0
+      height: 48
+      source: synth:cyber
+      width: 80
+  srt:
+    type: source/subtitles@1
+    params:
+      path: synth:chorus
+  cue_sync:
+    type: transform/cue-sync@1
+  lyrics_fx:
+    type: transform/tuiffects@1
+    params:
+      box_height: 8
+      box_width: 48
+  mode_flip:
+    type: transform/toggle@1
+    params:
+      emit_initial: true
+      values:
+        - kitty
+        - glyph
+  stage_out:
+    type: surface/video@1
+    capabilities:
+      - gpu
+    params:
+      columns: 44
+      fit: cover
+      hud: false
+      max_rows: 16
+      mode: kitty
+edges:
+  - from: srt.cues
+    to: cue_sync.cues
+  - from: video.meta
+    to: cue_sync.meta
+  - from: cue_sync.cue
+    to: lyrics_fx.cue
+  - from: lyrics_fx.overlay
+    to: stage_out.overlay
+  - from: cue_sync.cue_enter
+    to: mode_flip.trigger
+  - from: mode_flip.value
+    to: stage_out.mode
+  - from: video.frame
+    to: stage_out.texture
+  - from: video.meta
+    to: stage_out.meta
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 17, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec: spec,
+		Catalog:     nodes.DefaultCatalog(),
+		Policy: nebula.Policy{
+			Grants:     []nodegraph.Capability{{Kind: "gpu"}},
+			GPUBackend: nebula.GPUBackendSoftware,
+		},
+		Clock:  clk,
+		Layout: LayoutSplit,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	st.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	if err := st.Engine().SendInput(ctx, "srt", "trigger", nebula.BangValue()); err != nil {
+		t.Fatalf("srt trigger: %v", err)
+	}
+
+	// Seek into Cue #4 ("♪ Never gonna give you up ♪" at 6.0s) and render a frame.
+	seekVal, _ := nebula.NumberValue(6.0)
+	if err := st.Engine().SendInput(ctx, "video", "seek", seekVal); err != nil {
+		t.Fatalf("seek: %v", err)
+	}
+	if err := st.Engine().SendInput(ctx, "video", "trigger", nebula.BangValue()); err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	_ = st.Engine().Barrier(ctx)
+	_, _ = clk.Advance(ctx, 16*time.Millisecond)
+	_ = st.Engine().Barrier(ctx)
+
+	if cmd := st.DrainEngineEvents(); cmd != nil {
+		_ = cmd
+	}
+	if got := st.LastSurfaceMode(); got != "glyph" {
+		t.Fatalf("expected cue #4 enter to flip LastSurfaceMode to \"glyph\", got %q", got)
+	}
+	ov := st.LastSurfaceOverlay()
+	if ov == nil || !ov.Active || len(ov.Cells) == 0 {
+		t.Fatalf("expected active LastSurfaceOverlay on Studio model, got %+v", ov)
+	}
+	view := st.View().Content
+	if lines := strings.Split(view, "\n"); len(lines) != 30 {
+		t.Fatalf("expected exact 30 rows in Studio View(), got %d", len(lines))
+	}
+}

@@ -228,10 +228,46 @@ func (p Params) Duration(key string, fallback time.Duration) (time.Duration, err
 	return d, nil
 }
 
+// Strings returns key as a copied []string slice, or fallback if absent or empty.
+func (p Params) Strings(key string, fallback []string) []string {
+	switch raw := p.values[key].(type) {
+	case []string:
+		if len(raw) == 0 {
+			break
+		}
+		out := make([]string, len(raw))
+		copy(out, raw)
+		return out
+	case []any:
+		if len(raw) == 0 {
+			break
+		}
+		out := make([]string, 0, len(raw))
+		for _, elem := range raw {
+			s, ok := elem.(string)
+			if !ok {
+				return append([]string(nil), fallback...)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	return append([]string(nil), fallback...)
+}
+
 // InletState holds the latest Value received on each inlet of a node (both hot
 // and cold).
 type InletState struct {
 	values map[string]Value
+}
+
+// NewInletState wraps an inlet Value map (cloning top-level entries).
+func NewInletState(m map[string]Value) InletState {
+	cp := make(map[string]Value, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return InletState{values: cp}
 }
 
 // Get returns the latest Value stored on inlet, if any.
@@ -247,11 +283,14 @@ type Emitter interface {
 
 // FrameRenderEvent captures a completed frame render from a surface node.
 type FrameRenderEvent struct {
-	NodeID   string
-	Tick     FrameTick
-	Document *Document
-	TTY      string
-	Frame    *Frame
+	NodeID     string
+	Tick       FrameTick
+	Document   *Document
+	TTY        string
+	Frame      *Frame
+	RenderMode string
+	Fit        string
+	Overlay    *CellOverlay
 }
 
 // FileHost exposes capability-scoped read-only host filesystem access to a

@@ -31,6 +31,8 @@ func VideoSurfaceDescriptor() nebula.NodeDescriptor {
 			Inlets: []nodegraph.PortDef{
 				{Name: "texture", Type: textureRGBA8Type, Required: true, Description: "GPU-resident RGBA8 video texture to present (hot)."},
 				{Name: "meta", Type: nodegraph.TypeJSON, Description: "Optional upstream source/video@1 metadata for timecode and decoder HUD (cold)."},
+				{Name: "overlay", Type: nodegraph.TypeJSON, Description: "Optional CellOverlay JSON (such as animated transform/tuiffects@1 lyrics) composited over the video cell grid (cold)."},
+				{Name: "mode", Type: nodegraph.TypeString, Description: "Dynamic presentation mode override: auto, kitty, glyph, halfblock, or discard (cold)."},
 				{Name: "columns", Type: nodegraph.TypeNumber, Description: "Terminal cell width override 12..240 (cold)."},
 			},
 			Outlets: []nodegraph.PortDef{
@@ -91,6 +93,8 @@ func VideoSurfaceDescriptor() nebula.NodeDescriptor {
 		InletHot: map[string]bool{
 			"texture": true,
 			"meta":    false,
+			"overlay": false,
+			"mode":    false,
 			"columns": false,
 		},
 		FrameBound: true,
@@ -113,6 +117,8 @@ type VideoSurface struct {
 	lastFrame   *nebula.Frame
 	lastANSI    string
 	lastHUD     string
+	lastMode    string
+	lastOverlay *nebula.CellOverlay
 	ttyState    ttySurfaceState
 }
 
@@ -187,19 +193,48 @@ func (s *VideoSurface) OnFrame(
 		}
 	}
 
+	effMode := s.mode
+	if mv, ok := state.Get("mode"); ok {
+		if rawMode, ok := mv.StringVal(); ok {
+			cand := strings.ToLower(strings.TrimSpace(rawMode))
+			switch cand {
+			case "auto", "kitty", "glyph", "halfblock", "discard":
+				effMode = cand
+			case "":
+			default:
+				return fmt.Errorf("%w: unsupported dynamic mode %q on surface/video", nebula.ErrInvalidValue, rawMode)
+			}
+		}
+	}
+
+	var overlay *nebula.CellOverlay
+	if ovVal, ok := state.Get("overlay"); ok {
+		if rawOV, ok := ovVal.JSON(); ok && len(rawOV) > 0 {
+			decoded, ovErr := nebula.DecodeCellOverlayJSON(rawOV)
+			if ovErr != nil {
+				return ovErr
+			}
+			overlay = decoded
+		}
+	}
+
 	hudLine := s.buildHUDLine(tick, frm.Width(), frm.Height(), state)
 
 	var ansiText string
-	if s.mode != "discard" {
+	if effMode != "discard" {
 		img := frm.RGBA()
 		if img == nil {
 			return fmt.Errorf("%w: surface/video received empty RGBA buffer", nebula.ErrInvalidValue)
 		}
 		outWriter := s.host.Output()
 		effMaxRows := clampTTYMaxRows(outWriter, s.maxRows, hudLine != "")
-		rendered, cleanup, rErr := renderVideoWithNTPicture(img, s.mode, s.fit, outWriter, cols, effMaxRows)
+		rendered, cleanup, rErr := renderVideoWithNTPicture(img, effMode, s.fit, outWriter, cols, effMaxRows)
 		if rErr != nil {
 			return fmt.Errorf("ntpicture video render: %w", rErr)
+		}
+		if overlay != nil && overlay.Active {
+			renderedRows := strings.Count(rendered, "\n") + 1
+			rendered = nebula.CompositeCellOverlay(rendered, cols, renderedRows, overlay)
 		}
 		if hudLine != "" {
 			ansiText = hudLine + "\n" + rendered
@@ -218,12 +253,17 @@ func (s *VideoSurface) OnFrame(
 	s.lastFrame = frm
 	s.lastANSI = ansiText
 	s.lastHUD = hudLine
+	s.lastMode = effMode
+	s.lastOverlay = overlay
 	s.mu.Unlock()
 
 	s.host.NotifyRender(nebula.FrameRenderEvent{
-		Tick:  tick,
-		TTY:   ansiText,
-		Frame: frm,
+		Tick:       tick,
+		TTY:        ansiText,
+		Frame:      frm,
+		RenderMode: effMode,
+		Fit:        s.fit,
+		Overlay:    overlay,
 	})
 
 	return out.Emit(ctx, "rendered", nebula.BangValue())
@@ -369,4 +409,18 @@ func (s *VideoSurface) LastHUD() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.lastHUD
+}
+
+// LastMode returns the effective presentation mode used on the latest frame.
+func (s *VideoSurface) LastMode() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastMode
+}
+
+// LastOverlay returns the most recently composited CellOverlay (if any).
+func (s *VideoSurface) LastOverlay() *nebula.CellOverlay {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastOverlay
 }
