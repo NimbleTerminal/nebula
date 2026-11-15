@@ -73,7 +73,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("m9-browser", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, video-fx, lyric-fx, subgraphs, wasm-hn, live-hn, or charts")
+	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts")
 	gpuBackendRaw := fs.String("gpu-backend", "auto", "GPU backend: auto, wgpu, or software")
 	modeRaw := fs.String("mode", "vector", "Initial editor render mode: vector or grid")
 	layoutRaw := fs.String("layout", "split", "Initial Studio layout: split, graph, or output")
@@ -184,7 +184,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out io.Writer) error {
 	fmt.Fprintln(out, "=== Nebula Milestone 9: Browser Build & Nested WASI Studio Walkthrough ===")
 
-	for _, presetID := range []string{"gpu-3d", "video-fx", "lyric-fx", "subgraphs", "wasm-hn", "charts"} {
+	for _, presetID := range []string{"gpu-3d", "video-fx", "lyric-fx", "subgraphs", "layout-apps", "wasm-hn", "charts"} {
 		p, err := lookupPreset(presetID)
 		if err != nil {
 			return err

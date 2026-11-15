@@ -8,7 +8,6 @@ env:
 
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
-  RACE: '{{if eq OS "darwin"}}-race{{end}}'
   WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
@@ -123,7 +122,21 @@ tasks:
   test:
     desc: Run the test suite under the race detector
     cmds:
-      - go test {{.RACE}} -count=1 {{.CLI_ARGS}} ./...
+      - task: test-race
+
+  test-no-cgo:
+    desc: Run the test suite with CGO_ENABLED=0
+    env:
+      CGO_ENABLED: '0'
+    cmds:
+      - go test -mod=readonly -count=1 {{.CLI_ARGS}} ./...
+
+  test-race:
+    desc: Run the test suite under the race detector
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go test -mod=readonly -race -count=1 {{.CLI_ARGS}} ./...
 
   vet:
     desc: Run go vet
@@ -173,6 +186,7 @@ tasks:
       - node scripts/smoke-wasm.mjs video-fx
       - node scripts/smoke-wasm.mjs lyric-fx
       - node scripts/smoke-wasm.mjs subgraphs
+      - node scripts/smoke-wasm.mjs layout-apps
       - node scripts/smoke-wasm.mjs wasm-hn
       - node scripts/smoke-wasm.mjs charts
 
@@ -181,6 +195,15 @@ tasks:
     cmds:
       - task: build-wasm-site
       - python3 -m http.server 8000 --bind 127.0.0.1
+
+  record-demo:
+    desc: Re-record docs/media/demo.gif via ntrecord
+    cmds:
+      - task: build
+      - mkdir -p dist docs/media
+      - ntrecord validate examples/demo.tape
+      - ntrecord examples/demo.tape
+      - cp dist/demo.gif docs/media/demo.gif
 
   clean:
     desc: Remove generated binaries, dist artifacts, and exported browser runtime assets
@@ -210,10 +233,11 @@ tasks:
       - cmp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
   check:
-    desc: Vet, race tests, WASM compile & Node execution gates, WASI guest reproducibility, and dependency notices
+    desc: Vet, no-cgo & race tests, WASM compile & Node execution gates, WASI guest reproducibility, and dependency notices
     cmds:
       - task: vet
-      - task: test
+      - task: test-no-cgo
+      - task: test-race
       - task: wasm
       - task: test-wasm
       - task: build-wasm-site

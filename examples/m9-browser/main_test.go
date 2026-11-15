@@ -46,6 +46,7 @@ func TestM9BrowserPresetsCanonicalAndWalkthrough(t *testing.T) {
 		"[video-fx] GPU Video Compositor & Cinema FX Studio",
 		"[lyric-fx] PTS Subtitles, tuiffects & Stage Curtain Studio",
 		"[subgraphs] Composable Subgraphs & Component Library Studio",
+		"[layout-apps] Multi-Surface Layout & 3D App Studio",
 		"[wasm-hn] Nested WASI Hacker News & Dual-Surface Studio",
 		"[charts] Tabular Dataflow & NTCharts Studio",
 		"task build-wasm-site",

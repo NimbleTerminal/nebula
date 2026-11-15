@@ -1,0 +1,264 @@
+version: 1
+name: layout-apps-studio
+description: Declarative ntlayout CSS Grid & Flexbox multi-surface app composition across terminal cells, typeset pixels, and a 3D Ops Wall in Nebula Studio.
+groups:
+  app_composition:
+    label: Multi-Surface Layout & 3D Wall
+    nodes: [px_deck, spin_clock, term_deck, wall_3d, wall_view]
+  data_streams:
+    label: Live Telemetry, Charts & Briefings
+    nodes: [bang, metrics_http, metrics_table, news_doc, news_http, rps_chart, status_http]
+nodes:
+  bang:
+    type: source/timer@1
+    params:
+      interval: 60s
+    ui:
+      x: 40
+      y: 240
+      label: Telemetry Trigger
+  metrics_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/cluster.csv
+    ui:
+      x: 300
+      y: 60
+      label: Cluster CSV Feed
+  metrics_table:
+    type: transform/table@1
+    params:
+      format: csv
+      name: cluster_metrics
+    ui:
+      x: 580
+      y: 60
+      label: Parse Cluster Table
+  news_doc:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 2
+    ui:
+      x: 580
+      y: 240
+      label: Typeset Incident Briefs
+  news_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/briefings.json
+    ui:
+      x: 300
+      y: 240
+      label: Briefings JSON
+  px_deck:
+    type: surface/layout@1
+    params:
+      backend: px
+      border_style: rounded
+      columns: 96
+      height: 360
+      layout: |
+        ntlayout: "1"
+        id: nebula-ops-deck-px
+        vars:
+          $sidebar: "38ch"
+        root:
+          id: deck
+          display: grid
+          width: "100%"
+          height: "100%"
+          rows: "3row 1fr 3row"
+          children:
+            - id: top
+              slot: header
+              border: "1"
+            - id: center
+              display: grid
+              columns: "1fr $sidebar"
+              children:
+                - id: left-col
+                  display: flex
+                  flex-direction: column
+                  children:
+                    - id: metrics-panel
+                      slot: metrics
+                      flex-grow: 1
+                      border: "1"
+                    - id: feed-panel
+                      slot: feed
+                      height: "7row"
+                      border: "1"
+                - id: chart-panel
+                  slot: chart
+                  border: "1"
+            - id: bottom
+              slot: footer
+              border: "1"
+      merge_borders: true
+      mode: discard
+      rows: 24
+      slot_map: slot_b=metrics,slot_c=chart,slot_d=feed
+      title: Nebula Pixel Ops Deck
+      width: 640
+    ui:
+      x: 900
+      y: 120
+      label: Pixel Layout Deck
+  rps_chart:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 36
+      mode: raster
+      orientation: horizontal
+      palette: emerald
+      rows: 12
+      title: Cluster RPS
+      x: service
+      y: rps
+    ui:
+      x: 580
+      y: 420
+      label: Raster RPS Chart
+  spin_clock:
+    type: source/timer@1
+    params:
+      interval: 150ms
+    ui:
+      x: 900
+      y: 420
+      label: Orbit Pulse
+  status_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/panels.json
+    ui:
+      x: 300
+      y: 420
+      label: Header/Footer Panels
+  term_deck:
+    type: surface/layout@1
+    params:
+      backend: term
+      border_style: rounded
+      columns: 46
+      height: 360
+      layout: |
+        ntlayout: "1"
+        id: nebula-ops-deck-term
+        vars:
+          $sidebar: "18ch"
+        root:
+          id: deck
+          display: grid
+          width: "100%"
+          height: "100%"
+          rows: "3row 1fr 3row"
+          children:
+            - id: top
+              slot: header
+              border: "1"
+            - id: center
+              display: grid
+              columns: "1fr $sidebar"
+              breakpoints:
+                - when:
+                    max-width: "40ch"
+                  columns: "1fr"
+                  rows: "1fr 5row"
+              children:
+                - id: metrics-panel
+                  slot: metrics
+                  border: "1"
+                - id: feed-panel
+                  slot: feed
+                  border: "1"
+            - id: bottom
+              slot: footer
+              border: "1"
+      merge_borders: true
+      mode: auto
+      rows: 12
+      slot_map: slot_b=metrics,slot_c=chart,slot_d=feed
+      title: Nebula Composed Ops Deck
+      width: 640
+    ui:
+      x: 900
+      y: 270
+      label: Term Layout Deck
+  wall_3d:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#0b1020'
+      distance: 2.8
+      fov: 45
+      grid: true
+      height: 180
+      mesh: cube
+      pitch: 18
+      spin: 12
+      width: 280
+      yaw: 32
+    ui:
+      x: 1180
+      y: 120
+      label: 3D Ops Wall Cube
+  wall_view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 50
+      max_rows: 10
+      mesh: quad
+      mode: auto
+      renderer: auto
+      title: 3D Projected Ops Wall
+    ui:
+      x: 1460
+      y: 120
+      label: 3D Wall Monitor
+edges:
+  - from: bang.tick
+    to: metrics_http.trigger
+  - from: bang.tick
+    to: news_http.trigger
+  - from: bang.tick
+    to: status_http.trigger
+  - from: metrics_http.body
+    to: metrics_table.in
+  - from: metrics_table.table
+    to: px_deck.slot_b
+  - from: metrics_table.table
+    to: rps_chart.data
+  - from: metrics_table.table
+    to: term_deck.slot_b
+  - from: news_doc.document
+    to: px_deck.slot_d
+  - from: news_doc.document
+    to: term_deck.slot_d
+  - from: news_http.body
+    to: news_doc.json
+  - from: px_deck.frame
+    to: wall_3d.albedo
+    kind: frame
+  - from: rps_chart.frame
+    to: px_deck.slot_c
+    kind: frame
+  - from: rps_chart.frame
+    to: term_deck.slot_c
+    kind: frame
+  - from: spin_clock.tick
+    to: wall_3d.trigger
+  - from: status_http.body
+    to: px_deck.panels
+  - from: status_http.body
+    to: term_deck.panels
+  - from: wall_3d.texture
+    to: wall_view.texture

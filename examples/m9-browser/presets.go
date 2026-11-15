@@ -36,6 +36,9 @@ var lyricFXStudioYAML []byte
 //go:embed subgraphs-studio.yaml
 var subgraphsStudioYAML []byte
 
+//go:embed layout-apps-studio.yaml
+var layoutAppsStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -76,6 +79,14 @@ var presets = []Preset{
 		Grants:      []string{"gpu"},
 	},
 	{
+		ID:             "layout-apps",
+		Title:          "Multi-Surface Layout & 3D App Studio",
+		Description:    "Declarative ntlayout CSS Grid/Flexbox composing tables, ntcharts & HTML into merged-border TUI + 3D Ops Wall.",
+		SpecYAML:       layoutAppsStudioYAML,
+		Grants:         []string{"gpu", "net:ops.nebula.local"},
+		OfflineFixture: true,
+	},
+	{
 		ID:             "wasm-hn",
 		Title:          "Nested WASI Hacker News & Dual-Surface Studio",
 		Description:    "Browser-in-browser WASI hn-typesetter + transform/filter + nthtml & Kitty raster preview (offline fixture).",
@@ -106,7 +117,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, video-fx, lyric-fx, subgraphs, wasm-hn, live-hn, or charts)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -148,14 +159,24 @@ func buildPresetPolicy(p Preset, gpuBackend nebula.GPUBackendMode) (nebula.Polic
 					Body:       io.NopCloser(bytes.NewReader(marketCSV)),
 					Request:    req,
 				}, nil
-			default:
-				return &http.Response{
-					StatusCode: http.StatusNotFound,
-					Header:     hdr,
-					Body:       io.NopCloser(bytes.NewReader([]byte("not found"))),
-					Request:    req,
-				}, nil
+			case "ops.nebula.local":
+				contentType, payload, ok := buildOfflineOpsFixture(req.URL.Path)
+				if ok {
+					hdr.Set("Content-Type", contentType)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     hdr,
+						Body:       io.NopCloser(bytes.NewReader(payload)),
+						Request:    req,
+					}, nil
+				}
 			}
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader([]byte("not found"))),
+				Request:    req,
+			}, nil
 		})
 	}
 
@@ -257,4 +278,20 @@ func buildOfflineMarketCSV() []byte {
 2026-11-09T00:00:00Z,122.5,130.8,122.1,129.9,35600
 2026-11-10T00:00:00Z,129.9,135.2,128.6,134.1,39800
 `)
+}
+
+func buildOfflineOpsFixture(path string) (string, []byte, bool) {
+	switch path {
+	case "/v1/cluster.csv":
+		return "text/csv; charset=utf-8", []byte("service,rps,p99_ms\ningestor,1840,4.2\nsolver,1290,1.6\nrenderer,60,8.1\n"), true
+	case "/v1/briefings.json":
+		return "application/json; charset=utf-8", []byte(`[
+  {"id": 501, "title": "ntlayout CSS Grid & Flexbox Engine Live in Nebula", "url": "https://nimbleterminal.dev/ntlayout", "by": "ops", "score": 256, "descendants": 32},
+  {"id": 502, "title": "Zero-Scripting Declarative Multi-Surface Composition", "url": "https://nimbleterminal.dev/nebula", "by": "arch", "score": 198, "descendants": 19}
+]`), true
+	case "/v1/panels.json":
+		return "application/json; charset=utf-8", []byte(`{"header":"NEBULA OPS DECK · US-EAST-1 · NOMINAL","footer":"[ntlayout v1] Grid+Flex · Term+Px+3D"}`), true
+	default:
+		return "", nil, false
+	}
 }
