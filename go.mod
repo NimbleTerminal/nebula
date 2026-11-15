@@ -26,6 +26,7 @@ require (
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
 	nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9
+	nimbleterminal.dev/ntlayout v0.0.0
 	nimbleterminal.dev/ntmediabox v0.2.0
 	nimbleterminal.dev/ntnodegraph v0.1.0
 	nimbleterminal.dev/ntpicture v0.2.0
@@ -54,6 +55,7 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef // indirect
 	github.com/tetratelabs/wabin v0.0.0-20230304001439-f6f874872834 // indirect
 	github.com/xo/terminfo v1.3.1 // indirect
@@ -80,5 +82,8 @@ replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
 
 // Local sibling ntvideo checkout carrying unreleased v0.6.0 subtitle & overlay APIs.
 replace nimbleterminal.dev/ntvideo => ../ntvideo
+
+// Local sibling ntlayout checkout powering Studio shell chrome and surface/layout@1.
+replace nimbleterminal.dev/ntlayout => ../ntlayout
 
 tool nimbleterminal.dev/booba/cmd/booba-assets

@@ -31,6 +31,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		ImageSurfaceDescriptor(),
 		VideoSurfaceDescriptor(),
 		NT3DSurfaceDescriptor(),
+		LayoutSurfaceDescriptor(),
 		LogSurfaceDescriptor(),
 	} {
 		if err := cat.Register(desc); err != nil {

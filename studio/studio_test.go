@@ -1497,3 +1497,95 @@ func TestStudioRexMouseModeRecoveryAndQuitSettle(t *testing.T) {
 		t.Fatal("settleMouse did not wait mouseSettle")
 	}
 }
+
+func TestStudioNTLayoutShellResponsiveBreakpointsAndSplitter(t *testing.T) {
+	spec, err := nodegraph.NewSpec("ntlayout-shell-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := New(ctx, Config{
+		InitialSpec: spec,
+		Mode:        editor.RenderGrid,
+		Layout:      LayoutSplit,
+		Width:       120,
+		Height:      32,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	// 1. Wide split viewport (120x32): editor + 1ch splitter + viewer sum to exact 120 columns.
+	solvedWide := st.ShellLayout()
+	edRect, edOK := solvedWide.ContentRect(st.shell.editorID)
+	spRect, spOK := solvedWide.OuterRect(st.shell.splitterID)
+	vwRect, vwOK := solvedWide.OuterRect(st.shell.viewerID)
+	if !edOK || !spOK || !vwOK {
+		t.Fatalf("expected editor, splitter, and viewer visible at 120x32: ed=%v sp=%v vw=%v", edOK, spOK, vwOK)
+	}
+	if edRect.Width+spRect.Width+vwRect.Width != 120 {
+		t.Fatalf("expected cumulative 120 columns, got %d+%d+%d", edRect.Width, spRect.Width, vwRect.Width)
+	}
+	dx0, _, dw0, _, dockVis0 := st.dockScreenBounds()
+	if !dockVis0 || dx0 != vwRect.X || dw0 != vwRect.Width {
+		t.Fatalf("expected dockScreenBounds aligned with solved viewer rect (%+v), got x=%d w=%d vis=%v", vwRect, dx0, dw0, dockVis0)
+	}
+
+	// 2. Dragging splitter left by 8 cols updates $right-pane and shifts dock X/Width atomically.
+	st.Update(tea.MouseClickMsg{X: spRect.X, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseMotionMsg{X: spRect.X - 8, Y: 10, Button: tea.MouseLeft})
+	st.Update(tea.MouseReleaseMsg{X: spRect.X - 8, Y: 10, Button: tea.MouseLeft})
+
+	solvedDragged := st.ShellLayout()
+	edDrag, _ := solvedDragged.ContentRect(st.shell.editorID)
+	spDrag, _ := solvedDragged.OuterRect(st.shell.splitterID)
+	vwDrag, _ := solvedDragged.OuterRect(st.shell.viewerID)
+	if vwDrag.Width != vwRect.Width+8 || edDrag.Width != edRect.Width-8 || spDrag.X != edDrag.Width {
+		t.Fatalf("unexpected dragged geometry: ed=%+v sp=%+v vw=%+v", edDrag, spDrag, vwDrag)
+	}
+	dx1, _, dw1, _, dockVis1 := st.dockScreenBounds()
+	if !dockVis1 || dx1 != vwDrag.X || dw1 != vwDrag.Width {
+		t.Fatalf("expected dock bounds to follow dragged viewer (%+v), got x=%d w=%d", vwDrag, dx1, dw1)
+	}
+
+	// 3. Narrow (< 76ch) viewport in LayoutSplit collapses splitter and viewer via ntlayout breakpoint.
+	st.Update(tea.WindowSizeMsg{Width: 68, Height: 22})
+	solvedNarrow := st.ShellLayout()
+	edNarrow, edNarrowOK := solvedNarrow.ContentRect(st.shell.editorID)
+	_, spNarrowOK := solvedNarrow.OuterRect(st.shell.splitterID)
+	_, vwNarrowOK := solvedNarrow.OuterRect(st.shell.viewerID)
+	if !edNarrowOK || edNarrow.Width != 68 || spNarrowOK || vwNarrowOK {
+		t.Fatalf("expected <76ch LayoutSplit to collapse right pane: ed=(%+v,%v) sp=%v vw=%v", edNarrow, edNarrowOK, spNarrowOK, vwNarrowOK)
+	}
+	if _, _, _, _, dockVis := st.dockScreenBounds(); dockVis {
+		t.Fatal("expected dockScreenBounds visible=false when right pane is collapsed at <76ch")
+	}
+	if gotLines := len(strings.Split(st.View().Content, "\n")); gotLines != 22 {
+		t.Fatalf("expected 22 lines at 68x22, got %d", gotLines)
+	}
+
+	// 4. Switching to LayoutOutputFull at 68x22 keeps viewer visible at full 68-col width!
+	st.Update(tea.KeyPressMsg{Code: 'F', Text: "F"}) // GraphFull
+	st.Update(tea.KeyPressMsg{Code: 'F', Text: "F"}) // OutputFull
+	if st.layout != LayoutOutputFull {
+		t.Fatalf("expected LayoutOutputFull, got %v", st.layout)
+	}
+	solvedOutNarrow := st.ShellLayout()
+	_, edOutOK := solvedOutNarrow.ContentRect(st.shell.editorID)
+	vwOut, vwOutOK := solvedOutNarrow.OuterRect(st.shell.viewerID)
+	if edOutOK || !vwOutOK || vwOut.Width != 68 {
+		t.Fatalf("expected LayoutOutputFull at 68x22 to span 68 cols: ed=%v vw=(%+v,%v)", edOutOK, vwOut, vwOutOK)
+	}
+	if gotLines := len(strings.Split(st.View().Content, "\n")); gotLines != 22 {
+		t.Fatalf("expected 22 lines in LayoutOutputFull at 68x22, got %d", gotLines)
+	}
+
+	// 5. Minimal 4-row height invariant (rows == 4 -> 1 topbar + 3 body rows = 4 lines).
+	st.Update(tea.WindowSizeMsg{Width: 96, Height: 4})
+	if gotLines := len(strings.Split(st.View().Content, "\n")); gotLines != 4 {
+		t.Fatalf("expected 4 lines at minimal 96x4 viewport, got %d", gotLines)
+	}
+}

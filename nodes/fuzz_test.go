@@ -490,3 +490,90 @@ func FuzzSubtitlesAndCueOverlay(f *testing.F) {
 		}
 	})
 }
+
+func FuzzLayoutSurface(f *testing.F) {
+	f.Add(
+		[]byte(`{"ntlayout":"1","vars":{"$side":"20ch"},"root":{"display":"grid","columns":"1fr $side","children":[{"slot":"slot_a","border":"1"},{"slot":"slot_b","border":"1"}]}}`),
+		[]byte(`{"slot_c":"metric: 42"}`),
+		[]byte(`{"$side":"24ch"}`),
+		"Hello \x1b[32mLayout\x1b[0m 世界",
+		uint8(80),
+		uint8(24),
+	)
+	f.Add(
+		[]byte("ntlayout: \"1\"\nroot:\n  display: flex\n  children:\n    - slot: slot_a\n      flex-grow: 1\n    - slot: slot_b\n      width: 16ch\n"),
+		[]byte(`{}`),
+		[]byte(`{}`),
+		"panel text",
+		uint8(48),
+		uint8(12),
+	)
+	f.Add([]byte(`{"ntlayout":"1","root":{"width":"2m"}}`), []byte(`{}`), []byte(`{}`), "x", uint8(40), uint8(10))
+
+	f.Fuzz(func(t *testing.T, rawLayout, rawPanels, rawVars []byte, slotText string, colsRaw, rowsRaw uint8) {
+		if len(rawLayout) > 32<<10 || len(rawPanels) > 16<<10 || len(rawVars) > 8<<10 || len(slotText) > 8<<10 {
+			return
+		}
+		if !utf8.Valid(rawLayout) || !utf8.ValidString(slotText) {
+			return
+		}
+
+		cols := 8 + int(colsRaw)%120
+		rows := 4 + int(rowsRaw)%48
+
+		nodeAny, err := newLayoutSurfaceNode(nebula.NodeInit{
+			ID:   "fuzz-layout",
+			Type: LayoutSurfaceID,
+			Params: nebula.NewParams(map[string]any{
+				"layout":  string(rawLayout),
+				"backend": "term",
+				"mode":    "discard",
+				"columns": cols,
+				"rows":    rows,
+			}),
+		})
+		if err != nil {
+			return
+		}
+		surf := nodeAny.(*LayoutSurface)
+
+		inlets := map[string]nebula.Value{
+			"slot_a": nebula.MustStringValue(slotText),
+		}
+		if utf8.Valid(rawPanels) && json.Valid(rawPanels) {
+			if pv, err := nebula.JSONValue(rawPanels); err == nil {
+				inlets["panels"] = pv
+			}
+		}
+		if utf8.Valid(rawVars) && json.Valid(rawVars) {
+			if vv, err := nebula.JSONValue(rawVars); err == nil {
+				inlets["vars"] = vv
+			}
+		}
+
+		state := nebula.NewInletState(inlets)
+		out1 := &fuzzCollectEmitter{}
+		if err := surf.OnFrame(context.Background(), nebula.FrameTick{Seq: 1}, state, out1); err != nil {
+			return
+		}
+		solved1 := surf.LastTermSolved()
+		_, tty1, err := surf.renderTermBackend(context.Background(), cols, rows, map[string]slotPayload{
+			"slot_a": {kind: slotKind(0), text: slotText},
+		}, nil)
+		if err != nil {
+			t.Fatalf("renderTermBackend failed after valid OnFrame: %v", err)
+		}
+		if !utf8.ValidString(tty1) {
+			t.Fatalf("renderTermBackend produced invalid UTF-8")
+		}
+		_, tty2, err := surf.renderTermBackend(context.Background(), cols, rows, map[string]slotPayload{
+			"slot_a": {kind: slotKind(0), text: slotText},
+		}, nil)
+		if err != nil || tty1 != tty2 {
+			t.Fatalf("non-deterministic renderTermBackend output (err=%v)", err)
+		}
+		if solved1.Cols != cols || solved1.Rows != rows {
+			t.Fatalf("unexpected solved dimensions %dx%d, want %dx%d", solved1.Cols, solved1.Rows, cols, rows)
+		}
+	})
+}

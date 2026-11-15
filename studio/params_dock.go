@@ -245,19 +245,28 @@ func (m *Model) activeViewerTapNodeWithSpec(spec *nodegraph.Spec) string {
 }
 
 func (m *Model) rightPaneLayout(bodyH int) (headerRows, contentRows, dockRows int) {
-	_, rightW := m.paneWidths()
-	if rightW <= 0 || bodyH <= 0 {
+	solved := m.ShellLayout()
+	vwRect, vwVis := solved.OuterRect(m.shell.viewerID)
+	if !vwVis || vwRect.Empty() || bodyH <= 0 {
 		return 0, 0, 0
+	}
+	if bodyH == vwRect.Height {
+		hdrRect, _ := solved.OuterRect(m.shell.viewerHeaderID)
+		cntRect, _ := solved.OuterRect(m.shell.viewerContentID)
+		dkRect, _ := solved.OuterRect(m.shell.viewerDockID)
+		return hdrRect.Height, cntRect.Height, dkRect.Height
 	}
 	headerRows = 1
 	if m.showParamsDock {
+		minContent := min(3, max(1, bodyH-headerRows))
 		dockRows = min(15, max(8, (bodyH*2)/5))
-		contentRows = max(3, bodyH-headerRows-dockRows)
+		contentRows = max(minContent, bodyH-headerRows-dockRows)
 		dockRows = max(0, bodyH-headerRows-contentRows)
 		return headerRows, contentRows, dockRows
 	}
+	minContent := min(2, max(1, bodyH-headerRows))
 	dockRows = min(7, max(4, bodyH/4))
-	contentRows = max(2, bodyH-headerRows-dockRows)
+	contentRows = max(minContent, bodyH-headerRows-dockRows)
 	dockRows = max(0, bodyH-headerRows-contentRows)
 	return headerRows, contentRows, dockRows
 }
@@ -266,21 +275,11 @@ func (m *Model) dockScreenBounds() (x, y, w, h int, visible bool) {
 	if !m.showParamsDock {
 		return 0, 0, 0, 0, false
 	}
-	leftW, rightW := m.paneWidths()
-	if rightW <= 0 {
+	dkRect, ok := m.ShellLayout().OuterRect(m.shell.viewerDockID)
+	if !ok || dkRect.Empty() {
 		return 0, 0, 0, 0, false
 	}
-	bodyH := m.bodyHeight()
-	hdrRows, contentRows, dockRows := m.rightPaneLayout(bodyH)
-	if dockRows <= 0 {
-		return 0, 0, 0, 0, false
-	}
-	x = 0
-	if leftW > 0 {
-		x = leftW + 1 // left editor + 1-col divider
-	}
-	y = 1 + hdrRows + contentRows // 1 top studio bar + viewer header + viewer content
-	return x, y, rightW, dockRows, true
+	return dkRect.X, dkRect.Y, dkRect.Width, dkRect.Height, true
 }
 
 func (m *Model) syncDockGeometry() (w, h int, visible bool) {

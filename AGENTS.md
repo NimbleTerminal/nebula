@@ -1,27 +1,32 @@
 # AGENTS.md
 
 Project rules and architectural invariants for agents and humans working on
-`nebula` (`nimbleterminal.dev/nebula`) and its sibling specification library
-`ntnodegraph` (`nimbleterminal.dev/ntnodegraph` in `../ntnodegraph`).
+`nebula` (`nimbleterminal.dev/nebula`) and its sibling specification and layout
+libraries `ntnodegraph` (`nimbleterminal.dev/ntnodegraph` in `../ntnodegraph`)
+and `ntlayout` (`nimbleterminal.dev/ntlayout` in `../ntlayout`).
 
 ## Core Principles
 
 1. **The spec is a document, never a programming language.**
    `ntnodegraph` specs declare topology (`nodes`, `edges`), static `params`,
    host `capabilities`, optional subgraph boundary ports/params (`inlets`,
-   `outlets`, `params`), and editor-only `ui` / `groups` metadata. Never add
-   loops, conditionals, expressions, interpolation, or scripting to the spec.
-   Push all computation into Go or WebAssembly node implementations.
+   `outlets`, `params`), and editor-only `ui` / `groups` metadata; `ntlayout`
+   specs declare 2D box geometry (`grid`, `flex`, `block`), static `$vars`, and
+   viewport `breakpoints`. Never add loops, conditionals, expressions,
+   interpolation, or scripting to either spec. Push all computation into Go or
+   WebAssembly node implementations.
 2. **Strict unidirectional dependency.**
-   `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) knows nothing about
-   Nebula, clocks, schedulers, push-vs-pull semantics, or host I/O (`os`,
-   `net`, `net/http`, `syscall`, `plugin`, `unsafe`). Nebula depends on
-   `ntnodegraph`, never the reverse.
+   `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) and
+   `nimbleterminal.dev/ntlayout` (`../ntlayout`) know nothing about Nebula,
+   clocks, schedulers, push-vs-pull semantics, or host I/O (`os`, `net`,
+   `net/http`, `syscall`, `plugin`, `unsafe`). Nebula depends on `ntnodegraph`
+   and `ntlayout`, never the reverse.
 3. **Licensing boundaries.**
    - Nebula runtime, CLI, and examples are dual-licensed:
      `AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial`
      (`Copyright (c) 2026 Neomantra Corp. All rights reserved.`).
-   - `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) is MIT-licensed.
+   - `nimbleterminal.dev/ntnodegraph` (`../ntnodegraph`) and
+     `nimbleterminal.dev/ntlayout` (`../ntlayout`) are MIT-licensed.
    - Run `task notices` whenever dependencies linked by `./cmd/nebula` change;
      `task check` verifies `THIRD_PARTY_NOTICES.md` is up to date.
 4. **Fail-closed capabilities and bounded inputs.**

@@ -1,0 +1,186 @@
+version: 1
+name: m15-layout-apps
+description: Declarative multi-surface app composition with surface/layout@1 (ntlayout CSS Grid/Flexbox across terminal cells, typeset pixels, and 3D scene projection).
+groups:
+  app_composition:
+    label: Multi-Surface Layout & 3D Wall
+    nodes: [app, wall_3d, wall_view]
+  data_streams:
+    label: Live Telemetry, Charts & Briefings
+    nodes: [metrics_http, metrics_table, news_doc, news_http, rps_chart, status_http]
+nodes:
+  app:
+    type: surface/layout@1
+    params:
+      backend: both
+      border_style: rounded
+      columns: 96
+      height: 360
+      layout: |
+        ntlayout: "1"
+        id: nebula-ops-deck
+        vars:
+          $sidebar: "38ch"
+        root:
+          id: deck
+          display: grid
+          width: "100%"
+          height: "100%"
+          rows: "3row 1fr 3row"
+          children:
+            - id: top
+              slot: header
+              border: "1"
+            - id: center
+              display: grid
+              columns: "1fr $sidebar"
+              breakpoints:
+                - when:
+                    max-width: "74ch"
+                  columns: "1fr"
+                  rows: "1fr 10row"
+              children:
+                - id: left-col
+                  display: flex
+                  flex-direction: column
+                  children:
+                    - id: metrics-panel
+                      slot: metrics
+                      flex-grow: 1
+                      border: "1"
+                    - id: feed-panel
+                      slot: feed
+                      height: "7row"
+                      border: "1"
+                - id: chart-panel
+                  slot: chart
+                  border: "1"
+            - id: bottom
+              slot: footer
+              border: "1"
+      merge_borders: true
+      mode: glyph
+      rows: 24
+      slot_map: slot_b=metrics,slot_c=chart,slot_d=feed
+      title: Nebula Composed Ops Deck
+      width: 640
+    ui:
+      x: 680
+      y: 200
+      label: Composed Layout App
+  metrics_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/cluster.csv
+    ui:
+      x: 40
+      y: 60
+      label: Cluster CSV Feed
+  metrics_table:
+    type: transform/table@1
+    params:
+      format: csv
+      name: cluster_metrics
+    ui:
+      x: 340
+      y: 60
+      label: Parse Cluster Table
+  news_doc:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 2
+    ui:
+      x: 340
+      y: 240
+      label: Typeset Incident Briefs
+  news_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/briefings.json
+    ui:
+      x: 40
+      y: 240
+      label: Briefings JSON
+  rps_chart:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 36
+      mode: raster
+      orientation: horizontal
+      palette: emerald
+      rows: 12
+      title: Cluster RPS
+      x: service
+      y: rps
+    ui:
+      x: 340
+      y: 420
+      label: Raster RPS Chart
+  status_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/panels.json
+    ui:
+      x: 40
+      y: 420
+      label: Header/Footer Panels
+  wall_3d:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#0b1020'
+      distance: 2.8
+      fov: 45
+      grid: true
+      height: 180
+      mesh: cube
+      pitch: 18
+      spin: 15
+      width: 280
+      yaw: 32
+    ui:
+      x: 980
+      y: 200
+      label: 3D Ops Wall Cube
+  wall_view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 44
+      max_rows: 14
+      mesh: quad
+      mode: halfblock
+      renderer: auto
+      title: 3D Projected Layout Surface
+    ui:
+      x: 1260
+      y: 200
+      label: 3D Wall Monitor
+edges:
+  - from: app.frame
+    to: wall_3d.albedo
+    kind: frame
+  - from: metrics_http.body
+    to: metrics_table.in
+  - from: metrics_table.table
+    to: app.slot_b
+  - from: metrics_table.table
+    to: rps_chart.data
+  - from: news_doc.document
+    to: app.slot_d
+  - from: news_http.body
+    to: news_doc.json
+  - from: rps_chart.frame
+    to: app.slot_c
+    kind: frame
+  - from: status_http.body
+    to: app.panels
+  - from: wall_3d.texture
+    to: wall_view.texture

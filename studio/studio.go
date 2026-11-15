@@ -241,6 +241,7 @@ type Model struct {
 	session    *ntpicture.TerminalSession
 	editor     *editor.Model
 	surfacePic *ntpicture.Picture
+	shell      *studioShell
 
 	cols, rows       int
 	layout           LayoutMode
@@ -326,6 +327,11 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		rows = 34
 	}
 
+	sh, err := newStudioShell()
+	if err != nil {
+		return nil, err
+	}
+
 	pump := newEngineEventPump()
 	eng, err := nebula.NewEngine(cfg.InitialSpec, cat, nebula.EngineOptions{
 		Policy:   cfg.Policy,
@@ -373,6 +379,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		pump:           pump,
 		session:        picSession,
 		surfacePic:     surfPic,
+		shell:          sh,
 		cols:           cols,
 		rows:           rows,
 		layout:         cfg.Layout,
@@ -1072,8 +1079,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseClickMsg:
 		mev := ev.Mouse()
 		mx, my := mev.X, mev.Y
+		solved := m.ShellLayout()
 		// 1. Studio top bar button clicks (row 0).
-		if my == 0 && mev.Button == tea.MouseLeft {
+		if tbRect, ok := solved.OuterRect(m.shell.topbarID); ok && tbRect.Contains(mx, my) && mev.Button == tea.MouseLeft {
 			m.blurParamsDock()
 			if len(m.topButtons) == 0 {
 				_ = m.renderStudioBar(m.cols)
@@ -1093,25 +1101,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 		m.blurParamsDock()
-		leftW, _ := m.paneWidths()
 		if m.layout == LayoutSplit {
 			// 2. Draggable vertical divider (or double-click divider to reset split ratio).
-			if absInt(mx-leftW) <= 1 && my >= 1 && mev.Button == tea.MouseLeft {
-				// Only intercept exact divider column so canvas edges stay clickable.
-				if mx == leftW {
-					now := time.Now()
-					if !m.lastDividerClick.IsZero() && now.Sub(m.lastDividerClick) <= 420*time.Millisecond {
-						m.lastDividerClick = time.Time{}
-						m.customRightCols = 0
-						m.draggingDivider = false
-						return m, m.applyPaneGeometry()
-					}
-					m.lastDividerClick = now
-					m.draggingDivider = true
-					return m, nil
+			if spRect, ok := solved.OuterRect(m.shell.splitterID); ok && spRect.Contains(mx, my) && mev.Button == tea.MouseLeft {
+				now := time.Now()
+				if !m.lastDividerClick.IsZero() && now.Sub(m.lastDividerClick) <= 420*time.Millisecond {
+					m.lastDividerClick = time.Time{}
+					m.customRightCols = 0
+					m.draggingDivider = false
+					return m, m.applyPaneGeometry()
 				}
+				m.lastDividerClick = now
+				m.draggingDivider = true
+				return m, nil
 			}
-			if mx > leftW {
+			if vwRect, ok := solved.OuterRect(m.shell.viewerID); ok && vwRect.Contains(mx, my) {
 				m.focusRightPane = true
 				return m, nil
 			}
@@ -1183,8 +1187,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.stepParamsDock())
 			return m, tea.Batch(cmds...)
 		}
-		leftW, _ := m.paneWidths()
-		if m.layout == LayoutOutputFull || (m.layout == LayoutSplit && mev.X > leftW) {
+		solved := m.ShellLayout()
+		if vwRect, ok := solved.OuterRect(m.shell.viewerID); ok && vwRect.Contains(mev.X, mev.Y) {
 			switch mev.Button {
 			case tea.MouseWheelUp:
 				m.scrollY = max(0, m.scrollY-3)
@@ -1193,7 +1197,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.layout == LayoutSplit && mev.X < leftW {
+		if edRect, ok := solved.OuterRect(m.shell.editorID); ok && edRect.Contains(mev.X, mev.Y) && m.layout == LayoutSplit {
 			m.focusRightPane = false
 		}
 	}
@@ -1273,44 +1277,32 @@ func (m *Model) executeStudioButton(id string) tea.Cmd {
 	return nil
 }
 
-func absInt(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
 func (m *Model) bodyHeight() int {
+	if wsRect, ok := m.ShellLayout().OuterRect(m.shell.workspaceID); ok && wsRect.Height > 0 {
+		return wsRect.Height
+	}
 	return max(3, m.rows-1)
 }
 
 func (m *Model) paneWidths() (leftCols, rightCols int) {
-	switch m.layout {
-	case LayoutGraphFull:
-		return m.cols, 0
-	case LayoutOutputFull:
-		return 0, m.cols
-	default:
-		if m.cols < 76 {
-			return m.cols, 0
-		}
-		rightW := max(32, min(58, (m.cols*2)/5))
-		if m.customRightCols > 0 {
-			rightW = max(28, min(m.cols-44, m.customRightCols))
-		}
-		return m.cols - rightW - 1, rightW
+	solved := m.ShellLayout()
+	if edRect, ok := solved.ContentRect(m.shell.editorID); ok {
+		leftCols = edRect.Width
 	}
+	if vwRect, ok := solved.OuterRect(m.shell.viewerID); ok {
+		rightCols = vwRect.Width
+	}
+	return leftCols, rightCols
 }
 
 func (m *Model) applyPaneGeometry() tea.Cmd {
-	leftW, _ := m.paneWidths()
-	bodyH := m.bodyHeight() // 1 top studio bar
+	solved := m.ShellLayout()
 	var cmds []tea.Cmd
 
 	if m.editor != nil {
-		m.editor.SetScreenOffset(0, 1)
-		if leftW > 0 {
-			cmds = append(cmds, m.editor.SetSize(leftW, bodyH))
+		if edRect, ok := solved.ContentRect(m.shell.editorID); ok && !edRect.Empty() {
+			m.editor.SetScreenOffset(edRect.X, edRect.Y)
+			cmds = append(cmds, m.editor.SetSize(edRect.Width, edRect.Height))
 		} else if m.editor.Picture() != nil {
 			cmds = append(cmds, m.editor.Picture().SetVisible(false))
 		}
@@ -1327,9 +1319,9 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 	if m.surfacePic == nil {
 		return nil
 	}
-	_, rightW := m.paneWidths()
-	bodyH := m.bodyHeight()
-	wantVis := rightW > 0 && m.viewerHasRaster()
+	solved := m.ShellLayout()
+	cntRect, cntVis := solved.ContentRect(m.shell.viewerContentID)
+	wantVis := cntVis && !cntRect.Empty() && m.viewerHasRaster()
 	if !wantVis {
 		if !m.lastSurfVisible {
 			return nil
@@ -1340,8 +1332,8 @@ func (m *Model) syncSurfacePicGeometry() tea.Cmd {
 		return m.surfacePic.SetVisible(false)
 	}
 
-	_, contentRows, _ := m.rightPaneLayout(bodyH)
-	previewCols := max(8, rightW-2)
+	contentRows := cntRect.Height
+	previewCols := max(8, cntRect.Width-2)
 	previewRows := max(3, contentRows)
 	if m.activeViewerTapNode() == "" && !m.lastTTYFromRaster && m.lastTTY != "" {
 		previewRows = max(3, contentRows/2)

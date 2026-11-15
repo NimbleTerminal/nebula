@@ -9,7 +9,7 @@ env:
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
   RACE: '{{if eq OS "darwin"}}-race{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs
+  WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
@@ -92,6 +92,7 @@ tasks:
         ./nodes:FuzzNTChartsSurface
         ./nodes:FuzzY4MVideoDecode
         ./nodes:FuzzSubtitlesAndCueOverlay
+        ./nodes:FuzzLayoutSurface
     env:
       NEBULA_FUZZ_DURATION: '{{.DURATION}}'
     cmds:
@@ -117,6 +118,7 @@ tasks:
       - go build -mod=readonly -o bin/m12-inspector-tap{{.EXE}} ./examples/m12-inspector-tap
       - go build -mod=readonly -o bin/m13-rick-subtitles{{.EXE}} ./examples/m13-rick-subtitles
       - go build -mod=readonly -o bin/m14-subgraphs{{.EXE}} ./examples/m14-subgraphs
+      - go build -mod=readonly -o bin/m15-layout-apps{{.EXE}} ./examples/m15-layout-apps
 
   test:
     desc: Run the test suite under the race detector
@@ -143,7 +145,7 @@ tasks:
       GOOS: js
       GOARCH: wasm
     cmds:
-      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs'
+      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps'
 
   build-wasm:
     desc: Build the browser Nebula Studio WebAssembly binary
@@ -287,6 +289,11 @@ tasks:
     desc: Run the Milestone 14 composable subgraphs (graph/*), component libraries, group promotion, and surgical hot-reload walkthrough
     cmds:
       - go run ./examples/m14-subgraphs
+
+  example-m15:
+    desc: Run the Milestone 15 ntlayout multi-surface app composition (term + px + 3D wall) walkthrough
+    cmds:
+      - go run ./examples/m15-layout-apps
 
   studio:
     desc: Launch the interactive Split-Pane Nebula Studio TUI
