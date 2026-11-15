@@ -31,7 +31,7 @@ require (
 	nimbleterminal.dev/ntnodegraph v0.1.0
 	nimbleterminal.dev/ntpicture v0.2.0
 	nimbleterminal.dev/nttypeset v0.3.0
-	nimbleterminal.dev/ntvideo v0.5.1
+	nimbleterminal.dev/ntvideo v0.6.0
 )
 
 require (
@@ -79,8 +79,5 @@ replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-2026
 
 // Vector rendering fork used by nttypeset and ntsvg (same as nthtml).
 replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
-
-// Local sibling ntvideo checkout carrying unreleased v0.6.0 subtitle & overlay APIs.
-replace nimbleterminal.dev/ntvideo => ../ntvideo
 
 tool nimbleterminal.dev/booba/cmd/booba-assets

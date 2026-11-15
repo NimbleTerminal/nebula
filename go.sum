@@ -156,3 +156,5 @@ nimbleterminal.dev/ntsvg v0.6.0 h1:2PHBYsic0rrXCPC1BLn/1La+f+U8dcprJ0iqUI+0JzE=
 nimbleterminal.dev/ntsvg v0.6.0/go.mod h1:AYdN3abB25Fw8/O+kj1YRBw/3DS7hnvb04BgpzVOREg=
 nimbleterminal.dev/nttypeset v0.3.0 h1:je3kMIvnND9Nlf+wuEW0gDDwfBHCDr3/jJwL/GFtmlc=
 nimbleterminal.dev/nttypeset v0.3.0/go.mod h1:SJzPcfWdfd8DF3wsFBU0VZy61PEw4+3A9+SYJ17QKfc=
+nimbleterminal.dev/ntvideo v0.6.0 h1:zA8fpF+hnOq83LsPt2tqhXGvUGFbor6aUvaw6UHnPIQ=
+nimbleterminal.dev/ntvideo v0.6.0/go.mod h1:IWU6v0UWif6ejG/9IHRn+YaKT12gn67Iua4d35HWgwU=

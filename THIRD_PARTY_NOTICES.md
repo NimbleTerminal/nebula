@@ -4351,7 +4351,7 @@ pako sources; review it when updating the pinned booba runtime.
 for gloss, Copyright (c) 2026 Neomantra Corp. It carries no third-party notice.
 ```
 
-## nimbleterminal.dev/ntvideo (local)
+## nimbleterminal.dev/ntvideo v0.6.0
 
 ```
 MIT License
