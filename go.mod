@@ -26,7 +26,7 @@ require (
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
 	nimbleterminal.dev/ntimgui v0.2.1-0.20261106000046-293a43f901e9
-	nimbleterminal.dev/ntlayout v0.0.0
+	nimbleterminal.dev/ntlayout v0.1.0
 	nimbleterminal.dev/ntmediabox v0.2.0
 	nimbleterminal.dev/ntnodegraph v0.1.0
 	nimbleterminal.dev/ntpicture v0.2.0
@@ -82,8 +82,5 @@ replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
 
 // Local sibling ntvideo checkout carrying unreleased v0.6.0 subtitle & overlay APIs.
 replace nimbleterminal.dev/ntvideo => ../ntvideo
-
-// Local sibling ntlayout checkout powering Studio shell chrome and surface/layout@1.
-replace nimbleterminal.dev/ntlayout => ../ntlayout
 
 tool nimbleterminal.dev/booba/cmd/booba-assets

@@ -3440,7 +3440,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntlayout (local)
+## nimbleterminal.dev/ntlayout v0.1.0
 
 ```
 MIT License
