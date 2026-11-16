@@ -171,15 +171,17 @@ func NewServer(cfg Config) (*Server, error) {
 		AnnotateType: func(id nodegraph.TypeID) (ngmcp.TypeAnnotation, bool) {
 			desc, ok := cat.Lookup(id)
 			if !ok {
-				return ngmcp.TypeAnnotation{}, false
+				return nil, false
 			}
 			hot := make(map[string]bool, len(desc.TypeDef.Inlets))
 			for _, in := range desc.TypeDef.Inlets {
 				hot[in.Name] = desc.IsInletHot(in.Name)
 			}
 			return ngmcp.TypeAnnotation{
-				FrameBound: desc.FrameBound,
-				HotInlets:  hot,
+				"nimbleterminal.dev/nebula": map[string]any{
+					"frame_bound": desc.FrameBound,
+					"hot_inlets":  hot,
+				},
 			}, true
 		},
 		PolicyCheck: func(spec *nodegraph.Spec) []string {
@@ -476,7 +478,7 @@ func (s *Server) handleRun(ctx context.Context, rawArgs json.RawMessage) (ngmcp.
 		if effTarget == "" {
 			effTarget = s.store.DefaultTarget()
 		}
-		spec, err = s.store.Get(ctx, effTarget)
+		spec, _, err = s.store.Get(ctx, effTarget)
 	}
 	if err != nil {
 		return ngmcp.ErrorResult(err, nil), nil

@@ -290,6 +290,7 @@ type Model struct {
 	lastReport    *nebula.ReloadReport
 	statusBanner  string
 	dirtyDisk     bool
+	specRev       uint64
 	bench         benchDragState
 	lastMouseSync time.Time
 	exiting       bool
@@ -384,6 +385,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		rows:           rows,
 		layout:         cfg.Layout,
 		showParamsDock: !cfg.HideParamsDock,
+		specRev:        1,
 		lastTapEvents:  make(map[string]nebula.OutletTapEvent),
 		tapSparklines:  make(map[string][]float64),
 	}
@@ -456,6 +458,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 			if reloadErr != nil {
 				return reloadErr
 			}
+			m.specRev++
 			m.lastReport = &rep
 			m.dirtyDisk = true
 			m.dockDirty = true

@@ -9,6 +9,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,6 +32,11 @@ const (
 	maxWalkDepth   = 5
 )
 
+type fileRevEntry struct {
+	rev    uint64
+	digest [32]byte
+}
+
 // FileStore persists ntnodegraph specifications as canonical YAML or JSON files
 // strictly confined inside a configured workspace root directory.
 type FileStore struct {
@@ -38,6 +44,8 @@ type FileStore struct {
 	root          string
 	realRoot      string
 	defaultTarget string
+	nextRev       uint64
+	revs          map[string]fileRevEntry
 }
 
 // NewFileStore constructs a confined FileStore rooted at rootDir (defaulting to ".").
@@ -64,6 +72,7 @@ func NewFileStore(rootDir, defaultTarget string) (*FileStore, error) {
 	fsStore := &FileStore{
 		root:     absRoot,
 		realRoot: realRoot,
+		revs:     make(map[string]fileRevEntry),
 	}
 	if strings.TrimSpace(defaultTarget) != "" {
 		rel, _, err := fsStore.resolveConfined(defaultTarget)
@@ -122,49 +131,68 @@ func (f *FileStore) ListTargets(_ context.Context) ([]string, error) {
 	return targets, nil
 }
 
+func (f *FileStore) observeRevLocked(relSlash string, raw []byte) uint64 {
+	sum := sha256.Sum256(raw)
+	if entry, ok := f.revs[relSlash]; ok && entry.digest == sum {
+		return entry.rev
+	}
+	f.nextRev++
+	f.revs[relSlash] = fileRevEntry{
+		rev:    f.nextRev,
+		digest: sum,
+	}
+	return f.nextRev
+}
+
 // Get implements ngmcp.DocumentStore.
-func (f *FileStore) Get(_ context.Context, target string) (*nodegraph.Spec, error) {
-	f.mu.RLock()
+func (f *FileStore) Get(_ context.Context, target string) (*nodegraph.Spec, uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if strings.TrimSpace(target) == "" {
 		target = f.defaultTarget
 	}
-	f.mu.RUnlock()
 	if strings.TrimSpace(target) == "" {
-		return nil, ngmcp.ErrTargetRequired
+		return nil, 0, ngmcp.ErrTargetRequired
 	}
 
-	_, fullPath, err := f.resolveConfined(target)
+	relSlash, fullPath, err := f.resolveConfined(target)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	info, statErr := os.Stat(fullPath)
 	if statErr != nil {
 		if os.IsNotExist(statErr) {
-			return nil, fmt.Errorf("%w: %q", ngmcp.ErrGraphNotFound, target)
+			delete(f.revs, relSlash)
+			return nil, 0, fmt.Errorf("%w: %q", ngmcp.ErrGraphNotFound, target)
 		}
-		return nil, statErr
+		return nil, 0, statErr
 	}
 	if info.Size() > int64(nodegraph.DefaultMaxSpecBytes) {
-		return nil, fmt.Errorf("%w: %d bytes > %d max", nodegraph.ErrSpecTooLarge, info.Size(), nodegraph.DefaultMaxSpecBytes)
+		return nil, 0, fmt.Errorf("%w: %d bytes > %d max", nodegraph.ErrSpecTooLarge, info.Size(), nodegraph.DefaultMaxSpecBytes)
 	}
 	raw, err := os.ReadFile(fullPath)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return nodegraph.Parse(raw)
+	sp, err := nodegraph.Parse(raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	rev := f.observeRevLocked(relSlash, raw)
+	return sp, rev, nil
 }
 
-// Put implements ngmcp.DocumentStore via atomic temp-file rename inside the
-// confined workspace directory.
+// Put implements ngmcp.DocumentStore via atomic compare-and-swap and temp-file
+// rename inside the confined workspace directory.
 func (f *FileStore) Put(_ context.Context, target string, next *nodegraph.Spec, _ nodegraph.SpecDiff, opts ngmcp.PutOptions) (ngmcp.PutResult, error) {
 	if next == nil {
 		return ngmcp.PutResult{}, fmt.Errorf("%w: nil spec", nodegraph.ErrInvalidSpec)
 	}
-	f.mu.RLock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if strings.TrimSpace(target) == "" {
 		target = f.defaultTarget
 	}
-	f.mu.RUnlock()
 	if strings.TrimSpace(target) == "" {
 		return ngmcp.PutResult{}, ngmcp.ErrTargetRequired
 	}
@@ -179,11 +207,26 @@ func (f *FileStore) Put(_ context.Context, target string, next *nodegraph.Spec, 
 		if !os.IsNotExist(statErr) {
 			return ngmcp.PutResult{}, statErr
 		}
+		delete(f.revs, relSlash)
 		if !opts.Create {
 			return ngmcp.PutResult{}, fmt.Errorf("%w: %q (pass create=true to create a new file)", ngmcp.ErrGraphNotFound, relSlash)
 		}
+		if opts.ExpectedRevision != 0 {
+			return ngmcp.PutResult{}, ngmcp.ErrConflict
+		}
 	} else {
+		if info.Size() > int64(nodegraph.DefaultMaxSpecBytes) {
+			return ngmcp.PutResult{}, fmt.Errorf("%w: %d bytes > %d max", nodegraph.ErrSpecTooLarge, info.Size(), nodegraph.DefaultMaxSpecBytes)
+		}
 		perm = info.Mode().Perm()
+		existingRaw, readErr := os.ReadFile(fullPath)
+		if readErr != nil {
+			return ngmcp.PutResult{}, readErr
+		}
+		curRev := f.observeRevLocked(relSlash, existingRaw)
+		if opts.ExpectedRevision != curRev {
+			return ngmcp.PutResult{}, ngmcp.ErrConflict
+		}
 	}
 
 	var encoded []byte
@@ -231,15 +274,20 @@ func (f *FileStore) Put(_ context.Context, target string, next *nodegraph.Spec, 
 		return ngmcp.PutResult{}, err
 	}
 
-	f.mu.Lock()
 	if f.defaultTarget == "" {
 		f.defaultTarget = relSlash
 	}
-	f.mu.Unlock()
+	f.nextRev++
+	newRev := f.nextRev
+	f.revs[relSlash] = fileRevEntry{
+		rev:    newRev,
+		digest: sha256.Sum256(encoded),
+	}
 
 	return ngmcp.PutResult{
-		Target: relSlash,
-		Saved:  true,
+		Revision: newRev,
+		Target:   relSlash,
+		Saved:    true,
 	}, nil
 }
 

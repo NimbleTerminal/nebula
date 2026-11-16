@@ -67,7 +67,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## charm.land/lipgloss/v2 v2.1.0
+## charm.land/lipgloss/v2 v2.1.1
 
 ```
 MIT License
@@ -2516,7 +2516,7 @@ The following files are under their respective licenses:
   * ./etc/booba.png remains **All Rights Reserved** by Neomantra Corp.  You may use it only in unmodified form and only as part of this project (e.g., in forks or distributions of the project).  You may **not** extract it for unrelated use, modify it, or redistribute it separately without explicit permission.
 ```
 
-## nimbleterminal.dev/nt3d v0.9.0
+## nimbleterminal.dev/nt3d v0.11.0
 
 ```
 MIT License
@@ -4196,7 +4196,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntnodegraph v0.1.0
+## nimbleterminal.dev/ntnodegraph v0.2.0
 
 ```
 MIT License

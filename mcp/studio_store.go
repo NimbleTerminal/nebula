@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -56,25 +57,28 @@ func (s *StudioStore) matchesStudioTarget(target string) bool {
 }
 
 // Get implements ngmcp.DocumentStore.
-func (s *StudioStore) Get(ctx context.Context, target string) (*nodegraph.Spec, error) {
+func (s *StudioStore) Get(ctx context.Context, target string) (*nodegraph.Spec, uint64, error) {
 	if !s.matchesStudioTarget(target) {
-		return nil, fmt.Errorf("%w: live Studio session only serves active graph %q (or \"studio\")", ngmcp.ErrGraphNotFound, s.bridge.DefaultTarget())
+		return nil, 0, fmt.Errorf("%w: live Studio session only serves active graph %q (or \"studio\")", ngmcp.ErrGraphNotFound, s.bridge.DefaultTarget())
 	}
 	snap, err := s.bridge.Snapshot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return snap.Spec, nil
+	return snap.Spec, snap.Revision, nil
 }
 
 // Put implements ngmcp.DocumentStore by routing next through Studio's visual
-// editor and live Nebula Engine hot-reload pipeline.
+// editor and live Nebula Engine hot-reload pipeline with atomic revision CAS.
 func (s *StudioStore) Put(ctx context.Context, target string, next *nodegraph.Spec, _ nodegraph.SpecDiff, opts ngmcp.PutOptions) (ngmcp.PutResult, error) {
 	if !s.matchesStudioTarget(target) {
 		return ngmcp.PutResult{}, fmt.Errorf("%w: live Studio session only edits active graph %q (or \"studio\")", ngmcp.ErrGraphNotFound, s.bridge.DefaultTarget())
 	}
-	commitRes, err := s.bridge.ApplySpec(ctx, next, opts.Save)
+	commitRes, err := s.bridge.ApplySpecCAS(ctx, next, opts.ExpectedRevision, opts.Save)
 	if err != nil {
+		if errors.Is(err, studio.ErrStudioRevisionConflict) {
+			return ngmcp.PutResult{}, ngmcp.ErrConflict
+		}
 		return ngmcp.PutResult{}, err
 	}
 	meta := map[string]any{
@@ -89,6 +93,7 @@ func (s *StudioStore) Put(ctx context.Context, target string, next *nodegraph.Sp
 		effTarget = s.bridge.DefaultTarget()
 	}
 	return ngmcp.PutResult{
+		Revision: commitRes.Revision,
 		Target:   effTarget,
 		Saved:    commitRes.Saved,
 		Metadata: meta,

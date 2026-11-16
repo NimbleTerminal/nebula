@@ -46,6 +46,7 @@ func run() error {
 		"./examples/m13-rick-subtitles",
 		"./examples/m14-subgraphs",
 		"./examples/m15-layout-apps",
+		"./examples/m16-spatial-wall",
 	)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

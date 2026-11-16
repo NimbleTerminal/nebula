@@ -310,7 +310,7 @@ func (c *Catalog) syncSubgraphsLocked() error {
 			if !ok {
 				continue
 			}
-			hotInlets, frameBound := nodegraph.SynthesizeExecutionHints(
+			hotInlets, frameBound := synthesizeExecutionHints(
 				entry.Spec,
 				func(tid nodegraph.TypeID) map[string]bool {
 					d, found := c.descs[tid]
@@ -339,6 +339,43 @@ func (c *Catalog) syncSubgraphsLocked() error {
 		}
 	}
 	return nil
+}
+
+func synthesizeExecutionHints(
+	comp *nodegraph.Spec,
+	hotLookup func(nodegraph.TypeID) map[string]bool,
+	frameBoundLookup func(nodegraph.TypeID) bool,
+) (hotInlets map[string]bool, frameBound bool) {
+	if comp == nil {
+		return nil, false
+	}
+	if frameBoundLookup != nil {
+		for _, nid := range comp.SortedNodeIDs() {
+			if frameBoundLookup(comp.Nodes[nid].Type) {
+				frameBound = true
+				break
+			}
+		}
+	}
+	if hotLookup != nil && len(comp.Inlets) > 0 {
+		hotInlets = make(map[string]bool, len(comp.Inlets))
+		for _, ex := range comp.Inlets {
+			isHot := false
+			for _, t := range ex.ResolvedTargets() {
+				node, ok := comp.Nodes[t.Node]
+				if !ok {
+					continue
+				}
+				hm := hotLookup(node.Type)
+				if hm == nil || hm[t.Port] {
+					isHot = true
+					break
+				}
+			}
+			hotInlets[ex.Name] = isHot
+		}
+	}
+	return hotInlets, frameBound
 }
 
 // BaseRegistry returns a snapshot nodegraph.Registry containing only concrete

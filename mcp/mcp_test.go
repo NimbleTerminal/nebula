@@ -122,8 +122,10 @@ func TestMCPWorkspaceAgentLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("list failed: err=%v res=%+v", err, listRes)
 	}
 	listText := listRes.Content[0].Text
-	if !strings.Contains(listText, `"hot": true`) || !strings.Contains(listText, `"hot": false`) {
-		t.Fatalf("expected hot and cold inlet annotations on transform/filter@1:\n%s", listText)
+	if !strings.Contains(listText, `"nimbleterminal.dev/nebula"`) ||
+		!strings.Contains(listText, `"in": true`) ||
+		!strings.Contains(listText, `"keyword": false`) {
+		t.Fatalf("expected namespaced hot/cold inlet annotations on transform/filter@1:\n%s", listText)
 	}
 
 	// 3. Author hn.yaml via "edit" (create + splice + auto_layout).
@@ -629,5 +631,84 @@ func TestMCPComponentExtractPersistAndExecute(t *testing.T) {
 	}
 	if !strings.Contains(runRes.Content[0].Text, "NimbleTerminal MCP Live Patching") {
 		t.Fatalf("expected curated story in log output, got: %s", runRes.Content[0].Text)
+	}
+}
+
+func TestStoresEnforceAtomicRevisionCompareAndSwap(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+
+	fsStore, err := mcp.NewFileStore(wsDir, "")
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	specA, err := nodegraph.NewSpec("cas-test")
+	if err != nil {
+		t.Fatalf("NewSpec: %v", err)
+	}
+
+	// Non-zero ExpectedRevision when creating a missing file must fail with ErrConflict.
+	if _, err := fsStore.Put(ctx, "cas.yaml", specA, nodegraph.SpecDiff{}, ngmcp.PutOptions{
+		Create:           true,
+		ExpectedRevision: 99,
+	}); !errors.Is(err, ngmcp.ErrConflict) {
+		t.Fatalf("expected ErrConflict on create with non-zero revision, got %v", err)
+	}
+
+	res1, err := fsStore.Put(ctx, "cas.yaml", specA, nodegraph.SpecDiff{}, ngmcp.PutOptions{
+		Create:           true,
+		ExpectedRevision: 0,
+	})
+	if err != nil || res1.Revision == 0 {
+		t.Fatalf("initial FileStore.Put: res=%+v err=%v", res1, err)
+	}
+
+	// Out-of-band disk write outside MCP must advance revision and reject stale ExpectedRevision.
+	if err := os.WriteFile(filepath.Join(wsDir, "cas.yaml"), []byte("version: 1\nname: external-edit\nnodes: {}\nedges: []\n"), 0o644); err != nil {
+		t.Fatalf("external WriteFile: %v", err)
+	}
+	if _, err := fsStore.Put(ctx, "cas.yaml", specA, nodegraph.SpecDiff{}, ngmcp.PutOptions{
+		ExpectedRevision: res1.Revision,
+	}); !errors.Is(err, ngmcp.ErrConflict) {
+		t.Fatalf("expected ErrConflict after external disk edit, got %v", err)
+	}
+
+	// StudioStore must also reject stale ExpectedRevision when the human edits on the canvas.
+	st, err := studio.New(ctx, studio.Config{
+		InitialSpec: specA,
+		Catalog:     nodes.DefaultCatalog(),
+		Mode:        editor.RenderGrid,
+		Layout:      studio.LayoutSplit,
+		Width:       100,
+		Height:      28,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	bridge := studio.NewRemoteBridge(st)
+	defer bridge.Close()
+	stStore := mcp.NewStudioStore(bridge)
+
+	gotSpec, rev0, err := stStore.Get(ctx, "studio")
+	if err != nil || rev0 == 0 {
+		t.Fatalf("StudioStore.Get: rev=%d err=%v", rev0, err)
+	}
+	// Simulate an intervening commit advancing Studio's revision.
+	edited, err := nodegraph.ApplyEdits(gotSpec, nodegraph.AddNode("log1", nodegraph.NodeSpec{Type: nodes.LogSurfaceID}))
+	if err != nil {
+		t.Fatalf("ApplyEdits: %v", err)
+	}
+	if _, err := stStore.Put(ctx, "studio", edited, nodegraph.Diff(gotSpec, edited), ngmcp.PutOptions{
+		ExpectedRevision: rev0,
+	}); err != nil {
+		t.Fatalf("first StudioStore.Put: %v", err)
+	}
+	// Reusing stale rev0 must now fail with ErrConflict.
+	if _, err := stStore.Put(ctx, "studio", gotSpec, nodegraph.Diff(edited, gotSpec), ngmcp.PutOptions{
+		ExpectedRevision: rev0,
+	}); !errors.Is(err, ngmcp.ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale StudioStore.Put, got %v", err)
 	}
 }

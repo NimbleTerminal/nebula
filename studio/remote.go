@@ -16,12 +16,16 @@ import (
 )
 
 // ErrStudioClosed is returned when a remote bridge request arrives after Studio shutdown.
-var ErrStudioClosed = errors.New("studio: session is closed")
+var (
+	ErrStudioClosed           = errors.New("studio: session is closed")
+	ErrStudioRevisionConflict = errors.New("studio: spec revision conflict")
+)
 
 // RemoteSnapshot captures a consistent point-in-time snapshot of the live
 // Nebula Studio canvas, engine counters, and latest surface outputs.
 type RemoteSnapshot struct {
 	Spec              *nodegraph.Spec      `json:"-"`
+	Revision          uint64               `json:"revision"`
 	SpecPath          string               `json:"spec_path,omitempty"`
 	DirtyDisk         bool                 `json:"dirty_disk"`
 	LiveSynced        bool                 `json:"live_synced"`
@@ -36,6 +40,7 @@ type RemoteSnapshot struct {
 // RemoteCommitResult reports the outcome of applying an external Spec edit to
 // a live Nebula Studio session.
 type RemoteCommitResult struct {
+	Revision uint64               `json:"revision"`
 	SpecPath string               `json:"spec_path,omitempty"`
 	Saved    bool                 `json:"saved"`
 	Reload   *nebula.ReloadReport `json:"reload,omitempty"`
@@ -49,6 +54,7 @@ type remoteActionMsg struct {
 func (m *Model) snapshotNow() RemoteSnapshot {
 	return RemoteSnapshot{
 		Spec:              m.editor.RootSpec(),
+		Revision:          m.specRev,
 		SpecPath:          m.cfg.SpecPath,
 		DirtyDisk:         m.dirtyDisk,
 		LiveSynced:        m.editor.LiveSynced(),
@@ -176,16 +182,40 @@ func (b *RemoteBridge) Snapshot(ctx context.Context) (RemoteSnapshot, error) {
 // hot-reloading the live Nebula Engine under the host's Policy, refreshing the
 // canvas, and optionally saving canonical YAML to SpecPath).
 func (b *RemoteBridge) ApplySpec(ctx context.Context, next *nodegraph.Spec, save bool) (RemoteCommitResult, error) {
+	return b.applySpecInternal(ctx, next, 0, false, save)
+}
+
+// ApplySpecCAS atomically commits next only if Studio's current spec revision
+// matches expectedRevision, returning ErrStudioRevisionConflict on stale writes.
+func (b *RemoteBridge) ApplySpecCAS(ctx context.Context, next *nodegraph.Spec, expectedRevision uint64, save bool) (RemoteCommitResult, error) {
+	return b.applySpecInternal(ctx, next, expectedRevision, true, save)
+}
+
+func (b *RemoteBridge) applySpecInternal(
+	ctx context.Context,
+	next *nodegraph.Spec,
+	expectedRevision uint64,
+	checkRev bool,
+	save bool,
+) (RemoteCommitResult, error) {
 	var (
 		res    RemoteCommitResult
 		appErr error
 	)
 	err := b.do(ctx, func(m *Model) tea.Cmd {
+		if checkRev && m.specRev != expectedRevision {
+			appErr = ErrStudioRevisionConflict
+			return nil
+		}
+		prevRev := m.specRev
 		prevReport := m.lastReport
 		cmd, cErr := m.editor.ReplaceRootSpec(next)
 		if cErr != nil {
 			appErr = cErr
 			return nil
+		}
+		if m.specRev == prevRev {
+			m.specRev++
 		}
 		saved := false
 		if save && m.cfg.SpecPath != "" {
@@ -202,6 +232,7 @@ func (b *RemoteBridge) ApplySpec(ctx context.Context, next *nodegraph.Spec, save
 		} else {
 			m.statusBanner = "MCP updated graph layout"
 		}
+		res.Revision = m.specRev
 		res.SpecPath = m.cfg.SpecPath
 		res.Saved = saved
 		res.Stats = m.engine.Stats()
