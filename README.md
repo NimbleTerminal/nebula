@@ -35,10 +35,10 @@ and client-side `GOOS=js GOARCH=wasm` browser sessions.
   outlet probing, surgical live hot-reload, Split-Pane Nebula Studio (`booba` +
   `ntwebterm`), and live MCP co-editing.
 
-[**Try Browser Nebula Studio →**](https://nimbleterminal.github.io/nebula/) · [Changelog](./CHANGELOG.md) · [Architecture & Invariants](./AGENTS.md) · [Design Notes](./docs/design/)
+[Changelog](./CHANGELOG.md) · [Architecture & Invariants](./AGENTS.md) · [Design Notes](./docs/design/) · [Browser Studio (`task serve-wasm-site`)](./examples/m9-browser/)
 
 <p>
-  <a href="https://nimbleterminal.github.io/nebula/"><img src="docs/media/demo.gif" alt="Interactive Split-Pane Nebula Studio showcase: ntlayout multi-surface Ops Deck + 3D Ops Wall, composable graph/* subgraphs with PTS-locked tuiffects subtitles, and 3D diorama live editing" width="840"></a>
+  <img src="docs/media/demo.gif" alt="Interactive Split-Pane Nebula Studio showcase: ntlayout multi-surface Ops Deck + 3D Ops Wall, composable graph/* subgraphs with PTS-locked tuiffects subtitles, and 3D diorama live editing" width="840">
 </p>
 
 ## Install
