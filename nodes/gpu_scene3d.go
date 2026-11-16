@@ -28,8 +28,8 @@ import (
 var GPUScene3DID = nodegraph.MustParseTypeID("gpu/scene3d@1")
 
 const (
-	maxScene3DJSONBytes = 64 * 1024
-	maxScene3DObjects   = 64
+	maxScene3DJSONBytes = 128 * 1024
+	maxScene3DObjects   = 128
 	maxScene3DJSONDepth = 10
 )
 
@@ -41,6 +41,8 @@ type Scene3DPayload struct {
 	Pitch      *float64        `json:"pitch,omitempty"`
 	Distance   *float64        `json:"distance,omitempty"`
 	FOV        *float64        `json:"fov,omitempty"`
+	Target     *[3]float64     `json:"target,omitempty"`
+	CameraPos  *[3]float64     `json:"camera_pos,omitempty"`
 	Background string          `json:"background,omitempty"`
 	Grid       *bool           `json:"grid,omitempty"`
 	Objects    []Scene3DObject `json:"objects,omitempty"`
@@ -48,13 +50,16 @@ type Scene3DPayload struct {
 
 // Scene3DObject declares a single positioned 3D primitive in Scene3DPayload.
 type Scene3DObject struct {
-	Name     string      `json:"name,omitempty"`
-	Shape    string      `json:"shape"`
-	Position *[3]float64 `json:"position,omitempty"`
-	Scale    *[3]float64 `json:"scale,omitempty"`
-	RotateZ  *float64    `json:"rotate_z,omitempty"`
-	Color    string      `json:"color,omitempty"`
-	Textured *bool       `json:"textured,omitempty"`
+	Name      string       `json:"name,omitempty"`
+	Shape     string       `json:"shape"`
+	Position  *[3]float64  `json:"position,omitempty"`
+	Scale     *[3]float64  `json:"scale,omitempty"`
+	RotateZ   *float64     `json:"rotate_z,omitempty"`
+	Transform *[16]float64 `json:"transform,omitempty"`
+	UVRect    *[4]float64  `json:"uv_rect,omitempty"`
+	Color     string       `json:"color,omitempty"`
+	Textured  *bool        `json:"textured,omitempty"`
+	Unlit     *bool        `json:"unlit,omitempty"`
 }
 
 // ParseScene3DPayload strictly parses and bounds untrusted JSON scene payloads,
@@ -92,6 +97,44 @@ func ParseScene3DPayload(raw []byte) (Scene3DPayload, error) {
 			return out, fmt.Errorf("%w: %v", nebula.ErrInvalidValue, err)
 		}
 	}
+	if out.Target != nil {
+		for axis, v := range *out.Target {
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 100.0 {
+				return out, fmt.Errorf("%w: target[%d]=%v outside -100..100", nebula.ErrInvalidValue, axis, v)
+			}
+		}
+	}
+	if out.CameraPos != nil {
+		for axis, v := range *out.CameraPos {
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 100.0 {
+				return out, fmt.Errorf("%w: camera_pos[%d]=%v outside -100..100", nebula.ErrInvalidValue, axis, v)
+			}
+		}
+		var tgt [3]float64
+		if out.Target != nil {
+			tgt = *out.Target
+		}
+		dx := out.CameraPos[0] - tgt[0]
+		dy := out.CameraPos[1] - tgt[1]
+		dz := out.CameraPos[2] - tgt[2]
+		distSq := dx*dx + dy*dy + dz*dz
+		if distSq < 0.04 || distSq > 10000.0 {
+			return out, fmt.Errorf("%w: camera_pos distance from target outside 0.2..100", nebula.ErrInvalidValue)
+		}
+	}
+	var (
+		probeScene *nt3d.Scene
+		probeNode  nt3d.NodeID
+	)
+	if len(out.Objects) > 0 {
+		probeScene = nt3d.NewScene()
+		probeGeom, _ := buildShapeGeometry("quad", color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		var err error
+		probeNode, err = probeScene.SetGeometry("probe", probeGeom)
+		if err != nil {
+			return out, fmt.Errorf("%w: %v", nebula.ErrInvalidValue, err)
+		}
+	}
 	for i, obj := range out.Objects {
 		if !isValidObjectShapeName(obj.Shape) {
 			return out, fmt.Errorf("%w: objects[%d] unsupported shape %q", nebula.ErrInvalidValue, i, obj.Shape)
@@ -115,8 +158,89 @@ func ParseScene3DPayload(raw []byte) (Scene3DPayload, error) {
 				}
 			}
 		}
+		if obj.RotateZ != nil {
+			if math.IsNaN(*obj.RotateZ) || math.IsInf(*obj.RotateZ, 0) || math.Abs(*obj.RotateZ) > 36000.0 {
+				return out, fmt.Errorf("%w: objects[%d] rotate_z=%v outside -36000..36000", nebula.ErrInvalidValue, i, *obj.RotateZ)
+			}
+		}
+		if obj.Transform != nil {
+			if err := validateAffineTransform16(*obj.Transform); err != nil {
+				return out, fmt.Errorf("%w: objects[%d] transform: %v", nebula.ErrInvalidValue, i, err)
+			}
+		}
+		xform := composeScene3DObjectMat4(obj)
+		if err := probeScene.SetTransform(probeNode, xform); err != nil {
+			return out, fmt.Errorf("%w: objects[%d] transform: %v", nebula.ErrInvalidValue, i, err)
+		}
+		if obj.Shape == "panel" {
+			if err := probeScene.SetTransform(probeNode, xform.Mul(nt3dmath.Translation(nt3dmath.Vec3{Z: -0.024}))); err != nil {
+				return out, fmt.Errorf("%w: objects[%d] bezel transform: %v", nebula.ErrInvalidValue, i, err)
+			}
+		}
+		if obj.UVRect != nil {
+			uv := *obj.UVRect
+			for k, v := range uv {
+				if math.IsNaN(v) || math.IsInf(v, 0) || v < 0.0 || v > 1.0 {
+					return out, fmt.Errorf("%w: objects[%d] uv_rect[%d]=%v outside 0..1", nebula.ErrInvalidValue, i, k, v)
+				}
+			}
+			if uv[2]-uv[0] < 1e-4 || uv[3]-uv[1] < 1e-4 {
+				return out, fmt.Errorf("%w: objects[%d] uv_rect %v must have u0 < u1 and v0 < v1", nebula.ErrInvalidValue, i, uv)
+			}
+		}
 	}
 	return out, nil
+}
+
+func validateAffineTransform16(m [16]float64) error {
+	for k, v := range m {
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 200.0 {
+			return fmt.Errorf("entry[%d]=%v outside -200..200", k, v)
+		}
+	}
+	if m[3] != 0 || m[7] != 0 || m[11] != 0 || m[15] != 1 {
+		return errors.New("non-affine bottom row (expected [0, 0, 0, 1])")
+	}
+	a00, a01, a02 := m[0], m[4], m[8]
+	a10, a11, a12 := m[1], m[5], m[9]
+	a20, a21, a22 := m[2], m[6], m[10]
+	det := a00*(a11*a22-a12*a21) - a01*(a10*a22-a12*a20) + a02*(a10*a21-a11*a20)
+	if math.IsNaN(det) || math.IsInf(det, 0) || det < 1e-4 || det > 1e5 {
+		return fmt.Errorf("3x3 determinant %v outside 1e-4..1e5", det)
+	}
+	return nil
+}
+
+func composeScene3DObjectMat4(obj Scene3DObject) nt3dmath.Mat4 {
+	xform := nt3dmath.Identity()
+	if obj.Transform != nil {
+		m := *obj.Transform
+		xform = nt3dmath.Mat4{
+			float32(m[0]), 0, float32(m[2]), 0,
+			float32(m[4]), float32(m[5]), float32(m[6]), 0,
+			float32(m[8]), float32(m[9]), float32(m[10]), 0,
+			float32(m[12]), float32(m[13]), float32(m[14]), 1,
+		}
+		xform[1] = float32(m[1])
+	}
+	if obj.Position != nil {
+		xform = xform.Mul(nt3dmath.Translation(nt3dmath.Vec3{
+			X: float32(obj.Position[0]),
+			Y: float32(obj.Position[1]),
+			Z: float32(obj.Position[2]),
+		}))
+	}
+	if obj.RotateZ != nil && !math.IsNaN(*obj.RotateZ) && !math.IsInf(*obj.RotateZ, 0) {
+		xform = xform.Mul(nt3dmath.RotationZ(*obj.RotateZ * math.Pi / 180.0))
+	}
+	if obj.Scale != nil {
+		xform = xform.Mul(nt3dmath.Scaling(nt3dmath.Vec3{
+			X: float32(obj.Scale[0]),
+			Y: float32(obj.Scale[1]),
+			Z: float32(obj.Scale[2]),
+		}))
+	}
+	return xform
 }
 
 // GPUScene3DDescriptor returns the NodeDescriptor for gpu/scene3d@1.
@@ -476,12 +600,30 @@ func buildNT3DSceneFrames(
 		pitch = math.Max(-89.0, math.Min(89.0, *pitchOvr))
 	}
 
+	var camTarget nt3dmath.Vec3
+	if payload != nil && payload.Target != nil {
+		camTarget = nt3dmath.Vec3{
+			X: float32(payload.Target[0]),
+			Y: float32(payload.Target[1]),
+			Z: float32(payload.Target[2]),
+		}
+	}
+
 	cam := nt3d.Camera{
 		Alpha:      math.Max(-89.0, math.Min(89.0, pitch)),
 		Beta:       yaw,
 		Distance:   dist,
+		Target:     camTarget,
 		YFOV:       fov * math.Pi / 180.0,
 		Projection: nt3d.Perspective,
+	}
+	if payload != nil && payload.CameraPos != nil {
+		cam = cam.LookAt(nt3dmath.Vec3{
+			X: float32(payload.CameraPos[0]),
+			Y: float32(payload.CameraPos[1]),
+			Z: float32(payload.CameraPos[2]),
+		}, camTarget)
+		cam.YFOV = fov * math.Pi / 180.0
 	}
 
 	lighting := nt3d.Lighting{
@@ -512,7 +654,7 @@ func buildNT3DSceneFrames(
 		uvScene = nt3d.NewScene()
 	}
 
-	addItem := func(name string, g nt3d.Geometry, xform nt3dmath.Mat4, textured bool) error {
+	addItem := func(name string, g nt3d.Geometry, xform nt3dmath.Mat4, textured, unlit bool) error {
 		litG := g
 		if textured && (buildUVPass || softTex != nil) {
 			// Neutral white diffuse base so albedo composite / software texture carries true hue + specular.
@@ -522,14 +664,22 @@ func buildNT3DSceneFrames(
 				verts[i].Color = color.RGBA{R: 255, G: 255, B: 255, A: 255}
 			}
 			litG.Vertices = verts
-			mat := &nt3d.Material{
-				Specular:  0.45,
-				Shininess: 48,
-			}
-			if softTex != nil {
-				mat.Texture = softTex
+			var mat *nt3d.Material
+			if unlit {
+				mat = &nt3d.Material{
+					Unlit:   true,
+					Texture: softTex,
+				}
+			} else {
+				mat = &nt3d.Material{
+					Specular:  0.45,
+					Shininess: 48,
+					Texture:   softTex,
+				}
 			}
 			litG.Material = mat
+		} else if unlit && litG.Material == nil {
+			litG.Material = &nt3d.Material{Unlit: true}
 		}
 		id, err := litScene.SetGeometry(name, litG)
 		if err != nil {
@@ -540,7 +690,7 @@ func buildNT3DSceneFrames(
 		}
 
 		if uvScene != nil && len(g.Indices) > 0 {
-			uvG := encodeGeometryUVMask(g, textured)
+			uvG := encodeGeometryUVMask(g, textured, unlit)
 			uid, err := uvScene.SetGeometry(name, uvG)
 			if err != nil {
 				return err
@@ -560,6 +710,14 @@ func buildNT3DSceneFrames(
 	}
 
 	if payload != nil && len(payload.Objects) > 0 {
+		bezelG, bezelErr := nt3d.BuildCuboid(nt3d.Cuboid{
+			Size:     nt3dmath.Vec3{X: 1.03, Y: 1.03, Z: 0.04},
+			Color:    color.RGBA{R: 30, G: 41, B: 59, A: 255},
+			Material: &nt3d.Material{Specular: 0.55, Shininess: 64},
+		})
+		if bezelErr != nil {
+			return nt3d.Frame{}, nil, bezelErr
+		}
 		for i, obj := range payload.Objects {
 			name := obj.Name
 			if name == "" {
@@ -577,30 +735,30 @@ func buildNT3DSceneFrames(
 			if obj.Textured != nil {
 				textured = *obj.Textured
 			}
-			geom, err := buildShapeGeometry(obj.Shape, col)
+			unlit := obj.Shape == "panel"
+			if obj.Unlit != nil {
+				unlit = *obj.Unlit
+			}
+			geomShape := obj.Shape
+			if geomShape == "panel" {
+				geomShape = "quad"
+			}
+			geom, err := buildShapeGeometry(geomShape, col)
 			if err != nil {
 				return nt3d.Frame{}, nil, err
 			}
-			xform := nt3dmath.Identity()
-			if obj.Position != nil {
-				xform = xform.Mul(nt3dmath.Translation(nt3dmath.Vec3{
-					X: float32(obj.Position[0]),
-					Y: float32(obj.Position[1]),
-					Z: float32(obj.Position[2]),
-				}))
+			if obj.UVRect != nil && len(geom.UV) > 0 {
+				geom = remapGeometryUVRect(geom, *obj.UVRect)
 			}
-			if obj.RotateZ != nil && !math.IsNaN(*obj.RotateZ) && !math.IsInf(*obj.RotateZ, 0) {
-				xform = xform.Mul(nt3dmath.RotationZ(*obj.RotateZ * math.Pi / 180.0))
-			}
-			if obj.Scale != nil {
-				xform = xform.Mul(nt3dmath.Scaling(nt3dmath.Vec3{
-					X: float32(obj.Scale[0]),
-					Y: float32(obj.Scale[1]),
-					Z: float32(obj.Scale[2]),
-				}))
-			}
-			if err := addItem(name, geom, xform, textured); err != nil {
+			xform := composeScene3DObjectMat4(obj)
+			if err := addItem(name, geom, xform, textured, unlit); err != nil {
 				return nt3d.Frame{}, nil, err
+			}
+			if obj.Shape == "panel" {
+				bezelXform := xform.Mul(nt3dmath.Translation(nt3dmath.Vec3{Z: -0.024}))
+				if err := addItem(name+"_bezel", bezelG, bezelXform, false, false); err != nil {
+					return nt3d.Frame{}, nil, err
+				}
 			}
 		}
 	} else if meshName == "diorama" {
@@ -609,7 +767,7 @@ func buildNT3DSceneFrames(
 		if err != nil {
 			return nt3d.Frame{}, nil, err
 		}
-		if err := addItem("hero_torus", torusG, nt3dmath.Translation(nt3dmath.Vec3{Z: 0.15}).Mul(nt3dmath.RotationZ(spinRad)), true); err != nil {
+		if err := addItem("hero_torus", torusG, nt3dmath.Translation(nt3dmath.Vec3{Z: 0.15}).Mul(nt3dmath.RotationZ(spinRad)), true, false); err != nil {
 			return nt3d.Frame{}, nil, err
 		}
 
@@ -624,7 +782,7 @@ func buildNT3DSceneFrames(
 		if err != nil {
 			return nt3d.Frame{}, nil, err
 		}
-		if err := addItem("pedestal", pedG, nt3dmath.Translation(nt3dmath.Vec3{Z: -0.98}), false); err != nil {
+		if err := addItem("pedestal", pedG, nt3dmath.Translation(nt3dmath.Vec3{Z: -0.98}), false, false); err != nil {
 			return nt3d.Frame{}, nil, err
 		}
 
@@ -643,7 +801,7 @@ func buildNT3DSceneFrames(
 			Y: float32(1.48 * math.Sin(spinRad*1.4)),
 			Z: float32(0.25 * math.Sin(spinRad*2.1)),
 		}
-		if err := addItem("orbiter", orbG, nt3dmath.Translation(orbPos), false); err != nil {
+		if err := addItem("orbiter", orbG, nt3dmath.Translation(orbPos), false, false); err != nil {
 			return nt3d.Frame{}, nil, err
 		}
 	} else {
@@ -651,7 +809,7 @@ func buildNT3DSceneFrames(
 		if err != nil {
 			return nt3d.Frame{}, nil, err
 		}
-		if err := addItem("primary", geom, nt3dmath.Identity(), true); err != nil {
+		if err := addItem("primary", geom, nt3dmath.Identity(), true, false); err != nil {
 			return nt3d.Frame{}, nil, err
 		}
 	}
@@ -684,6 +842,26 @@ func buildShapeGeometry(shape string, col color.RGBA) (nt3d.Geometry, error) {
 		Shininess: 48,
 	}
 	switch shape {
+	case "quad":
+		n := nt3dmath.Vec3{X: 0, Y: 0, Z: 1}
+		g := nt3d.Geometry{
+			Vertices: []nt3d.Vertex{
+				{Position: nt3dmath.Vec3{X: -0.5, Y: -0.5, Z: 0}, Normal: n, Color: col},
+				{Position: nt3dmath.Vec3{X: +0.5, Y: -0.5, Z: 0}, Normal: n, Color: col},
+				{Position: nt3dmath.Vec3{X: +0.5, Y: +0.5, Z: 0}, Normal: n, Color: col},
+				{Position: nt3dmath.Vec3{X: -0.5, Y: +0.5, Z: 0}, Normal: n, Color: col},
+			},
+			UV: []nt3d.UV{
+				{U: 0, V: 1},
+				{U: 1, V: 1},
+				{U: 1, V: 0},
+				{U: 0, V: 0},
+			},
+			Indices:  []uint32{0, 1, 2, 0, 2, 3},
+			Material: mat,
+		}
+		g.Bounds = nt3d.GeometryBounds(g)
+		return g, nil
 	case "torus":
 		return nt3d.BuildTorus(nt3d.Torus{
 			MajorRadius: 0.90,
@@ -730,10 +908,30 @@ func buildShapeGeometry(shape string, col color.RGBA) (nt3d.Geometry, error) {
 	}
 }
 
-func encodeGeometryUVMask(g nt3d.Geometry, textured bool) nt3d.Geometry {
+func remapGeometryUVRect(g nt3d.Geometry, rect [4]float64) nt3d.Geometry {
+	u0, v0, u1, v1 := float32(rect[0]), float32(rect[1]), float32(rect[2]), float32(rect[3])
+	du := u1 - u0
+	dv := v1 - v0
+	out := g
+	uvs := make([]nt3d.UV, len(g.UV))
+	for i, uv := range g.UV {
+		uvs[i] = nt3d.UV{
+			U: u0 + uv.U*du,
+			V: v0 + uv.V*dv,
+		}
+	}
+	out.UV = uvs
+	return out
+}
+
+func encodeGeometryUVMask(g nt3d.Geometry, textured, unlit bool) nt3d.Geometry {
 	out := g
 	verts := make([]nt3d.Vertex, len(g.Vertices))
 	copy(verts, g.Vertices)
+	modeByte := uint8(255)
+	if unlit {
+		modeByte = 128
+	}
 	for i := range verts {
 		if textured && i < len(g.UV) {
 			u := math.Max(0.0, math.Min(1.0, float64(g.UV[i].U)))
@@ -741,7 +939,7 @@ func encodeGeometryUVMask(g nt3d.Geometry, textured bool) nt3d.Geometry {
 			verts[i].Color = color.RGBA{
 				R: uint8(math.Round(u * 255.0)),
 				G: uint8(math.Round(v * 255.0)),
-				B: 255,
+				B: modeByte,
 				A: 255,
 			}
 		} else {
@@ -795,7 +993,7 @@ func isValidSceneMeshName(s string) bool {
 
 func isValidObjectShapeName(s string) bool {
 	switch s {
-	case "torus", "sphere", "cube", "cylinder", "cone":
+	case "torus", "sphere", "cube", "cylinder", "cone", "quad", "panel":
 		return true
 	default:
 		return false

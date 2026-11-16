@@ -65,7 +65,7 @@ replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
 | Package | Description |
 | --- | --- |
 | `nimbleterminal.dev/nebula` | Push-based, frame-synchronous `Engine`, `Catalog`, `Value` & columnar `Table`, fail-closed `Policy` (`net:*`, `fs:*`, `gpu` + SSRF dial guards), `NodeHost` WASI runtime (`Extism`/`wazero` & `JSNodeHost`), `GPURuntime` (`wgpu` + CPU fallback), `SetTap` outlet probing, and surgical `Reload` / `WatchSpecFile`. |
-| `nimbleterminal.dev/nebula/nodes` | Built-in node catalog (`source/{http,timer,video,subtitles}`, `transform/{hn-typesetter,filter,table,aggregate,cue-sync,tuiffects,timeline-lfo,toggle}`, `wasm/neomantra.hn-typesetter`, `gpu/{compute,scene3d,filter}`, `surface/{layout,nthtml,ntcharts,image,video,nt3d,log}`) plus embedded `graph/*` component `stdlib`. |
+| `nimbleterminal.dev/nebula/nodes` | Built-in node catalog (`source/{http,timer,video,subtitles}`, `transform/{hn-typesetter,filter,table,aggregate,cue-sync,tuiffects,timeline-lfo,toggle,spatial-layout}`, `wasm/neomantra.hn-typesetter`, `gpu/{compute,scene3d,filter}`, `surface/{layout,nthtml,ntcharts,image,video,nt3d,log}`) plus embedded `graph/*` component `stdlib`. |
 | `nimbleterminal.dev/nebula/studio` | Split-Pane Nebula Studio Bubble Tea v2 IDE (`studio.Model`) combining the live `ntnodegraph/editor` canvas, `ntlayout` responsive shell & draggable splitter, `ntimgui` Parameter & Tap Dock, A/B wipe comparison, and `RemoteBridge` MCP co-editing. |
 | `nimbleterminal.dev/nebula/mcp` | Capability-gated Model Context Protocol server (`mcp.Server`, `FileStore`, `StudioStore`, loopback TCP & stdio transports) adding bounded `run` wave execution and live Studio patching onto `ntnodegraph/ngmcp`. |
 | `./cmd/nebula` | CLI tool (`run`, `edit`, `mcp`, `validate`, `catalog`, `fmt`, `diff`, `schema`, `version`). |
@@ -75,11 +75,12 @@ replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
 Requires Go 1.26.8+ and [Task](https://taskfile.dev).
 
 ```sh
-# Build library, bin/nebula CLI, and all Milestone 1–15 examples
+# Build library, bin/nebula CLI, and all Milestone 1–16 examples
 task build
 
 # Launch interactive Split-Pane Nebula Studio or run milestone walkthroughs
 task studio
+task example-m16        # ntlayout/spatial 3D Cylinder/Plane/Billboard control-room wall
 task example-m15        # ntlayout multi-surface app composition (term + px + 3D wall)
 task example-m14        # composable subgraphs (graph/*), component libraries & hot-reload
 task example-m13        # PTS-locked SRT subtitles, tuiffects animations & stage shaders
@@ -150,6 +151,7 @@ edges:
 - [x] **Milestone 13 — PTS-locked subtitles, `tuiffects` cell overlays, & stage shaders:** Bounded SRT/WebVTT ingestion & `CueCursor` synchronization via `ntvideo` (`source/subtitles@1`, `transform/cue-sync@1`, optional `ntmediabox` confined worker parsing), PTS-locked `tuiffects` entrance & drift animations (`transform/tuiffects@1`, `CellOverlay`, `ntvideo.OverlayCells` preserving Kitty placeholders), `transform/timeline-lfo@1` + WGSL `swirl` & `wipe_down` stage shaders, and per-cue `transform/toggle@1` Kitty ⇄ Glyph renderer switching (`examples/m13-rick-subtitles`, Browser Studio `lyric-fx` preset, [design note](docs/design/2026-11-13-m13-subtitles-and-tuiffects.md)).
 - [x] **Milestone 14 — Composable subgraphs (`graph/*`) & component libraries:** Declarative flatten-at-load subgraphs (`component_version`, single/fan-out `inlets`, `outlets`, 1:1 `params` forwarding), fail-closed capability roll-up, embedded `nodes/stdlib` (`graph/cinema-stage@1`, `graph/lyric-overlay@1`, `graph/table-rollup-chart@1`) + confined `--lib` workspace libraries, MCP `component` tool (`list`/`inspect`/`register`/`extract`) & `catalog://ntnodegraph/library`, editor Group-to-Subgraph promotion (`G`) & breadcrumb drill-down (`Enter`/`Backspace`), and surgical hot-reload across flattened boundaries (`examples/m14-subgraphs`, Browser Studio `subgraphs` preset, [design note](docs/design/2026-11-13-m14-composable-subgraphs.md)).
 - [x] **Milestone 15 — `ntlayout` Studio shell & `surface/layout@1` app composition:** Declarative `"ntlayout": "1"` Grid + Flexbox Studio shell chrome (`studio/shell.ntlayout.json`, `studio/shell_layout.go`) with `$right-pane` splitter, `$dock-rows` inspector sizing, and `< 76ch` single-pane responsive collapse, plus multi-stream `surface/layout@1` (`nodes/layout_surface.go`, `FuzzLayoutSurface`) composing `string`/ANSI, `table`, `document`, `json`, and `frame<rgba8>` streams across `term` (merged box-drawing borders) and `px` (`frame<rgba8>`) backends into downstream 3D GPU scenes (`examples/m15-layout-apps`, Browser Studio `layout-apps` preset, [design note](docs/design/2026-11-15-m15-ntlayout-studio-and-surface-composition.md)).
+- [x] **Milestone 16 — 3D spatial multi-panel projection (`ntlayout/spatial`):** `surface/layout@1.boxes` slot-geometry outlet, `transform/spatial-layout@1` (`Cylinder` concave/convex, `Plane`, camera-tracking `Billboard` with `panel_scale` air-gaps and standalone shader/video wall mode, `FuzzSpatialLayout`), `Scene3DPayload` `panel`/`quad` 3D bezel meshes + column-major `transform` + `uv_rect` sub-atlas crops, `RGBA16Float` WebGPU UV pass, and stdlib `graph/control-room-wall@1` (`examples/m16-spatial-wall`, [design note](docs/design/2026-11-15-m16-spatial-multi-panel-projection.md)).
 
 ## Open Collaboration
 
@@ -158,14 +160,14 @@ tidiness, dependency checksums, `golangci-lint`, `govulncheck`, `go vet`,
 `CGO_ENABLED=0` and race-enabled unit tests, `GOOS=js GOARCH=wasm` builds and
 Node execution tests, headless Browser Nebula Studio smoke checks across all
 seven offline presets, reproducible WASI Preview 1 guest builds, third-party
-notices, and bounded fuzzing across all ten fuzz targets. It requires Go
+notices, and bounded fuzzing across all eleven fuzz targets. It requires Go
 1.26.8+, a C compiler for the race detector, [Task](https://taskfile.dev), and
 Node.js.
 
 ```sh
 task check              # vet, no-cgo & -race tests, js/wasm tests, site smoke checks, WASI guests & notices
 task lint               # golangci-lint across all packages
-task fuzz               # 10 fuzz targets, 5s each (override with DURATION=30s)
+task fuzz               # 11 fuzz targets, 5s each (override with DURATION=30s)
 task ci                 # full CI preflight matching GitHub Actions
 ```
 

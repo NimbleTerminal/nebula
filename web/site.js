@@ -16,7 +16,7 @@ const help = {
   'video-fx': 'Live WGSL chroma-key video compositor + cinema grade + post-FX · i: select fx & switch effect (crt/glitch/kaleidoscope/chromatic/pixelate) · F: layout · q: quit.',
   'lyric-fx': 'PTS-locked SRT subtitles + tuiffects entrance animations + WGSL radial swirl & 800ms stage curtain · w: inline params · t: tap stage · F: layout · q: quit.',
   'subgraphs': 'Composed from stdlib graph/cinema-stage@1 + graph/lyric-overlay@1 · Enter/double-click graph/* card to drill in · Backspace/Esc to return · G: promote group · q: quit.',
-  'layout-apps': 'Declarative ntlayout CSS Grid & Flexbox across term + px + 3D Ops Wall · i: edit layout/border_style live · w: inline params · F: layout · q: quit.',
+  'layout-apps': 'Declarative ntlayout + ntlayout/spatial curved 3D control-room wall + TUI · i: switch surface (cylinder/plane/billboard) · F: layout · q: quit.',
   'wasm-hn': 'Nested WASI hn-typesetter running inside js/wasm · i: select filter & set keyword · b: re-trigger wave · F: layout · u/U: undo/redo · Ctrl+S: export YAML · q: quit.',
   'live-hn': 'Fetches live front-page stories from hn.algolia.com via browser fetch() under net:hn.algolia.com · b: refresh · i: filter stories · F: layout · q: quit.',
   'charts': 'Live tabular CSV/JSON -> table -> aggregate -> ntcharts OHLCV candlesticks & horizontal bars · i: tune chart/palette/orientation · b: refresh · F: layout · q: quit.',

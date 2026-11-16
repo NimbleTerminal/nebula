@@ -1,0 +1,112 @@
+version: 1
+name: control-room-wall
+component_version: 1
+description: Projects 2D ntlayout dashboards or shader/video atlases onto curved 3D Cylinder, Plane, or Billboard monitor walls with bloom post-FX.
+inlets:
+  - name: albedo
+    type: texture<rgba8>
+    target: scene3d.albedo
+    required: true
+    description: 2D layout frame or GPU texture atlas mapped across the 3D wall.
+  - name: boxes
+    type: json
+    target: spatial.boxes
+    description: Solved 2D slot rectangles from surface/layout@1.boxes.
+  - name: trigger
+    type: event
+    targets: [scene3d.trigger, spatial.trigger]
+    description: Evaluates standalone layout and advances 3D camera orbit.
+  - name: yaw
+    type: number
+    targets: [scene3d.yaw, spatial.yaw]
+    description: Camera azimuth angle in degrees.
+outlets:
+  - name: scene
+    type: json
+    target: spatial.scene
+    description: Emitted Scene3DPayload JSON.
+  - name: table
+    type: table
+    target: spatial.table
+    description: Columnar 3D panel world coordinates and UV atlas crops.
+  - name: texture
+    type: texture<rgba8>
+    target: bloom.texture
+    description: Rendered 3D control-room wall as a GPU-resident RGBA8 texture.
+params:
+  - name: arc_deg
+    type: number
+    target: spatial.arc_deg
+    description: Total horizontal cylinder arc in degrees.
+  - name: bloom
+    type: number
+    target: bloom.strength
+    description: Screen bloom intensity.
+  - name: concave
+    type: bool
+    target: spatial.concave
+    description: Curve cylinder inward around viewer (true) or outward (false).
+  - name: panel_scale
+    type: number
+    target: spatial.panel_scale
+    description: Per-panel physical scale factor 0.50..1.00.
+  - name: radius
+    type: number
+    target: spatial.radius
+    description: Cylinder radius in meters.
+  - name: spin
+    type: number
+    target: scene3d.spin
+    description: Camera azimuth step per frame in degrees.
+  - name: surface
+    type: string
+    target: spatial.surface
+    description: '3D surface projection: cylinder, plane, or billboard.'
+nodes:
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.32
+      threshold: 0.68
+    ui:
+      x: 780
+      y: 120
+      label: Screen Glow Bloom
+  scene3d:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#070b16'
+      distance: 3.1
+      fov: 50
+      grid: true
+      height: 270
+      pitch: 14
+      spin: 8
+      width: 480
+      yaw: -18
+    ui:
+      x: 440
+      y: 120
+      label: 3D Monitor Wall
+  spatial:
+    type: transform/spatial-layout@1
+    params:
+      arc_deg: 115
+      concave: true
+      panel_scale: 0.95
+      radius: 2.6
+      shape: panel
+      surface: cylinder
+      units_per_meter: 320
+    ui:
+      x: 80
+      y: 220
+      label: 3D Spatial Projector
+edges:
+  - from: scene3d.texture
+    to: bloom.texture
+  - from: spatial.scene
+    to: scene3d.scene

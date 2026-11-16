@@ -1058,7 +1058,7 @@ func (g *GPURuntime) RenderScene3D(ctx context.Context, producer string, spec GP
 				_ = outTex.Close()
 				return TextureHandle{}, fmt.Errorf("nebula: allocate scene3d lit scratch: %w", sErr)
 			}
-			uvScratch, sErr := g.renderer.NewTexture(w, h, ntgpuimage.TextureOptions{RenderTarget: true})
+			uvScratch, sErr := g.renderer.NewTexture(w, h, ntgpuimage.TextureOptions{RenderTarget: true, Float16: true})
 			if sErr != nil {
 				_ = litScratch.Close()
 				_ = outTex.Close()
@@ -1117,7 +1117,7 @@ func (g *GPURuntime) RenderScene3D(ctx context.Context, producer string, spec GP
 		if err := f.RenderTo(uvScratch, func(sub *ntgpuimage.Frame) error {
 			return g.uvSession.Encode(*spec.UVFrame, sub.Encoder, nt3d.GPUTarget{
 				Color:  sub.Color,
-				Format: gputypes.TextureFormatRGBA8Unorm,
+				Format: gputypes.TextureFormatRGBA16Float,
 				Width:  sub.Width,
 				Height: sub.Height,
 			})
@@ -1744,10 +1744,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 	let px = vec2<i32>(in.pos.xy);
 	let lit = textureLoad(litTex, px, 0);
 	let maskUV = textureLoad(uvTex, px, 0);
-	if maskUV.b < 0.5 {
+	if maskUV.b < 0.25 {
 		return lit;
 	}
 	let albedo = textureSampleLevel(albedoTex, albedoSamp, clamp(maskUV.rg, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+	if maskUV.b < 0.75 {
+		return vec4<f32>(albedo.rgb, 1.0);
+	}
 	let shaded = clamp(lit.rgb * (vec3<f32>(0.15) + 0.95 * albedo.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
 	return vec4<f32>(shaded, 1.0);
 }

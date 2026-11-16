@@ -206,6 +206,7 @@ func readTopLevelObjectKeys(raw []byte) ([]string, error) {
 func FuzzScene3DJSON(f *testing.F) {
 	f.Add([]byte(`{"mesh":"torus","yaw":45,"pitch":20,"distance":3.2,"fov":50,"background":"#0b1020","grid":true}`))
 	f.Add([]byte(`{"objects":[{"name":"orb","shape":"sphere","position":[0,0.5,0],"scale":[1,1,1],"color":"#38bdf8","textured":true}]}`))
+	f.Add([]byte(`{"target":[0,0,0.1],"objects":[{"name":"p0","shape":"panel","transform":[1.2,0,0,0,0,0,0.8,0,0,-1,0,0,0,0,0.1,1],"uv_rect":[0,0,0.5,0.5],"unlit":true}]}`))
 	f.Add([]byte(`{"values":[0.1,0.5,0.9],"phase":1.5,"scale":4.0}`))
 	f.Add([]byte(`[{"score":412},{"score":184},{"value":99}]`))
 	f.Add([]byte(`{"mesh":"torus","mesh":"cube"}`))
@@ -574,6 +575,108 @@ func FuzzLayoutSurface(f *testing.F) {
 		}
 		if solved1.Cols != cols || solved1.Rows != rows {
 			t.Fatalf("unexpected solved dimensions %dx%d, want %dx%d", solved1.Cols, solved1.Rows, cols, rows)
+		}
+	})
+}
+
+func FuzzSpatialLayout(f *testing.F) {
+	f.Add(
+		[]byte(`{"width":640,"height":360,"slots":[{"slot":"header","x":0,"y":0,"width":640,"height":60},{"slot":"main","x":0,"y":60,"width":420,"height":240},{"slot":"side","x":420,"y":60,"width":220,"height":240}]}`),
+		uint8(0),
+		true,
+		float64(2.6),
+		float64(115),
+		float64(0),
+	)
+	f.Add(
+		[]byte(`{"width":800,"height":450,"slots":[{"slot":"hero","x":10,"y":10,"width":780,"height":430}]}`),
+		uint8(1),
+		false,
+		float64(1.8),
+		float64(180),
+		float64(45),
+	)
+	f.Add(
+		[]byte(`{"width":320,"height":200,"slots":[{"slot":"card","x":0,"y":0,"width":320,"height":200}]}`),
+		uint8(2),
+		true,
+		float64(3.0),
+		float64(90),
+		float64(-120),
+	)
+
+	surfaces := []string{"cylinder", "plane", "billboard"}
+
+	f.Fuzz(func(t *testing.T, rawBoxes []byte, surfIdx uint8, concave bool, radius, arcDeg, yaw float64) {
+		if len(rawBoxes) > 64<<10 {
+			return
+		}
+		if math.IsNaN(radius) || math.IsInf(radius, 0) {
+			radius = 2.5
+		}
+		radius = math.Max(0.4, math.Min(25.0, math.Abs(radius)))
+		if math.IsNaN(arcDeg) || math.IsInf(arcDeg, 0) {
+			arcDeg = 110.0
+		}
+		arcDeg = math.Max(15.0, math.Min(340.0, math.Abs(arcDeg)))
+		if math.IsNaN(yaw) || math.IsInf(yaw, 0) {
+			yaw = 0
+		}
+
+		nodeAny, err := newSpatialLayoutNode(nebula.NodeInit{
+			ID:   "fuzz-spatial",
+			Type: SpatialLayoutTransformID,
+			Params: nebula.NewParams(map[string]any{
+				"surface":         surfaces[int(surfIdx)%len(surfaces)],
+				"shape":           "panel",
+				"concave":         concave,
+				"radius":          radius,
+				"arc_deg":         arcDeg,
+				"units_per_meter": 320.0,
+				"panel_scale":     0.95,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("newSpatialLayoutNode unexpected error: %v", err)
+		}
+		node := nodeAny.(*SpatialLayoutNode)
+
+		boxesVal, err := nebula.JSONValue(rawBoxes)
+		if err != nil {
+			return
+		}
+		yawVal, err := nebula.NumberValue(math.Max(-360, math.Min(360, yaw)))
+		if err != nil {
+			return
+		}
+		state := nebula.NewInletState(map[string]nebula.Value{
+			"boxes": boxesVal,
+			"yaw":   yawVal,
+		})
+		out := &fuzzCollectEmitter{}
+		if err := node.OnInput(context.Background(), "boxes", boxesVal, state, out); err != nil {
+			return
+		}
+		sceneRaw := node.LastSceneJSON()
+		// Every Scene3DPayload emitted by transform/spatial-layout@1 must strictly pass
+		// ParseScene3DPayload AND buildNT3DSceneFrames without error.
+		parsedScene, err := ParseScene3DPayload(sceneRaw)
+		if err != nil {
+			t.Fatalf("emitted Scene3DPayload failed ParseScene3DPayload: %v\njson: %s", err, string(sceneRaw))
+		}
+		if _, _, err := buildNT3DSceneFrames(scene3DConfig{
+			mesh:       "torus",
+			width:      64,
+			height:     48,
+			fovDeg:     45,
+			distance:   3.2,
+			yawDeg:     15,
+			pitchDeg:   15,
+			spinDeg:    0,
+			background: color.RGBA{R: 7, G: 11, B: 22, A: 255},
+			grid:       true,
+		}, 0, &parsedScene, nil, nil, true, nil); err != nil {
+			t.Fatalf("emitted Scene3DPayload failed buildNT3DSceneFrames: %v", err)
 		}
 	})
 }

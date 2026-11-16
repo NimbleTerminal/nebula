@@ -23,6 +23,7 @@ func TestStdlibRegisteredAndExecutable(t *testing.T) {
 
 	for _, rawID := range []string{
 		"graph/cinema-stage@1",
+		"graph/control-room-wall@1",
 		"graph/lyric-overlay@1",
 		"graph/table-rollup-chart@1",
 	} {
@@ -35,9 +36,9 @@ func TestStdlibRegisteredAndExecutable(t *testing.T) {
 		if !ok || entry.Origin != nodes.StdlibOrigin {
 			t.Fatalf("expected %s in Library() with origin %q, got %+v (ok=%v)", rawID, nodes.StdlibOrigin, entry, ok)
 		}
-		if rawID == "graph/cinema-stage@1" {
+		if rawID == "graph/cinema-stage@1" || rawID == "graph/control-room-wall@1" {
 			if len(def.Capabilities) != 1 || def.Capabilities[0].Kind != "gpu" {
-				t.Fatalf("expected graph/cinema-stage@1 to require gpu capability, got %+v", def.Capabilities)
+				t.Fatalf("expected %s to require gpu capability, got %+v", rawID, def.Capabilities)
 			}
 		}
 	}

@@ -39,6 +39,26 @@ import (
 // LayoutSurfaceID is the node type identifier for the ntlayout multi-surface composition node.
 var LayoutSurfaceID = nodegraph.MustParseTypeID("surface/layout@1")
 
+// LayoutBoxesPayload is the deterministic JSON geometry snapshot emitted on
+// the "boxes" outlet of surface/layout@1 and accepted on the "boxes" inlet of
+// transform/spatial-layout@1.
+type LayoutBoxesPayload struct {
+	Width  float64         `json:"width"`
+	Height float64         `json:"height"`
+	Slots  []LayoutBoxSlot `json:"slots"`
+}
+
+// LayoutBoxSlot describes a single visible solved layout slot rectangle inside
+// the root 2D viewport (0, 0)-(Width, Height).
+type LayoutBoxSlot struct {
+	ID     string  `json:"id,omitempty"`
+	Slot   string  `json:"slot"`
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+}
+
 const (
 	maxLayoutSpecBytes = 256 << 10 // 256 KiB
 	maxLayoutNodes     = 2048
@@ -163,6 +183,7 @@ func LayoutSurfaceDescriptor() nebula.NodeDescriptor {
 			Outlets: []nodegraph.PortDef{
 				{Name: "rendered", Type: nodegraph.TypeEvent, Description: "Emits after each completed layout composition frame."},
 				{Name: "frame", Type: rgba8FrameType, Description: "Composed RGBA8 pixel frame emitted when backend is px or both."},
+				{Name: "boxes", Type: nodegraph.TypeJSON, Description: "Solved 2D slot rectangles (width, height, slots) in deterministic pre-order for downstream spatial 3D projection."},
 			},
 			Params: []nodegraph.ParamDef{
 				{
@@ -296,6 +317,7 @@ type LayoutSurface struct {
 	renderCount    uint64
 	lastTTY        string
 	lastFrame      *nebula.Frame
+	lastBoxesJSON  []byte
 	lastTermSolved term.Solved
 	lastPxSolved   px.Solved
 	ttyState       ttySurfaceState
@@ -593,6 +615,23 @@ func (s *LayoutSurface) OnFrame(
 		}
 	}
 
+	var boxesRaw []byte
+	if s.backend == "px" || s.backend == "both" {
+		boxesRaw, err = buildPxBoxesJSON(s.pxTree, solvedPx, s.pxSlots)
+	} else {
+		boxesRaw, err = buildTermBoxesJSON(s.termTree, solvedTerm, s.termSlots)
+	}
+	if err != nil {
+		return err
+	}
+	boxesVal, err := nebula.JSONValue(boxesRaw)
+	if err != nil {
+		return err
+	}
+	if err := out.Emit(ctx, "boxes", boxesVal); err != nil {
+		return err
+	}
+
 	if s.mode != "discard" && ttyText != "" && s.host != nil && s.host.Output() != nil {
 		if err := s.ttyState.writeFrame(s.host.Output(), ttyText, cleanupFn); err != nil {
 			return fmt.Errorf("layout surface output write: %w", err)
@@ -605,6 +644,7 @@ func (s *LayoutSurface) OnFrame(
 	s.renderCount++
 	s.lastTTY = ttyText
 	s.lastFrame = frameOut
+	s.lastBoxesJSON = boxesRaw
 	s.lastTermSolved = solvedTerm
 	s.lastPxSolved = solvedPx
 	s.mu.Unlock()
@@ -645,6 +685,13 @@ func (s *LayoutSurface) LastFrame() *nebula.Frame {
 	return s.lastFrame
 }
 
+// LastBoxes returns a copy of the most recently emitted "boxes" JSON payload.
+func (s *LayoutSurface) LastBoxes() []byte {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]byte(nil), s.lastBoxesJSON...)
+}
+
 // LastTermSolved returns the most recent solved character-cell layout geometry.
 func (s *LayoutSurface) LastTermSolved() term.Solved {
 	s.mu.RLock()
@@ -657,6 +704,72 @@ func (s *LayoutSurface) LastPxSolved() px.Solved {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.lastPxSolved
+}
+
+func buildPxBoxesJSON(tree *ntlayout.ArenaTree, solved px.Solved, slotMap map[string][]ntlayout.NodeID) ([]byte, error) {
+	idToSlot := invertSlotNodeMap(slotMap)
+	slots := make([]LayoutBoxSlot, 0, len(idToSlot))
+	for _, box := range solved.Order {
+		slotName, ok := idToSlot[box.ID]
+		if !ok || box.OuterPx.Empty() {
+			continue
+		}
+		var boxID string
+		if tree != nil {
+			boxID = tree.Meta(box.ID).ID
+		}
+		slots = append(slots, LayoutBoxSlot{
+			ID:     boxID,
+			Slot:   slotName,
+			X:      float64(box.OuterPx.Min.X),
+			Y:      float64(box.OuterPx.Min.Y),
+			Width:  float64(box.OuterPx.Dx()),
+			Height: float64(box.OuterPx.Dy()),
+		})
+	}
+	return json.Marshal(LayoutBoxesPayload{
+		Width:  float64(solved.DeviceSize.X),
+		Height: float64(solved.DeviceSize.Y),
+		Slots:  slots,
+	})
+}
+
+func buildTermBoxesJSON(tree *ntlayout.ArenaTree, solved term.Solved, slotMap map[string][]ntlayout.NodeID) ([]byte, error) {
+	idToSlot := invertSlotNodeMap(slotMap)
+	slots := make([]LayoutBoxSlot, 0, len(idToSlot))
+	for _, box := range solved.Order {
+		slotName, ok := idToSlot[box.ID]
+		if !ok || box.Outer.Empty() {
+			continue
+		}
+		var boxID string
+		if tree != nil {
+			boxID = tree.Meta(box.ID).ID
+		}
+		slots = append(slots, LayoutBoxSlot{
+			ID:     boxID,
+			Slot:   slotName,
+			X:      float64(box.Outer.X),
+			Y:      float64(box.Outer.Y),
+			Width:  float64(box.Outer.Width),
+			Height: float64(box.Outer.Height),
+		})
+	}
+	return json.Marshal(LayoutBoxesPayload{
+		Width:  float64(solved.Cols),
+		Height: float64(solved.Rows),
+		Slots:  slots,
+	})
+}
+
+func invertSlotNodeMap(slotMap map[string][]ntlayout.NodeID) map[ntlayout.NodeID]string {
+	out := make(map[ntlayout.NodeID]string, len(slotMap))
+	for _, slotName := range sortedStringSliceKeys(slotMap) {
+		for _, id := range slotMap[slotName] {
+			out[id] = slotName
+		}
+	}
+	return out
 }
 
 func (s *LayoutSurface) collectSlotPayloads(state nebula.InletState) (map[string]slotPayload, bool, error) {

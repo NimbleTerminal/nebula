@@ -21,6 +21,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		TimelineLFODescriptor(),
 		TuiffectsDescriptor(),
 		ToggleTransformDescriptor(),
+		SpatialLayoutDescriptor(),
 		HNTypesetterDescriptor(),
 		WASMHNTypesetterDescriptor(),
 		GPUComputeDescriptor(),

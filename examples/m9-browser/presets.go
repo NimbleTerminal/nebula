@@ -81,7 +81,7 @@ var presets = []Preset{
 	{
 		ID:             "layout-apps",
 		Title:          "Multi-Surface Layout & 3D App Studio",
-		Description:    "Declarative ntlayout CSS Grid/Flexbox composing tables, ntcharts & HTML into merged-border TUI + 3D Ops Wall.",
+		Description:    "Declarative ntlayout Grid/Flexbox + ntlayout/spatial curved 3D control-room monitors + merged-border TUI.",
 		SpecYAML:       layoutAppsStudioYAML,
 		Grants:         []string{"gpu", "net:ops.nebula.local"},
 		OfflineFixture: true,
@@ -290,7 +290,7 @@ func buildOfflineOpsFixture(path string) (string, []byte, bool) {
   {"id": 502, "title": "Zero-Scripting Declarative Multi-Surface Composition", "url": "https://nimbleterminal.dev/nebula", "by": "arch", "score": 198, "descendants": 19}
 ]`), true
 	case "/v1/panels.json":
-		return "application/json; charset=utf-8", []byte(`{"header":"NEBULA OPS DECK · US-EAST-1 · NOMINAL","footer":"[ntlayout v1] Grid+Flex · Term+Px+3D"}`), true
+		return "application/json; charset=utf-8", []byte(`{"header":"NEBULA OPS DECK · US-EAST-1 · NOMINAL","region":"US-EAST-1 · 99.99% SLA","status":"ALL 12 NODES HEALTHY · GPU ZERO-COPY","footer":"[ntlayout v1] Grid+Flex · Term+Px+3D"}`), true
 	default:
 		return "", nil, false
 	}

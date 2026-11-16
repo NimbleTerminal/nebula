@@ -1,0 +1,235 @@
+version: 1
+name: m16-spatial-control-room
+description: Multi-panel 3D spatial control-room wall projecting live ntlayout slots across Cylinder, Plane, and Billboard surfaces via surface/layout@1.boxes -> transform/spatial-layout@1 -> gpu/scene3d@1.
+groups:
+  spatial_wall:
+    label: 3D Spatial Projection & GPU Wall
+    nodes: [bloom, orbit_clock, spatial, wall_3d, wall_view]
+  telemetry_layout:
+    label: Telemetry & Multi-Backend Layout Atlas
+    nodes: [app, bang, metrics_http, metrics_table, news_doc, news_http, rps_chart, status_http]
+nodes:
+  app:
+    type: surface/layout@1
+    params:
+      backend: both
+      border_style: rounded
+      columns: 96
+      height: 400
+      layout: |
+        ntlayout: "1"
+        id: spatial-control-room
+        vars:
+          $sidebar: "38ch"
+        root:
+          id: root
+          display: grid
+          width: "100%"
+          height: "100%"
+          rows: "3row 1fr 3row"
+          children:
+            - id: top
+              slot: header
+              border: "1"
+            - id: body
+              display: grid
+              columns: "1fr $sidebar"
+              children:
+                - id: left
+                  display: flex
+                  flex-direction: column
+                  children:
+                    - id: metrics-box
+                      slot: metrics
+                      flex-grow: 1
+                      border: "1"
+                    - id: feed-box
+                      slot: feed
+                      height: "7row"
+                      border: "1"
+                - id: chart-box
+                  slot: chart
+                  border: "1"
+            - id: bottom
+              slot: footer
+              border: "1"
+      merge_borders: true
+      mode: discard
+      rows: 24
+      slot_map: slot_b=metrics,slot_c=chart,slot_d=feed
+      title: Nebula Spatial Control Room
+      width: 720
+    ui:
+      x: 900
+      y: 220
+      label: Layout Atlas & TUI
+  bang:
+    type: source/timer@1
+    params:
+      interval: 60s
+    ui:
+      x: 40
+      y: 240
+      label: Feed Trigger
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.28
+      threshold: 0.7
+    ui:
+      x: 1740
+      y: 220
+      label: Screen Glow
+  metrics_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/cluster.csv
+    ui:
+      x: 300
+      y: 60
+      label: Cluster CSV
+  metrics_table:
+    type: transform/table@1
+    params:
+      format: csv
+      name: cluster_metrics
+    ui:
+      x: 580
+      y: 60
+      label: Parse Table
+  news_doc:
+    type: transform/hn-typesetter@1
+    params:
+      limit: 2
+    ui:
+      x: 580
+      y: 240
+      label: Typeset Briefs
+  news_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/briefings.json
+    ui:
+      x: 300
+      y: 240
+      label: Briefings JSON
+  orbit_clock:
+    type: source/timer@1
+    params:
+      interval: 120ms
+    ui:
+      x: 1180
+      y: 420
+      label: Orbit Pulse
+  rps_chart:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 36
+      mode: raster
+      orientation: horizontal
+      palette: emerald
+      rows: 12
+      title: Cluster RPS
+      x: service
+      y: rps
+    ui:
+      x: 580
+      y: 420
+      label: Raster RPS Chart
+  spatial:
+    type: transform/spatial-layout@1
+    params:
+      arc_deg: 118
+      concave: true
+      elevation: 0.08
+      panel_scale: 0.94
+      radius: 2.5
+      shape: panel
+      surface: cylinder
+      units_per_meter: 340
+    ui:
+      x: 1180
+      y: 220
+      label: Spatial Projector
+  status_http:
+    type: source/http@1
+    capabilities: ['net:ops.nebula.local']
+    params:
+      poll: 0s
+      url: https://ops.nebula.local/v1/panels.json
+    ui:
+      x: 300
+      y: 420
+      label: Header/Footer JSON
+  wall_3d:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#070b16'
+      distance: 3.1
+      fov: 50
+      grid: true
+      height: 270
+      pitch: 14
+      spin: 8
+      width: 480
+      yaw: -18
+    ui:
+      x: 1460
+      y: 220
+      label: 3D Control-Room Wall
+  wall_view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 64
+      max_rows: 22
+      mesh: quad
+      mode: discard
+      renderer: auto
+      title: 3D Spatial Control-Room Wall
+    ui:
+      x: 2020
+      y: 220
+      label: 3D Wall Monitor
+edges:
+  - from: app.boxes
+    to: spatial.boxes
+  - from: app.frame
+    to: wall_3d.albedo
+  - from: bang.tick
+    to: metrics_http.trigger
+  - from: bang.tick
+    to: news_http.trigger
+  - from: bang.tick
+    to: status_http.trigger
+  - from: bloom.texture
+    to: wall_view.texture
+  - from: metrics_http.body
+    to: metrics_table.in
+  - from: metrics_table.table
+    to: app.slot_b
+  - from: metrics_table.table
+    to: rps_chart.data
+  - from: news_doc.document
+    to: app.slot_d
+  - from: news_http.body
+    to: news_doc.json
+  - from: orbit_clock.tick
+    to: wall_3d.trigger
+  - from: rps_chart.frame
+    to: app.slot_c
+    kind: frame
+  - from: spatial.scene
+    to: wall_3d.scene
+  - from: status_http.body
+    to: app.panels
+  - from: wall_3d.texture
+    to: bloom.texture

@@ -1,10 +1,10 @@
 version: 1
 name: layout-apps-studio
-description: Declarative ntlayout CSS Grid & Flexbox multi-surface app composition across terminal cells, typeset pixels, and a 3D Ops Wall in Nebula Studio.
+description: Declarative ntlayout CSS Grid & Flexbox multi-surface app composition across terminal cells, typeset pixels, and a curved 3D spatial control-room wall in Nebula Studio.
 groups:
   app_composition:
-    label: Multi-Surface Layout & 3D Wall
-    nodes: [px_deck, spin_clock, term_deck, wall_3d, wall_view]
+    label: Multi-Surface Layout & Curved 3D Wall
+    nodes: [px_deck, spatial_wall, spin_clock, term_deck, wall_3d, wall_view]
   data_streams:
     label: Live Telemetry, Charts & Briefings
     nodes: [bang, metrics_http, metrics_table, news_doc, news_http, rps_chart, status_http]
@@ -64,50 +64,49 @@ nodes:
       layout: |
         ntlayout: "1"
         id: nebula-ops-deck-px
-        vars:
-          $sidebar: "38ch"
         root:
           id: deck
           display: grid
           width: "100%"
           height: "100%"
-          rows: "3row 1fr 3row"
+          rows: "4row 1fr"
           children:
-            - id: top
-              slot: header
-              border: "1"
+            - id: top-strip
+              display: grid
+              columns: "1fr 1fr 1fr"
+              children:
+                - id: kpi-a
+                  slot: header
+                  border: "1"
+                - id: kpi-b
+                  slot: region
+                  border: "1"
+                - id: kpi-c
+                  slot: status
+                  border: "1"
             - id: center
               display: grid
-              columns: "1fr $sidebar"
+              columns: "1fr 1.2fr 1fr"
               children:
-                - id: left-col
-                  display: flex
-                  flex-direction: column
-                  children:
-                    - id: metrics-panel
-                      slot: metrics
-                      flex-grow: 1
-                      border: "1"
-                    - id: feed-panel
-                      slot: feed
-                      height: "7row"
-                      border: "1"
+                - id: metrics-panel
+                  slot: metrics
+                  border: "1"
                 - id: chart-panel
                   slot: chart
                   border: "1"
-            - id: bottom
-              slot: footer
-              border: "1"
+                - id: feed-panel
+                  slot: feed
+                  border: "1"
       merge_borders: true
       mode: discard
       rows: 24
       slot_map: slot_b=metrics,slot_c=chart,slot_d=feed
       title: Nebula Pixel Ops Deck
-      width: 640
+      width: 720
     ui:
       x: 900
-      y: 120
-      label: Pixel Layout Deck
+      y: 90
+      label: Pixel Layout Atlas
   rps_chart:
     type: surface/ntcharts@1
     params:
@@ -124,13 +123,28 @@ nodes:
       x: 580
       y: 420
       label: Raster RPS Chart
+  spatial_wall:
+    type: transform/spatial-layout@1
+    params:
+      arc_deg: 96
+      concave: true
+      elevation: 0.05
+      panel_scale: 0.93
+      radius: 2.4
+      shape: panel
+      surface: cylinder
+      units_per_meter: 360
+    ui:
+      x: 1180
+      y: 90
+      label: 3D Spatial Projector
   spin_clock:
     type: source/timer@1
     params:
       interval: 150ms
     ui:
-      x: 900
-      y: 420
+      x: 1180
+      y: 360
       label: Orbit Pulse
   status_http:
     type: source/http@1
@@ -190,26 +204,25 @@ nodes:
       width: 640
     ui:
       x: 900
-      y: 270
+      y: 300
       label: Term Layout Deck
   wall_3d:
     type: gpu/scene3d@1
     capabilities: [gpu]
     params:
-      background: '#0b1020'
-      distance: 2.8
-      fov: 45
+      background: '#070b16'
+      distance: 3.1
+      fov: 50
       grid: true
-      height: 180
-      mesh: cube
-      pitch: 18
-      spin: 12
-      width: 280
-      yaw: 32
+      height: 200
+      pitch: 12
+      spin: 2.2
+      width: 320
+      yaw: -22
     ui:
-      x: 1180
-      y: 120
-      label: 3D Ops Wall Cube
+      x: 1460
+      y: 90
+      label: 3D Control-Room Wall
   wall_view:
     type: surface/nt3d@1
     capabilities: [gpu]
@@ -219,10 +232,10 @@ nodes:
       mesh: quad
       mode: auto
       renderer: auto
-      title: 3D Projected Ops Wall
+      title: 3D Spatial Control-Room Wall
     ui:
-      x: 1460
-      y: 120
+      x: 1740
+      y: 90
       label: 3D Wall Monitor
 edges:
   - from: bang.tick
@@ -245,15 +258,18 @@ edges:
     to: term_deck.slot_d
   - from: news_http.body
     to: news_doc.json
+  - from: px_deck.boxes
+    to: spatial_wall.boxes
   - from: px_deck.frame
     to: wall_3d.albedo
-    kind: frame
   - from: rps_chart.frame
     to: px_deck.slot_c
     kind: frame
   - from: rps_chart.frame
     to: term_deck.slot_c
     kind: frame
+  - from: spatial_wall.scene
+    to: wall_3d.scene
   - from: spin_clock.tick
     to: wall_3d.trigger
   - from: status_http.body
