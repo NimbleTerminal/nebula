@@ -284,6 +284,7 @@ type Model struct {
 	cachedDockRows         int
 	lastTapEvents          map[string]nebula.OutletTapEvent
 	tapSparklines          map[string][]float64
+	viewerCam              viewerCameraState
 
 	logHistory    []string
 	diagHistory   []string
@@ -967,6 +968,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case viewerCamSettleMsg:
+		cmds = append(cmds, m.handleViewerCamSettle(ev))
+		return m, tea.Batch(cmds...)
+
 	case tea.FocusMsg, tea.ResumeMsg:
 		cmds = append(cmds, m.syncMouseCmd(false))
 		return m, tea.Batch(cmds...)
@@ -1118,6 +1123,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.draggingDivider = true
 				return m, nil
 			}
+		}
+		if handled, vcmd := m.handleViewerMouseClick(mev); handled {
+			cmds = append(cmds, vcmd)
+			return m, tea.Batch(cmds...)
+		}
+		if m.layout == LayoutSplit {
 			if vwRect, ok := solved.OuterRect(m.shell.viewerID); ok && vwRect.Contains(mx, my) {
 				m.focusRightPane = true
 				return m, nil
@@ -1138,6 +1149,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		}
+		if handled, vcmd := m.handleViewerMouseMotion(mev); handled {
+			cmds = append(cmds, vcmd)
+			return m, tea.Batch(cmds...)
 		}
 		if m.editor != nil && m.editor.IsDragging() {
 			// Let active canvas drag complete uninterrupted even if cursor crosses into dock.
@@ -1162,6 +1177,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.draggingDivider {
 			m.draggingDivider = false
 			return m, nil
+		}
+		if handled, vcmd := m.handleViewerMouseRelease(); handled {
+			cmds = append(cmds, vcmd)
+			return m, tea.Batch(cmds...)
 		}
 		if m.editor != nil && m.editor.IsDragging() {
 			// Always deliver MouseReleaseMsg to editor to finish its active canvas drag.
@@ -1188,6 +1207,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDockGeometry()
 			m.dockUI.ProcessInput(ev)
 			cmds = append(cmds, m.stepParamsDock())
+			return m, tea.Batch(cmds...)
+		}
+		if handled, vcmd := m.handleViewerMouseWheel(mev); handled {
+			cmds = append(cmds, vcmd)
 			return m, tea.Batch(cmds...)
 		}
 		solved := m.ShellLayout()

@@ -251,6 +251,8 @@ func GPUScene3DDescriptor() nebula.NodeDescriptor {
 			Description: "Renders lit 3D nt3d scenes offscreen on WebGPU into a GPU-resident RGBA8 texture with zero CPU readback.",
 			Inlets: []nodegraph.PortDef{
 				{Name: "albedo", Type: textureRGBA8Type, Description: "Optional GPU-resident RGBA8 texture mapped onto 3D geometry (hot)."},
+				{Name: "geometry", Type: nodegraph.TypeScene, Description: "Optional 3D Nebula Scene geometry override (hot)."},
+				{Name: "camera", Type: nodegraph.TypeJSON, Description: "Interactive 3D orbit/pan/zoom Camera3DPose JSON override (hot)."},
 				{Name: "trigger", Type: nodegraph.TypeEvent, Description: "Advances camera orbit and renders a 3D frame (hot)."},
 				{Name: "scene", Type: nodegraph.TypeJSON, Description: "Optional declarative JSON camera/mesh/objects override (hot)."},
 				{Name: "yaw", Type: nodegraph.TypeNumber, Description: "Camera azimuth angle override in degrees (cold)."},
@@ -345,11 +347,13 @@ func GPUScene3DDescriptor() nebula.NodeDescriptor {
 			Backends: []string{nebula.BackendName},
 		},
 		InletHot: map[string]bool{
-			"albedo":  true,
-			"trigger": true,
-			"scene":   true,
-			"yaw":     false,
-			"pitch":   false,
+			"albedo":   true,
+			"geometry": true,
+			"camera":   true,
+			"trigger":  true,
+			"scene":    true,
+			"yaw":      false,
+			"pitch":    false,
 		},
 		FrameBound: true,
 		Factory:    newGPUScene3DNode,
@@ -469,6 +473,24 @@ func (n *GPUScene3DNode) OnFrame(
 		}
 	}
 
+	var customScene *nebula.Scene
+	if gv, ok := state.Get("geometry"); ok {
+		if scn, ok := gv.Scene(); ok && scn != nil {
+			customScene = scn
+		}
+	}
+
+	var camPose *nebula.Camera3DPose
+	if cv, ok := state.Get("camera"); ok {
+		if raw, ok := cv.Bytes(); ok && len(raw) > 0 {
+			parsedCam, err := nebula.ParseCamera3DPose(raw)
+			if err != nil {
+				return err
+			}
+			camPose = &parsedCam
+		}
+	}
+
 	var payload *Scene3DPayload
 	if sv, ok := state.Get("scene"); ok {
 		if raw, ok := sv.Bytes(); ok && len(raw) > 0 {
@@ -492,7 +514,7 @@ func (n *GPUScene3DNode) OnFrame(
 		}
 	}
 
-	litFrame, uvFrame, err := buildNT3DSceneFrames(n.cfg, step, payload, yawOvr, pitchOvr, albedo.ID != 0, nil)
+	litFrame, uvFrame, err := buildNT3DSceneFramesWithScene(ctx, n.cfg, step, payload, customScene, camPose, yawOvr, pitchOvr, albedo.ID != 0, nil)
 	if err != nil {
 		return err
 	}
@@ -506,7 +528,7 @@ func (n *GPUScene3DNode) OnFrame(
 			if tErr != nil {
 				return nt3d.Frame{}, tErr
 			}
-			frm, _, bErr := buildNT3DSceneFrames(n.cfg, step, payload, yawOvr, pitchOvr, false, tex3d)
+			frm, _, bErr := buildNT3DSceneFramesWithScene(ctx, n.cfg, step, payload, customScene, camPose, yawOvr, pitchOvr, false, tex3d)
 			return frm, bErr
 		},
 	}
@@ -557,6 +579,20 @@ func buildNT3DSceneFrames(
 	buildUVPass bool,
 	softTex *nt3d.Texture,
 ) (nt3d.Frame, *nt3d.Frame, error) {
+	return buildNT3DSceneFramesWithScene(context.Background(), cfg, step, payload, nil, nil, yawOvr, pitchOvr, buildUVPass, softTex)
+}
+
+func buildNT3DSceneFramesWithScene(
+	ctx context.Context,
+	cfg scene3DConfig,
+	step uint64,
+	payload *Scene3DPayload,
+	customScene *nebula.Scene,
+	camPose *nebula.Camera3DPose,
+	yawOvr, pitchOvr *float64,
+	buildUVPass bool,
+	softTex *nt3d.Texture,
+) (nt3d.Frame, *nt3d.Frame, error) {
 	meshName := cfg.mesh
 	if meshName == "" || meshName == "quad" {
 		meshName = "torus"
@@ -599,6 +635,29 @@ func buildNT3DSceneFrames(
 	if pitchOvr != nil {
 		pitch = math.Max(-89.0, math.Min(89.0, *pitchOvr))
 	}
+	hasOrbitOverride := false
+	if camPose != nil {
+		if camPose.Yaw != nil {
+			yaw = *camPose.Yaw
+			hasOrbitOverride = true
+		}
+		if camPose.Pitch != nil {
+			pitch = *camPose.Pitch
+			hasOrbitOverride = true
+		}
+		if camPose.Distance != nil {
+			dist = *camPose.Distance
+			hasOrbitOverride = true
+		}
+		if camPose.Zoom != nil && *camPose.Zoom > 0 {
+			dist *= *camPose.Zoom
+			hasOrbitOverride = true
+		}
+		if camPose.FOV != nil {
+			fov = *camPose.FOV
+		}
+		dist = math.Max(0.25, math.Min(120.0, dist))
+	}
 
 	var camTarget nt3dmath.Vec3
 	if payload != nil && payload.Target != nil {
@@ -607,6 +666,20 @@ func buildNT3DSceneFrames(
 			Y: float32(payload.Target[1]),
 			Z: float32(payload.Target[2]),
 		}
+	}
+	if camPose != nil && (camPose.PanX != nil || camPose.PanY != nil) {
+		var px, py float64
+		if camPose.PanX != nil {
+			px = *camPose.PanX
+		}
+		if camPose.PanY != nil {
+			py = *camPose.PanY
+		}
+		yawRad := yaw * math.Pi / 180.0
+		right := nt3dmath.Vec3{X: float32(-math.Sin(yawRad)), Y: float32(math.Cos(yawRad)), Z: 0}
+		up := nt3dmath.Vec3{X: 0, Y: 0, Z: 1}
+		scalePan := float32(0.35 * dist)
+		camTarget = camTarget.Add(right.Scale(float32(-px) * scalePan)).Add(up.Scale(float32(-py) * scalePan))
 	}
 
 	cam := nt3d.Camera{
@@ -617,7 +690,7 @@ func buildNT3DSceneFrames(
 		YFOV:       fov * math.Pi / 180.0,
 		Projection: nt3d.Perspective,
 	}
-	if payload != nil && payload.CameraPos != nil {
+	if payload != nil && payload.CameraPos != nil && !hasOrbitOverride {
 		cam = cam.LookAt(nt3dmath.Vec3{
 			X: float32(payload.CameraPos[0]),
 			Y: float32(payload.CameraPos[1]),
@@ -702,14 +775,56 @@ func buildNT3DSceneFrames(
 		return nil
 	}
 
+	var customObjs []nebula.SceneObject
+	if customScene != nil {
+		var err error
+		customObjs, err = customScene.Objects(ctx)
+		if err != nil {
+			return nt3d.Frame{}, nil, err
+		}
+	}
+
+	gridZ := float32(-1.15)
+	customNorm := nt3dmath.Identity()
+	if len(customObjs) > 0 && customScene != nil && customScene.NormalizeToUnit() {
+		bb := nebula.SceneObjectsBounds(customObjs)
+		if bb.IsValid() {
+			customNorm, _, _ = bb.Normalization()
+			nb := bb.Transformed(customNorm)
+			if nb.IsValid() {
+				gridZ = nb.Min.Z - 0.04
+			}
+		}
+	}
+
 	if showGrid {
-		gridGeom := buildFloorGrid(-1.15)
+		gridGeom := buildFloorGrid(gridZ)
 		if _, err := litScene.SetGeometry("__floor_grid", gridGeom); err != nil {
 			return nt3d.Frame{}, nil, err
 		}
 	}
 
-	if payload != nil && len(payload.Objects) > 0 {
+	if len(customObjs) > 0 {
+		for i, obj := range customObjs {
+			if camPose != nil && camPose.Object != "" && obj.Name != "" && obj.Name != camPose.Object {
+				continue
+			}
+			name := obj.Name
+			if name == "" {
+				name = fmt.Sprintf("scene_obj_%d", i)
+			} else {
+				name = fmt.Sprintf("scene_obj_%d_%s", i, sanitizeSceneNodeName(name))
+			}
+			xf := obj.Transform
+			if xf == (nt3dmath.Mat4{}) {
+				xf = nt3dmath.Identity()
+			}
+			objUnlit := obj.Geometry.Material != nil && obj.Geometry.Material.Unlit
+			if err := addItem(name, obj.Geometry, customNorm.Mul(xf), obj.Textured, objUnlit); err != nil {
+				return nt3d.Frame{}, nil, err
+			}
+		}
+	} else if payload != nil && len(payload.Objects) > 0 {
 		bezelG, bezelErr := nt3d.BuildCuboid(nt3d.Cuboid{
 			Size:     nt3dmath.Vec3{X: 1.03, Y: 1.03, Z: 0.04},
 			Color:    color.RGBA{R: 30, G: 41, B: 59, A: 255},

@@ -188,6 +188,7 @@ type Value struct {
 	doc *Document
 	frm *Frame
 	tex TextureHandle
+	scn *Scene
 	any any
 }
 
@@ -297,6 +298,22 @@ func TextureValue(tex TextureHandle) (Value, error) {
 	return Value{typ: dt, tex: tex}, nil
 }
 
+// SceneValue wraps a non-nil *Scene as a "scene" (or parameterized "scene<format>") Value.
+func SceneValue(scn *Scene) (Value, error) {
+	if scn == nil {
+		return Value{}, fmt.Errorf("%w: nil scene", ErrInvalidValue)
+	}
+	dt := nodegraph.TypeScene
+	if scn.format != "" {
+		parsed, err := nodegraph.ParseDataType("scene<" + scn.format + ">")
+		if err != nil {
+			return Value{}, fmt.Errorf("%w: %v", ErrInvalidValue, err)
+		}
+		dt = parsed
+	}
+	return Value{typ: dt, scn: scn}, nil
+}
+
 // BangValue constructs a payload-free trigger "event" Value.
 func BangValue() Value {
 	return Value{typ: nodegraph.TypeEvent}
@@ -329,6 +346,8 @@ func (v Value) Valid() bool {
 		return v.frm != nil
 	case nodegraph.BaseTexture:
 		return v.tex.ID != 0 && v.tex.Width > 0 && v.tex.Height > 0
+	case nodegraph.BaseScene:
+		return v.scn != nil
 	default:
 		return true
 	}
@@ -410,6 +429,14 @@ func (v Value) Texture() (TextureHandle, bool) {
 	return v.tex, true
 }
 
+// Scene returns v's *Scene (for "scene") or false.
+func (v Value) Scene() (*Scene, bool) {
+	if v.typ.Base != nodegraph.BaseScene || v.scn == nil {
+		return nil, false
+	}
+	return v.scn, true
+}
+
 // EventPayload returns the optional payload attached to an "event" Value.
 func (v Value) EventPayload() (any, bool) {
 	if v.typ.Base != nodegraph.BaseEvent {
@@ -451,6 +478,14 @@ func (v Value) Summary() string {
 		return fmt.Sprintf("frame<%s>(%dx%d)", v.frm.format, v.frm.width, v.frm.height)
 	case nodegraph.BaseTexture:
 		return fmt.Sprintf("texture<%s>#%d(%dx%d)", v.tex.Format, v.tex.ID, v.tex.Width, v.tex.Height)
+	case nodegraph.BaseScene:
+		if v.scn == nil {
+			return "scene(nil)"
+		}
+		if v.scn.name != "" {
+			return fmt.Sprintf("%s(name=%q, %d objs)", v.typ, v.scn.name, v.scn.ObjectCountHint())
+		}
+		return fmt.Sprintf("%s(%d objs)", v.typ, v.scn.ObjectCountHint())
 	case nodegraph.BaseEvent:
 		if v.any == nil {
 			return "event(bang)"

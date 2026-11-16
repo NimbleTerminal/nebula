@@ -680,3 +680,66 @@ func FuzzSpatialLayout(f *testing.F) {
 		}
 	})
 }
+
+func FuzzGPUShaderAndCameraPose(f *testing.F) {
+	f.Add(
+		`let c = palette(uv.x + uni.time * 0.2); return vec4<f32>(c, 1.0);`,
+		[]byte(`{"params":[0.4,1.2,-0.5,0.25],"mouse":[120,80,1,0],"time":2.5}`),
+		[]byte(`{"yaw":42.5,"pitch":-18.0,"zoom":1.15,"pan_x":0.2,"pan_y":-0.1,"settled":true}`),
+	)
+	f.Add(
+		`fn shade(uv: vec2<f32>) -> vec4<f32> { let fb = sampleFeedback(uv); return mix(sample0(uv), fb, uni.params[0].w); }`,
+		[]byte(`{"params":[1e308,-1e308,0,0.5]}`),
+		[]byte(`{"yaw":-180,"pitch":85,"distance":4.2,"fov":60,"projection":"perspective","object":"hero"}`),
+	)
+	f.Add(
+		`let broken: vec4<f32> = 42.0; return broken;`,
+		[]byte(`null`),
+		[]byte(`null`),
+	)
+
+	f.Fuzz(func(t *testing.T, code string, rawUni []byte, rawCam []byte) {
+		if len(code) <= 32<<10 {
+			mode, expanded := ExpandShaderSource(code)
+			if mode != nebula.GPUShaderFragment && mode != nebula.GPUShaderCompute {
+				t.Fatalf("unexpected GPUShaderMode %q", mode)
+			}
+			// Static WGSL parse + lower + validate must never panic on untrusted input.
+			_ = nebula.ValidateWGSL(expanded)
+		}
+
+		if len(rawUni) <= 64<<10 {
+			var defs [16]float32
+			params, mouse, tOvr, err := parseShaderUniformJSON(rawUni, defs)
+			if err == nil {
+				for i, p := range params {
+					if math.IsNaN(float64(p)) || math.IsInf(float64(p), 0) {
+						t.Fatalf("non-finite shader param[%d]=%v from %q", i, p, string(rawUni))
+					}
+				}
+				for i, m := range mouse {
+					if math.IsNaN(float64(m)) || math.IsInf(float64(m), 0) {
+						t.Fatalf("non-finite shader mouse[%d]=%v from %q", i, m, string(rawUni))
+					}
+				}
+				if tOvr != nil && (math.IsNaN(float64(*tOvr)) || math.IsInf(float64(*tOvr), 0)) {
+					t.Fatalf("non-finite shader time override %v from %q", *tOvr, string(rawUni))
+				}
+			}
+		}
+
+		if len(rawCam) <= 16<<10 {
+			pose, err := nebula.ParseCamera3DPose(rawCam)
+			if err == nil {
+				for _, ptr := range []*float64{pose.Yaw, pose.Pitch, pose.Zoom, pose.Distance, pose.PanX, pose.PanY, pose.FOV} {
+					if ptr != nil && (math.IsNaN(*ptr) || math.IsInf(*ptr, 0)) {
+						t.Fatalf("non-finite Camera3DPose value %v from %q", *ptr, string(rawCam))
+					}
+				}
+				if _, err := nebula.Camera3DValue(pose); err != nil {
+					t.Fatalf("Camera3DValue failed on accepted Camera3DPose: %v", err)
+				}
+			}
+		}
+	})
+}

@@ -1,0 +1,122 @@
+version: 1
+name: m9-shader-lab-studio
+description: Programmable multi-pass Shadertoy WGSL lab with temporal ping-pong feedback, 3D diorama texture mapping, and interactive mouse-drag 3D orbit camera.
+groups:
+  shaders:
+    label: Composable WGSL Shadertoy + Ping-Pong Feedback
+    nodes: [aurora, echo]
+  stage_3d:
+    label: Zero-Readback 3D Stage & Orbit Camera
+    nodes: [bloom, stage, view]
+nodes:
+  aurora:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let aspect = uni.resolution.x / max(1.0, uni.resolution.y);
+        let p = (uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0) * max(0.5, uni.params[0].x);
+        let q = rot2d(uni.time * 0.24) * p;
+        let warp = vec2<f32>(fbm(q + vec2<f32>(uni.time * 0.32, 0.0)), fbm(q + vec2<f32>(4.1, -uni.time * 0.26)));
+        let n = fbm(q * 1.9 + warp * (1.35 + uni.params[0].y));
+        let col = palette(n * 0.92 + length(p) * 0.2 - uni.time * 0.09);
+        return vec4<f32>(col * (0.36 + 0.86 * n), 1.0);
+      height: 220
+      p0: 2.4
+      p1: 0.55
+      speed: 1.15
+      width: 360
+    ui:
+      x: 280
+      y: 120
+      label: Aurora FBM Pass
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.35
+      threshold: 0.66
+    ui:
+      x: 1100
+      y: 120
+      label: Specular Bloom
+  echo:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let c = uv - vec2<f32>(0.5);
+        let disp = uni.params[0].x * (0.5 + 0.5 * sin(uni.time * 1.7 + length(c) * 8.0));
+        let r = sample0(uv + c * disp).r;
+        let g = sample0(uv).g;
+        let b = sample0(uv - c * disp).b;
+        let cur = vec3<f32>(r, g, b);
+        let prevUV = vec2<f32>(0.5) + rot2d(0.022) * (c * 0.986);
+        let trail = sampleFeedback(prevUV).rgb;
+        return vec4<f32>(mix(cur, trail, clamp(uni.params[0].w, 0.0, 0.95)), 1.0);
+      feedback_mix: 0.58
+      height: 220
+      p0: 0.04
+      speed: 1
+      width: 360
+    ui:
+      x: 560
+      y: 120
+      label: Chromatic Echo Trail
+  pulse:
+    type: source/timer@1
+    params:
+      immediate: true
+      interval: 120ms
+    ui:
+      x: 40
+      y: 120
+      label: 8Hz Shader Clock
+  stage:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#060a14'
+      distance: 3
+      fov: 46
+      grid: true
+      height: 220
+      mesh: diorama
+      pitch: 20
+      spin: 4
+      width: 420
+      yaw: 26
+    ui:
+      x: 840
+      y: 120
+      label: 3D Diorama Stage
+  view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 78
+      max_rows: 24
+      mesh: quad
+      mode: auto
+      title: Nebula Shader Lab · Multi-Pass WGSL + Ping-Pong Feedback + Interactive 3D Orbit
+    ui:
+      x: 1360
+      y: 120
+      label: Interactive 3D Viewer
+edges:
+  - from: aurora.texture
+    to: echo.ch0
+  - from: bloom.texture
+    to: view.texture
+  - from: echo.texture
+    to: echo.feedback
+    kind: frame
+  - from: echo.texture
+    to: stage.albedo
+  - from: pulse.tick
+    to: aurora.trigger
+  - from: pulse.tick
+    to: stage.trigger
+  - from: stage.texture
+    to: bloom.texture

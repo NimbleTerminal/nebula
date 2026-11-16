@@ -174,3 +174,9 @@ func (sh *studioShell) solve(cols, rows int, mode LayoutMode, customRightCols in
 func (m *Model) ShellLayout() term.Solved {
 	return m.shell.solve(m.cols, m.rows, m.layout, m.customRightCols, m.showParamsDock)
 }
+
+// ViewerRect returns the solved outer terminal cell rectangle of Studio's
+// right-pane Viewer when visible.
+func (m *Model) ViewerRect() (term.CellRect, bool) {
+	return m.ShellLayout().OuterRect(m.shell.viewerID)
+}

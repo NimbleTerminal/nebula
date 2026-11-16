@@ -15,6 +15,7 @@ require (
 	github.com/extism/go-sdk v1.7.1
 	github.com/go-webgpu/goffi v0.6.8
 	github.com/gogpu/gputypes v0.8.2
+	github.com/gogpu/naga v0.20.4
 	github.com/gogpu/wgpu v0.34.5
 	github.com/mattn/go-runewidth v0.0.31
 	github.com/spf13/pflag v1.1.0
@@ -49,7 +50,6 @@ require (
 	github.com/go-webgpu/webgpu v0.5.5 // indirect
 	github.com/gobwas/glob v0.2.3 // indirect
 	github.com/gogpu/gpucontext v0.32.0 // indirect
-	github.com/gogpu/naga v0.20.4 // indirect
 	github.com/ianlancetaylor/demangle v0.0.0-20240805132620-81f5be970eca // indirect
 	github.com/lrstanley/bubblezone/v2 v2.0.1 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect

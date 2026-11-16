@@ -86,6 +86,7 @@ edges:
 
 	var (
 		capturedPlacements *nebula.Table
+		capturedGeom       *nebula.Scene
 		capturedScene      nodes.Scene3DPayload
 	)
 	eng.SetTap(nebula.TapConfig{
@@ -95,6 +96,10 @@ edges:
 		case "table":
 			if tbl, ok := ev.Value.Table(); ok {
 				capturedPlacements = tbl
+			}
+		case "geom":
+			if scn, ok := ev.Value.Scene(); ok {
+				capturedGeom = scn
 			}
 		case "scene":
 			if raw, ok := ev.Value.JSON(); ok {
@@ -135,6 +140,16 @@ edges:
 
 	if capturedPlacements == nil || capturedPlacements.NumRows() != 4 {
 		t.Fatalf("expected 4 spatial placements in table, got %+v", capturedPlacements)
+	}
+	if capturedGeom == nil || capturedGeom.Format() != "nt3d" {
+		t.Fatalf("expected spatial.geom Scene(format=nt3d), got %+v", capturedGeom)
+	}
+	geomObjs, err := capturedGeom.Objects(ctx)
+	if err != nil || len(geomObjs) != 8 {
+		t.Fatalf("expected 8 lazy SceneObjects (4 panels + 4 bezels), got %d (err=%v)", len(geomObjs), err)
+	}
+	if thumb, err := capturedGeom.RenderPreviewFrame(ctx, 96, 64); err != nil || thumb == nil {
+		t.Fatalf("RenderPreviewFrame on spatial.geom failed: %v", err)
 	}
 	if len(capturedScene.Objects) != 4 {
 		t.Fatalf("expected 4 Scene3DObjects, got %d", len(capturedScene.Objects))

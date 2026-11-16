@@ -21,6 +21,10 @@ inlets:
     targets: [scene3d.yaw, spatial.yaw]
     description: Camera azimuth angle in degrees.
 outlets:
+  - name: geom
+    type: scene
+    target: spatial.geom
+    description: Lazy 3D Nebula Scene geometry for all projected screen panels and bezels.
   - name: scene
     type: json
     target: spatial.scene

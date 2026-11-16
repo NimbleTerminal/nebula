@@ -266,6 +266,22 @@ func (e *Engine) buildOutletTapEvent(
 				frm = readFrm
 			}
 		}
+	case nodegraph.BaseScene:
+		if scn, ok := val.Scene(); ok && scn != nil {
+			_, resolved := scn.ResolvedObjects()
+			explicitViewerTap := cfg.FullResNodes != nil && cfg.FullResNodes[nodeID]
+			if resolved || explicitViewerTap {
+				pw, ph := 256, 160
+				if explicitViewerTap {
+					pw, ph = 512, 320
+				} else if maxW > 0 && maxH > 0 {
+					pw, ph = maxW, maxH
+				}
+				if prevFrm, err := scn.RenderPreviewFrame(ctx, pw, ph); err == nil {
+					frm = prevFrm
+				}
+			}
+		}
 	}
 
 	tty, lines, summary, num, hasNum := FormatValuePreview(ctx, val, maxCols, maxRows)
@@ -473,6 +489,20 @@ func FormatValuePreview(
 		summary = fmt.Sprintf("GPU #%d · %d×%d %s", tex.ID, tex.Width, tex.Height, tex.Format)
 		lines = []string{fmt.Sprintf("texture<%s> #%d", tex.Format, tex.ID), fmt.Sprintf("%d×%d GPU", tex.Width, tex.Height)}
 		return strings.Join(lines, " · "), lines, summary, 0, false
+
+	case nodegraph.BaseScene:
+		scn, _ := val.Scene()
+		if scn == nil {
+			return "scene(nil)", []string{"scene(nil)"}, "scene(nil)", 0, false
+		}
+		objsCount := scn.ObjectCountHint()
+		if scn.Name() != "" {
+			summary = fmt.Sprintf("%s · %d objs", scn.Name(), objsCount)
+		} else {
+			summary = fmt.Sprintf("%d 3D objs", objsCount)
+		}
+		lines = []string{val.Type().String(), summary}
+		return strings.Join(lines, " · "), lines, summary, float64(objsCount), false
 
 	case nodegraph.BaseEvent:
 		payload, _ := val.EventPayload()

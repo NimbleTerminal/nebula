@@ -1,0 +1,122 @@
+version: 1
+name: m17-shader-scene
+description: Composable multi-pass WGSL Shadertoy chain with temporal ping-pong feedback, first-class 3D Nebula Scene geometry, and interactive 3D orbit camera routing.
+groups:
+  shader_chain:
+    label: Multi-Pass WGSL Shadertoy + Temporal Feedback
+    nodes: [caustics, prism]
+  stage_3d:
+    label: Zero-Readback 3D Scene & Orbit Viewer
+    nodes: [bloom, stage, view]
+nodes:
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.34
+      threshold: 0.66
+    ui:
+      x: 1120
+      y: 120
+      label: Prism Bloom
+  caustics:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let aspect = uni.resolution.x / max(1.0, uni.resolution.y);
+        let p = (uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0) * max(0.5, uni.params[0].x);
+        let q = rot2d(uni.time * 0.22) * p;
+        let warp = vec2<f32>(fbm(q + vec2<f32>(uni.time * 0.35, 0.0)), fbm(q + vec2<f32>(3.4, -uni.time * 0.28)));
+        let n = fbm(q * 1.8 + warp * (1.4 + uni.params[0].y));
+        let col = palette(n * 0.95 + length(p) * 0.18 - uni.time * 0.1);
+        return vec4<f32>(col * (0.35 + 0.85 * n), 1.0);
+      height: 240
+      p0: 2.6
+      p1: 0.55
+      speed: 1.1
+      width: 384
+    ui:
+      x: 300
+      y: 120
+      label: Caustic FBM Pass
+  prism:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let centered = uv - vec2<f32>(0.5);
+        let disp = uni.params[0].x * (0.5 + 0.5 * sin(uni.time * 1.8 + length(centered) * 8.0));
+        let r = sample0(uv + centered * disp).r;
+        let g = sample0(uv).g;
+        let b = sample0(uv - centered * disp).b;
+        let cur = vec3<f32>(r, g, b);
+        let prevUV = vec2<f32>(0.5) + rot2d(0.025) * (centered * 0.985);
+        let trail = sampleFeedback(prevUV).rgb;
+        return vec4<f32>(mix(cur, trail, clamp(uni.params[0].w, 0.0, 0.95)), 1.0);
+      feedback_mix: 0.55
+      height: 240
+      p0: 0.045
+      speed: 1
+      width: 384
+    ui:
+      x: 580
+      y: 120
+      label: Prism Feedback Trail
+  pulse:
+    type: source/timer@1
+    params:
+      immediate: true
+      interval: 60ms
+    ui:
+      x: 40
+      y: 120
+      label: 16Hz Frame Pulse
+  stage:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#060a14'
+      distance: 3.1
+      fov: 46
+      grid: true
+      height: 240
+      mesh: diorama
+      pitch: 20
+      spin: 4
+      width: 440
+      yaw: 28
+    ui:
+      x: 860
+      y: 120
+      label: 3D Diorama & Scene Stage
+  view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 84
+      max_rows: 26
+      mesh: quad
+      mode: discard
+      title: Nebula M17 · Multi-Pass WGSL Shadertoy + 3D Scene + Orbit Camera
+    ui:
+      x: 1380
+      y: 120
+      label: Interactive 3D Viewer
+edges:
+  - from: bloom.texture
+    to: view.texture
+  - from: caustics.texture
+    to: prism.ch0
+  - from: prism.texture
+    to: prism.feedback
+    kind: frame
+  - from: prism.texture
+    to: stage.albedo
+  - from: pulse.tick
+    to: caustics.trigger
+  - from: pulse.tick
+    to: stage.trigger
+  - from: stage.texture
+    to: bloom.texture

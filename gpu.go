@@ -101,6 +101,16 @@ type GPUHost interface {
 	// RenderScene3D renders an nt3d 3D scene into a new GPU-resident TextureHandle.
 	RenderScene3D(ctx context.Context, outlet string, spec GPUScene3DSpec) (TextureHandle, error)
 
+	// ValidateShader statically validates WGSL syntax, lowering, and types via naga.
+	ValidateShader(wgsl string) error
+
+	// RunShader compiles/caches and dispatches a custom WGSL fragment or compute
+	// shader into a new GPU-resident TextureHandle.
+	RunShader(ctx context.Context, outlet string, spec GPUShaderSpec) (TextureHandle, error)
+
+	// UploadFrame uploads an immutable CPU Frame into a GPU-resident TextureHandle.
+	UploadFrame(ctx context.Context, outlet string, frm *Frame) (TextureHandle, error)
+
 	// ReadTexture downloads a GPU-resident TextureHandle into an immutable CPU Frame.
 	ReadTexture(ctx context.Context, tex TextureHandle) (*Frame, error)
 }
@@ -189,6 +199,7 @@ type GPURuntime struct {
 	compState     wgpuComputeState
 	filtState     wgpuFilterState
 	uvCompState   wgpuCompositeState
+	shaderState   wgpuShaderState
 
 	textures      map[uint64]*gpuTextureEntry
 	producerRings map[string][]uint64
@@ -332,6 +343,10 @@ func (g *GPURuntime) Close() error {
 		_ = g.uvCompState.uvScratch.Close()
 		g.uvCompState.uvScratch = nil
 	}
+	if g.shaderState.dummyTex != nil {
+		_ = g.shaderState.dummyTex.Close()
+		g.shaderState.dummyTex = nil
+	}
 
 	r := g.renderer
 	sceneSess := g.sceneSession
@@ -340,6 +355,7 @@ func (g *GPURuntime) Close() error {
 	comp := g.compState
 	filt := g.filtState
 	uvComp := g.uvCompState
+	shState := g.shaderState
 
 	g.renderer = nil
 	g.sceneSession = nil
@@ -348,6 +364,7 @@ func (g *GPURuntime) Close() error {
 	g.compState = wgpuComputeState{}
 	g.filtState = wgpuFilterState{}
 	g.uvCompState = wgpuCompositeState{}
+	g.shaderState = wgpuShaderState{}
 	g.mu.Unlock()
 
 	if softRend != nil {
@@ -358,6 +375,7 @@ func (g *GPURuntime) Close() error {
 			releaseComputeState(&comp)
 			releaseFilterState(&filt)
 			releaseCompositeState(&uvComp)
+			releaseShaderState(&shState)
 			if uvSess != nil {
 				_ = uvSess.Close()
 			}
@@ -1229,6 +1247,27 @@ func (h *scopedGPUHost) RenderScene3D(ctx context.Context, outlet string, spec G
 		return TextureHandle{}, err
 	}
 	return h.runtime.RenderScene3D(ctx, h.producerKey(outlet), spec)
+}
+
+func (h *scopedGPUHost) ValidateShader(wgsl string) error {
+	if err := h.Authorized(); err != nil {
+		return err
+	}
+	return ValidateWGSL(wgsl)
+}
+
+func (h *scopedGPUHost) RunShader(ctx context.Context, outlet string, spec GPUShaderSpec) (TextureHandle, error) {
+	if err := h.Authorized(); err != nil {
+		return TextureHandle{}, err
+	}
+	return h.runtime.RunShader(ctx, h.producerKey(outlet), spec)
+}
+
+func (h *scopedGPUHost) UploadFrame(_ context.Context, _ string, frm *Frame) (TextureHandle, error) {
+	if err := h.Authorized(); err != nil {
+		return TextureHandle{}, err
+	}
+	return h.runtime.UploadFrame(frm, "rgba8")
 }
 
 func (h *scopedGPUHost) ReadTexture(ctx context.Context, tex TextureHandle) (*Frame, error) {

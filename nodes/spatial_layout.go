@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"math"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"nimbleterminal.dev/nt3d"
+	nt3dmath "nimbleterminal.dev/nt3d/math"
 	"nimbleterminal.dev/ntlayout"
 	"nimbleterminal.dev/ntlayout/px"
 	"nimbleterminal.dev/ntlayout/spatial"
@@ -106,6 +108,7 @@ func SpatialLayoutDescriptor() nebula.NodeDescriptor {
 			Outlets: []nodegraph.PortDef{
 				{Name: "scene", Type: nodegraph.TypeJSON, Description: "Declarative Scene3DPayload JSON (objects with panel/quad transforms and uv_rect crops) for gpu/scene3d@1.scene."},
 				{Name: "table", Type: nodegraph.TypeTable, Description: "Columnar table of projected 3D panel positions, meter dimensions, UV sub-rects, and recommended DPI."},
+				{Name: "geom", Type: nodegraph.TypeScene, Description: "First-class 3D Nebula Scene (panels + 3D bezels + UV sub-rects) for gpu/scene3d@1.geometry and Studio 3D wire taps."},
 			},
 			Params: []nodegraph.ParamDef{
 				{
@@ -364,12 +367,18 @@ func (n *SpatialLayoutNode) OnInput(
 	var yawOvr, pitchOvr *float64
 	if cv, ok := state.Get("camera"); ok {
 		if raw, ok := cv.Bytes(); ok && len(raw) > 0 {
-			y, p, cErr := parseCameraYawPitchJSON(raw)
+			pose, cErr := nebula.ParseCamera3DPose(raw)
 			if cErr != nil {
 				return cErr
 			}
-			yawOvr = y
-			pitchOvr = p
+			if pose.Yaw != nil {
+				clamped := math.Max(-360.0, math.Min(360.0, *pose.Yaw))
+				yawOvr = &clamped
+			}
+			if pose.Pitch != nil {
+				clamped := math.Max(-89.0, math.Min(89.0, *pose.Pitch))
+				pitchOvr = &clamped
+			}
 		}
 	}
 	if yv, ok := state.Get("yaw"); ok {
@@ -439,12 +448,24 @@ func (n *SpatialLayoutNode) OnInput(
 		return err
 	}
 
+	geomScene, err := n.buildNebulaScene(panels, placements)
+	if err != nil {
+		return err
+	}
+	geomVal, err := nebula.SceneValue(geomScene)
+	if err != nil {
+		return err
+	}
+
 	n.mu.Lock()
 	n.lastSceneJSON = sceneRaw
 	n.lastPlacements = placements
 	n.mu.Unlock()
 
 	if err := out.Emit(ctx, "table", tblVal); err != nil {
+		return err
+	}
+	if err := out.Emit(ctx, "geom", geomVal); err != nil {
 		return err
 	}
 	return out.Emit(ctx, "scene", sceneVal)
@@ -748,36 +769,93 @@ func buildPlacementsTable(panels []projectedPanel) (*nebula.Table, error) {
 	})
 }
 
-func parseCameraYawPitchJSON(raw []byte) (*float64, *float64, error) {
-	if len(raw) > 8*1024 {
-		return nil, nil, fmt.Errorf("%w: camera JSON exceeds 8192 bytes", nebula.ErrInvalidValue)
+func (n *SpatialLayoutNode) buildNebulaScene(
+	panels []projectedPanel,
+	placements []spatial.PanelPlacement,
+) (*nebula.Scene, error) {
+	panelsCopy := append([]projectedPanel(nil), panels...)
+	placementsCopy := append([]spatial.PanelPlacement(nil), placements...)
+	panelScale := n.cfg.panelScale
+	shape := n.cfg.shape
+	unlit := n.cfg.unlit
+
+	hint := len(panelsCopy)
+	if shape == "panel" {
+		hint *= 2
 	}
-	var pose struct {
-		Yaw   *float64 `json:"yaw"`
-		Pitch *float64 `json:"pitch"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
-	if err := dec.Decode(&pose); err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid camera JSON: %v", nebula.ErrInvalidValue, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, nil, fmt.Errorf("%w: trailing tokens in camera JSON", nebula.ErrInvalidValue)
-	}
-	var yawOut, pitchOut *float64
-	if pose.Yaw != nil {
-		if math.IsNaN(*pose.Yaw) || math.IsInf(*pose.Yaw, 0) {
-			return nil, nil, fmt.Errorf("%w: non-finite camera yaw", nebula.ErrInvalidValue)
+
+	return nebula.NewLazyScene(nebula.SceneOptions{
+		Format:          "nt3d",
+		Name:            "spatial_wall",
+		Payload:         placementsCopy,
+		ObjectCountHint: hint,
+	}, func(ctx context.Context) ([]nebula.SceneObject, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		clamped := math.Max(-360.0, math.Min(360.0, *pose.Yaw))
-		yawOut = &clamped
-	}
-	if pose.Pitch != nil {
-		if math.IsNaN(*pose.Pitch) || math.IsInf(*pose.Pitch, 0) {
-			return nil, nil, fmt.Errorf("%w: non-finite camera pitch", nebula.ErrInvalidValue)
+		var bezelG nt3d.Geometry
+		if shape == "panel" {
+			var err error
+			bezelG, err = nt3d.BuildCuboid(nt3d.Cuboid{
+				Size:     nt3dmath.Vec3{X: 1.03, Y: 1.03, Z: 0.04},
+				Color:    color.RGBA{R: 30, G: 41, B: 59, A: 255},
+				Material: &nt3d.Material{Specular: 0.55, Shininess: 64},
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
-		clamped := math.Max(-89.0, math.Min(89.0, *pose.Pitch))
-		pitchOut = &clamped
-	}
-	return yawOut, pitchOut, nil
+
+		objs := make([]nebula.SceneObject, 0, hint)
+		panelCol := color.RGBA{R: 94, G: 212, B: 255, A: 255}
+		for _, p := range panelsCopy {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			pl := p.placement
+			wMeters := max(pl.SizeMeters.Width*panelScale, 0.025)
+			hMeters := max(pl.SizeMeters.Height*panelScale, 0.025)
+			mat := spatial.BasisTransform(pl.Position, pl.Right, pl.Up, pl.Normal, wMeters, hMeters, 1.0)
+			xform := nt3dmath.Mat4{
+				mat[0], mat[1], mat[2], 0,
+				mat[4], mat[5], mat[6], 0,
+				mat[8], mat[9], mat[10], 0,
+				mat[12], mat[13], mat[14], 1,
+			}
+
+			geom, err := buildShapeGeometry("quad", panelCol)
+			if err != nil {
+				return nil, err
+			}
+			geom = remapGeometryUVRect(geom, p.uvRect)
+			if unlit {
+				if geom.Material == nil {
+					geom.Material = &nt3d.Material{Unlit: true}
+				} else {
+					cp := *geom.Material
+					cp.Unlit = true
+					geom.Material = &cp
+				}
+			}
+
+			objs = append(objs, nebula.SceneObject{
+				Name:      p.name,
+				Geometry:  geom,
+				Transform: xform,
+				Color:     panelCol,
+				Textured:  true,
+			})
+			if shape == "panel" {
+				bezelXform := xform.Mul(nt3dmath.Translation(nt3dmath.Vec3{Z: -0.024}))
+				objs = append(objs, nebula.SceneObject{
+					Name:      p.name + "_bezel",
+					Geometry:  bezelG,
+					Transform: bezelXform,
+					Color:     color.RGBA{R: 30, G: 41, B: 59, A: 255},
+					Textured:  false,
+				})
+			}
+		}
+		return objs, nil
+	})
 }

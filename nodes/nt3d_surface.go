@@ -37,6 +37,8 @@ func NT3DSurfaceDescriptor() nebula.NodeDescriptor {
 			Description: "Presents GPU-resident textures and interactive/animated 3D nt3d scenes to the terminal (WebGPU, software, or wireframe).",
 			Inlets: []nodegraph.PortDef{
 				{Name: "texture", Type: textureRGBA8Type, Description: "GPU-resident RGBA8 texture to display or map onto 3D geometry (hot)."},
+				{Name: "geometry", Type: nodegraph.TypeScene, Description: "Optional 3D Nebula Scene geometry override (hot)."},
+				{Name: "camera", Type: nodegraph.TypeJSON, Description: "Interactive 3D orbit/pan/zoom Camera3DPose JSON override (hot)."},
 				{Name: "scene", Type: nodegraph.TypeJSON, Description: "Optional declarative 3D scene/camera JSON payload (hot)."},
 				{Name: "trigger", Type: nodegraph.TypeEvent, Description: "Advances 3D camera orbit and renders a frame (hot)."},
 				{Name: "columns", Type: nodegraph.TypeNumber, Description: "Terminal cell width override 8..240 (cold)."},
@@ -166,10 +168,12 @@ func NT3DSurfaceDescriptor() nebula.NodeDescriptor {
 			Backends: []string{nebula.BackendName},
 		},
 		InletHot: map[string]bool{
-			"texture": true,
-			"scene":   true,
-			"trigger": true,
-			"columns": false,
+			"texture":  true,
+			"geometry": true,
+			"camera":   true,
+			"scene":    true,
+			"trigger":  true,
+			"columns":  false,
 		},
 		FrameBound: true,
 		Factory:    newNT3DSurfaceNode,
@@ -259,6 +263,24 @@ func (s *NT3DSurface) OnFrame(
 		inTex = t
 	}
 
+	var customScene *nebula.Scene
+	if gv, ok := state.Get("geometry"); ok {
+		if scn, ok := gv.Scene(); ok && scn != nil {
+			customScene = scn
+		}
+	}
+
+	var camPose *nebula.Camera3DPose
+	if cv, ok := state.Get("camera"); ok {
+		if raw, ok := cv.Bytes(); ok && len(raw) > 0 {
+			parsedCam, err := nebula.ParseCamera3DPose(raw)
+			if err != nil {
+				return err
+			}
+			camPose = &parsedCam
+		}
+	}
+
 	var payload *Scene3DPayload
 	if sv, ok := state.Get("scene"); ok {
 		if raw, ok := sv.Bytes(); ok && len(raw) > 0 {
@@ -271,7 +293,7 @@ func (s *NT3DSurface) OnFrame(
 	}
 
 	_, hasTrigger := state.Get("trigger")
-	if !hasTex && payload == nil && !hasTrigger {
+	if !hasTex && payload == nil && customScene == nil && camPose == nil && !hasTrigger {
 		return nil
 	}
 
@@ -289,7 +311,7 @@ func (s *NT3DSurface) OnFrame(
 
 	// Determine whether we are presenting a pre-rendered GPU texture fullscreen
 	// ("quad" with no 3D scene override and non-wireframe) or evaluating a 3D nt3d scene.
-	presentQuad := hasTex && s.sceneCfg.mesh == "quad" && payload == nil && s.renderer != "wireframe"
+	presentQuad := hasTex && s.sceneCfg.mesh == "quad" && payload == nil && customScene == nil && camPose == nil && s.renderer != "wireframe"
 
 	if presentQuad {
 		if s.mode == "discard" {
@@ -311,7 +333,7 @@ func (s *NT3DSurface) OnFrame(
 
 	// 3D nt3d scene path (wireframe, software, or WebGPU).
 	if s.renderer == "wireframe" {
-		litFrame, _, err := buildNT3DSceneFrames(s.sceneCfg, step, payload, nil, nil, false, nil)
+		litFrame, _, err := buildNT3DSceneFramesWithScene(ctx, s.sceneCfg, step, payload, customScene, camPose, nil, nil, false, nil)
 		if err != nil {
 			return err
 		}
@@ -358,7 +380,7 @@ func (s *NT3DSurface) OnFrame(
 				return err
 			}
 		}
-		litFrame, _, err := buildNT3DSceneFrames(s.sceneCfg, step, payload, nil, nil, false, softTex)
+		litFrame, _, err := buildNT3DSceneFramesWithScene(ctx, s.sceneCfg, step, payload, customScene, camPose, nil, nil, false, softTex)
 		if err != nil {
 			return err
 		}
@@ -383,7 +405,7 @@ func (s *NT3DSurface) OnFrame(
 		_ = st
 	}
 
-	litFrame, uvFrame, err := buildNT3DSceneFrames(s.sceneCfg, step, payload, nil, nil, hasTex, nil)
+	litFrame, uvFrame, err := buildNT3DSceneFramesWithScene(ctx, s.sceneCfg, step, payload, customScene, camPose, nil, nil, hasTex, nil)
 	if err != nil {
 		return err
 	}
@@ -400,7 +422,7 @@ func (s *NT3DSurface) OnFrame(
 			if tErr != nil {
 				return nt3d.Frame{}, tErr
 			}
-			frm, _, bErr := buildNT3DSceneFrames(s.sceneCfg, step, payload, nil, nil, false, tex3d)
+			frm, _, bErr := buildNT3DSceneFramesWithScene(ctx, s.sceneCfg, step, payload, customScene, camPose, nil, nil, false, tex3d)
 			return frm, bErr
 		},
 	})

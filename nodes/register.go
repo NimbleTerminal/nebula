@@ -25,6 +25,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		HNTypesetterDescriptor(),
 		WASMHNTypesetterDescriptor(),
 		GPUComputeDescriptor(),
+		GPUShaderDescriptor(),
 		GPUFilterDescriptor(),
 		GPUScene3DDescriptor(),
 		NTHTMLSurfaceDescriptor(),

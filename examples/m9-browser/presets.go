@@ -39,6 +39,9 @@ var subgraphsStudioYAML []byte
 //go:embed layout-apps-studio.yaml
 var layoutAppsStudioYAML []byte
 
+//go:embed shader-lab-studio.yaml
+var shaderLabStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -55,6 +58,13 @@ var presets = []Preset{
 		Title:       "WebGPU Compute & 3D Diorama Studio",
 		Description: "Zero-readback WGSL plasma compute -> nt3d 3D diorama -> bloom -> surface/nt3d (WebGPU or CPU fallback).",
 		SpecYAML:    gpu3DStudioYAML,
+		Grants:      []string{"gpu"},
+	},
+	{
+		ID:          "shader-lab",
+		Title:       "Composable WGSL Shadertoy & 3D Orbit Studio",
+		Description: "Multi-pass gpu/shader@1 with temporal ping-pong feedback -> 3D diorama -> bloom + mouse-drag 3D orbit camera.",
+		SpecYAML:    shaderLabStudioYAML,
 		Grants:      []string{"gpu"},
 	},
 	{
@@ -117,7 +127,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, shader-lab, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
