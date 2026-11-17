@@ -21,11 +21,11 @@ nodes:
         let n = fbm(q * 1.9 + warp * (1.35 + uni.params[0].y));
         let col = palette(n * 0.92 + length(p) * 0.2 - uni.time * 0.09);
         return vec4<f32>(col * (0.36 + 0.86 * n), 1.0);
-      height: 220
+      height: 144
       p0: 2.4
       p1: 0.55
       speed: 1.15
-      width: 360
+      width: 256
     ui:
       x: 280
       y: 120
@@ -56,10 +56,10 @@ nodes:
         let trail = sampleFeedback(prevUV).rgb;
         return vec4<f32>(mix(cur, trail, clamp(uni.params[0].w, 0.0, 0.95)), 1.0);
       feedback_mix: 0.58
-      height: 220
+      height: 144
       p0: 0.04
       speed: 1
-      width: 360
+      width: 256
     ui:
       x: 560
       y: 120
@@ -81,11 +81,11 @@ nodes:
       distance: 3
       fov: 46
       grid: true
-      height: 220
+      height: 162
       mesh: diorama
       pitch: 20
       spin: 4
-      width: 420
+      width: 288
       yaw: 26
     ui:
       x: 840

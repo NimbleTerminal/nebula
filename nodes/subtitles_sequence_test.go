@@ -109,17 +109,26 @@ edges:
 	runDone := make(chan error, 1)
 	go func() { runDone <- eng.Run(ctx) }()
 
-	// Trigger deterministic emission and drain via Barrier.
+	rawSub, _ := eng.Node("srt")
+	subNode, ok := rawSub.(*nodes.SubtitleSourceNode)
+	if !ok || subNode == nil {
+		t.Fatalf("expected *nodes.SubtitleSourceNode on srt")
+	}
+	// Wait for initial startup emission (or trigger deterministically) and drain via Barrier.
+	for range 200 {
+		if err := eng.Barrier(ctx); err != nil {
+			t.Fatalf("Barrier: %v", err)
+		}
+		if subNode.LastTable() != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if err := eng.SendInput(ctx, "srt", "trigger", nebula.BangValue()); err != nil {
 		t.Fatalf("SendInput srt.trigger: %v", err)
 	}
 	if err := eng.Barrier(ctx); err != nil {
 		t.Fatalf("Barrier: %v", err)
-	}
-	rawSub, _ := eng.Node("srt")
-	subNode, ok := rawSub.(*nodes.SubtitleSourceNode)
-	if !ok || subNode == nil {
-		t.Fatalf("expected *nodes.SubtitleSourceNode on srt")
 	}
 	tbl := subNode.LastTable()
 	if tbl == nil || tbl.NumRows() != 2 {
@@ -289,8 +298,10 @@ edges:
 
 			clk := nebula.NewManualClock(time.Date(2026, 11, 13, 16, 0, 0, 0, time.UTC))
 			var (
-				mu     sync.Mutex
-				events []nebula.FrameRenderEvent
+				mu             sync.Mutex
+				events         []nebula.FrameRenderEvent
+				gotCues        bool
+				gotInitialMode bool
 			)
 
 			eng, err := nebula.NewEngine(spec, nodes.DefaultCatalog(), nebula.EngineOptions{
@@ -299,6 +310,22 @@ edges:
 					GPUBackend: backend,
 				},
 				Clock: clk,
+				Tap: nebula.TapConfig{
+					WatchedNodes: map[string]string{
+						"srt":       "cues",
+						"mode_flip": "value",
+					},
+				},
+				OnTap: func(ev nebula.OutletTapEvent) {
+					mu.Lock()
+					if ev.NodeID == "srt" && ev.Outlet == "cues" {
+						gotCues = true
+					}
+					if ev.NodeID == "mode_flip" && ev.Outlet == "value" {
+						gotInitialMode = true
+					}
+					mu.Unlock()
+				},
 				OnRender: func(ev nebula.FrameRenderEvent) {
 					if ev.NodeID == "stage_out" && ev.Frame != nil {
 						mu.Lock()
@@ -316,9 +343,24 @@ edges:
 			runDone := make(chan error, 1)
 			go func() { runDone <- eng.Run(ctx) }()
 
-			if err := eng.Barrier(ctx); err != nil {
-				t.Fatalf("initial Barrier: %v", err)
+			// Wait until both independent SourceNode startup emissions (srt.cues and
+			// mode_flip.value) have been delivered to the coordinator before stepping PTS.
+			waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+			for {
+				if err := eng.Barrier(waitCtx); err != nil {
+					waitCancel()
+					t.Fatalf("initial Barrier: %v", err)
+				}
+				mu.Lock()
+				ready := gotCues && gotInitialMode
+				mu.Unlock()
+				if ready {
+					break
+				}
+				time.Sleep(time.Millisecond)
 			}
+			waitCancel()
+			eng.ClearTap()
 
 			stepAt := func(ptsSec float64) nebula.FrameRenderEvent {
 				t.Helper()

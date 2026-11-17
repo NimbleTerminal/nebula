@@ -15,6 +15,7 @@ import (
 	"image/color"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -835,6 +836,24 @@ func (m *Model) waitNextEngineEvent() tea.Cmd {
 	runCtx := m.runCtx
 	notify := m.pump.notify
 	return func() tea.Msg {
+		if runtime.GOOS == "js" {
+			// Coalesce burst emissions (~60 Hz ceiling) via a host JS macrotask so Go's
+			// js/wasm scheduler always yields back to browser/Node I/O between redraws.
+			if err := nebula.SleepYield(runCtx, 16*time.Millisecond); err != nil {
+				return nil
+			}
+			select {
+			case <-runCtx.Done():
+				return nil
+			case <-notify:
+				return pumpTickMsg{}
+			default:
+			}
+			if err := nebula.SleepYield(runCtx, 100*time.Millisecond); err != nil {
+				return nil
+			}
+			return pumpTickMsg{}
+		}
 		select {
 		case <-runCtx.Done():
 			return nil

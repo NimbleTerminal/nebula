@@ -60,8 +60,9 @@ type ToggleTransformNode struct {
 	values      []string
 	emitInitial bool
 
-	mu    sync.Mutex
-	index int
+	mu         sync.Mutex
+	index      int
+	interacted bool
 }
 
 func newToggleTransformNode(init nebula.NodeInit) (nebula.Node, error) {
@@ -108,6 +109,10 @@ func (n *ToggleTransformNode) emitState(ctx context.Context, idx int, out nebula
 func (n *ToggleTransformNode) Run(ctx context.Context, out nebula.Emitter) error {
 	if n.emitInitial {
 		n.mu.Lock()
+		if n.interacted {
+			n.mu.Unlock()
+			return nil
+		}
 		idx := n.index
 		n.mu.Unlock()
 		if err := n.emitState(ctx, idx, out); err != nil {
@@ -141,6 +146,7 @@ func (n *ToggleTransformNode) OnInput(
 		n.mu.Unlock()
 		return nil
 	}
+	n.interacted = true
 	idx := n.index
 	n.mu.Unlock()
 	return n.emitState(ctx, idx, out)

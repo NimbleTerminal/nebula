@@ -28,8 +28,8 @@ import (
 
 // Default and ceiling bounds for MCP runtime execution ("run" tool).
 const (
-	DefaultRunTimeout      = 3 * time.Second
-	MaxAllowedRunDuration  = 15 * time.Second
+	DefaultRunTimeout      = 10 * time.Second
+	MaxAllowedRunDuration  = 30 * time.Second
 	MaxManualFrames        = 600
 	MaxCapturedLogBytes    = 64 * 1024
 	MaxCapturedSurfaceText = 64 * 1024
@@ -390,7 +390,7 @@ func (s *Server) registerRunTool() {
 				},
 				"timeout_ms": map[string]any{
 					"type":        "integer",
-					"description": "Maximum execution duration in milliseconds (bounded by host MaxRunDuration, max 15000).",
+					"description": "Maximum execution duration in milliseconds (bounded by host MaxRunDuration, max 30000).",
 				},
 				"max_frames": map[string]any{
 					"type":        "integer",

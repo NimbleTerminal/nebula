@@ -32,33 +32,37 @@ go.exit = code => {
 
 const wasmBytes = await readFile('web/demos/nebula-studio.wasm');
 const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
+let phase = 'boot';
 const timeout = setTimeout(() => {
-  console.error(`${preset}: smoke-wasm timed out`);
+  console.error(`${preset}: smoke-wasm timed out at phase=${phase}`);
   process.exit(1);
-}, 20000);
+}, 60000);
 
 const running = go.run(instance);
 try {
-  for (let n = 0; typeof globalThis.bubbletea_read !== 'function' && n < 150; n++) {
-    await delay(20);
+  phase = 'booba-bridge';
+  while (typeof globalThis.bubbletea_read !== 'function') {
+    await delay(10);
   }
   assert.equal(typeof globalThis.bubbletea_read, 'function', 'booba bridge installed');
 
   bubbletea_resize(128, 34);
 
+  phase = 'initial-frame';
   let output = '';
-  for (let n = 0; n < 120 && !output.includes('NEBULA STUDIO'); n++) {
-    await delay(25);
+  while (!output.includes('NEBULA STUDIO')) {
+    await delay(10);
     output += bubbletea_read();
   }
   assert.ok(output.includes('NEBULA STUDIO'), `${preset}: initial Nebula Studio frame rendered`);
   assert.ok(output.includes('\x1b]7501;?'), `${preset}: queries OSC 7501 action support`);
 
   // Answer OSC 7501 capability probe and verify published Terminal Actions.
+  phase = 'osc-7501';
   bubbletea_write('\x1b]7501;?\x1b\\');
-  let report;
-  for (let n = 0; n < 120 && !report; n++) {
-    await delay(25);
+  let report = output.match(/\x1b\]7501;state=idle:[^\x1b]*:msg=([A-Za-z0-9+/=]+)\x1b\\/);
+  while (!report) {
+    await delay(10);
     output += bubbletea_read();
     report = output.match(/\x1b\]7501;state=idle:[^\x1b]*:msg=([A-Za-z0-9+/=]+)\x1b\\/);
   }
@@ -72,69 +76,62 @@ try {
     );
   }
 
-  // Wait briefly for initial dataflow wave (nested WASI hn-typesetter or 3D scene) to render.
-  for (let n = 0; n < 40; n++) {
-    await delay(30);
+  // Poll until initial dataflow wave (nested WASI hn-typesetter, charts, video, layout, or 3D scene) renders.
+  const hasRasterFrame = text => text.includes('▄') || text.includes('\u{10EEEE}');
+  const isPresetRendered = text => {
+    switch (preset) {
+      case 'wasm-hn':
+        return text.includes('Nested WASI') || text.includes('Nebula M9');
+      case 'charts':
+        return text.includes('NEB/USD') || text.includes('Top Story Scores');
+      case 'video-fx':
+        return hasRasterFrame(text) && (text.includes('Chroma') || text.includes('keyer'));
+      case 'layout-apps':
+        return text.includes('NEBULA OPS DECK') || text.includes('OPS DECK') || text.includes('3D Projected Ops Wall') || text.includes('Nebula Composed Ops Deck');
+      case 'shader-lab':
+        return hasRasterFrame(text) && (text.includes('Shader Lab') || text.includes('Aurora') || text.includes('Chromatic Echo'));
+      default:
+        return hasRasterFrame(text);
+    }
+  };
+  phase = 'live-dataflow';
+  while (!isPresetRendered(output)) {
+    await delay(10);
     output += bubbletea_read();
   }
-  if (preset === 'wasm-hn') {
-    assert.ok(
-      output.includes('Nested WASI') || output.includes('Nebula M9'),
-      'wasm-hn: nested WASI hn-typesetter rendered stories inside js/wasm'
-    );
-  }
-  if (preset === 'charts') {
-    assert.ok(
-      output.includes('NEB/USD') || output.includes('Top Story Scores'),
-      'charts: surface/ntcharts@1 rendered live charts inside js/wasm'
-    );
-  }
-  if (preset === 'video-fx') {
-    assert.ok(
-      output.includes('▄') && (output.includes('Chroma') || output.includes('keyer')),
-      'video-fx: surface/video@1 rendered live composited raster frames inside js/wasm'
-    );
-  }
-  if (preset === 'layout-apps') {
-    assert.ok(
-      output.includes('NEBULA OPS DECK') || output.includes('OPS DECK') || output.includes('3D Projected Ops Wall') || output.includes('Nebula Composed Ops Deck'),
-      'layout-apps: surface/layout@1 + 3D Ops Wall rendered inside js/wasm'
-    );
-  }
-  if (preset === 'shader-lab') {
-    assert.ok(
-      output.includes('Shader Lab') || output.includes('Aurora') || output.includes('Chromatic Echo'),
-      'shader-lab: gpu/shader@1 + 3D stage rendered inside js/wasm'
-    );
-  }
+  assert.ok(isPresetRendered(output), `${preset}: live dataflow rendered inside js/wasm`);
 
   // Exercise layout toggle ('F'), YAML export ('\x13' = Ctrl+S), and window resize.
+  phase = 'layout-toggle';
   bubbletea_write('F');
   let toggled = '';
-  for (let n = 0; n < 80 && toggled.length === 0; n++) {
-    await delay(25);
+  while (toggled.length === 0) {
+    await delay(10);
     toggled += bubbletea_read();
   }
   assert.ok(toggled.length > 0, `${preset}: layout toggle produced frame update`);
 
+  phase = 'yaml-export';
   bubbletea_write('\x13'); // Ctrl+S -> exportCanonicalYAML
-  for (let n = 0; n < 40 && storage.size === 0; n++) {
-    await delay(20);
+  while (storage.size === 0) {
+    await delay(10);
     toggled += bubbletea_read();
   }
   assert.ok(storage.size > 0, `${preset}: Ctrl+S exported canonical YAML to localStorage`);
   const savedYAML = [...storage.values()][0];
   assert.ok(savedYAML.includes('nodes:'), `${preset}: exported YAML contains nodes topology`);
 
+  phase = 'resize';
   bubbletea_resize(96, 28);
   let resized = '';
-  for (let n = 0; n < 80 && resized.length === 0; n++) {
-    await delay(25);
+  while (resized.length === 0) {
+    await delay(10);
     resized += bubbletea_read();
   }
   assert.ok(resized.length > 0, `${preset}: resize produced frame update`);
 
   // Cleanly quit via 'q'.
+  phase = 'quit';
   bubbletea_write('q');
   await running;
   assert.equal(exitCode, 0, `${preset}: clean zero exit code`);

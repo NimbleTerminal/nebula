@@ -98,11 +98,21 @@ func (n *httpSourceNode) Run(ctx context.Context, out nebula.Emitter) error {
 		return nil
 	}
 
-	var pollCh <-chan time.Time
+	var pollCh <-chan struct{}
 	if n.poll > 0 {
-		ticker := time.NewTicker(n.poll)
-		defer ticker.Stop()
-		pollCh = ticker.C
+		ch := make(chan struct{}, 1)
+		pollCh = ch
+		go func() {
+			for {
+				if err := nebula.SleepYield(ctx, n.poll); err != nil {
+					return
+				}
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+		}()
 	}
 
 	for {

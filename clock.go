@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -60,40 +61,53 @@ func (c *TickerClock) Interval() time.Duration {
 // Start implements Clock.
 func (c *TickerClock) Start(ctx context.Context) <-chan FrameTick {
 	interval := c.Interval()
+	minYield := time.Millisecond
+	if runtime.GOOS == "js" {
+		// In single-threaded GOOS=js GOARCH=wasm, Go's exports.resume() only yields
+		// back to the JavaScript event loop when all timers are strictly in the
+		// future. Guaranteeing a >= 16ms post-tick sleep prevents CPU-heavy frames
+		// from starving browser requestAnimationFrame / Node I/O timers.
+		minYield = min(interval, 16*time.Millisecond)
+	}
 	ch := make(chan FrameTick, 1)
 	go func() {
 		defer close(ch)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		last := time.Now()
+		nextTick := last.Add(interval)
+		wait := interval
 		var seq uint64
 		for {
-			select {
-			case <-ctx.Done():
+			if err := SleepYield(ctx, wait); err != nil {
 				return
-			case now := <-ticker.C:
-				seq++
-				tick := FrameTick{
-					Seq:   seq,
-					At:    now,
-					Delta: now.Sub(last),
+			}
+			now := time.Now()
+			seq++
+			tick := FrameTick{
+				Seq:   seq,
+				At:    now,
+				Delta: now.Sub(last),
+			}
+			last = now
+			// Coalesce if the consumer is momentarily busy so the wall-clock
+			// goroutine never blocks indefinitely.
+			select {
+			case ch <- tick:
+			default:
+				select {
+				case <-ch:
+				default:
 				}
-				last = now
-				// Coalesce if the consumer is momentarily busy so the wall-clock
-				// goroutine never blocks indefinitely.
 				select {
 				case ch <- tick:
-				default:
-					select {
-					case <-ch:
-					default:
-					}
-					select {
-					case ch <- tick:
-					case <-ctx.Done():
-						return
-					}
+				case <-ctx.Done():
+					return
 				}
+			}
+			nextTick = nextTick.Add(interval)
+			wait = time.Until(nextTick)
+			if wait < minYield {
+				wait = minYield
+				nextTick = now.Add(wait)
 			}
 		}
 	}()

@@ -98,7 +98,7 @@ func (h *ExtismNodeHost) Compile(ctx context.Context, cfg WASMModuleConfig) (WAS
 	}
 	h.mu.Unlock()
 
-	rtCfg := wazero.NewRuntimeConfig().
+	rtCfg := baseWazeroRuntimeConfig().
 		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(maxPages)
 

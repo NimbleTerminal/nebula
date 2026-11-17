@@ -248,9 +248,10 @@ func (g *GPURuntime) ensureInitLocked(ctx context.Context) error {
 	}
 
 	r, err := ntgpuimage.New(ctx, ntgpuimage.Options{
-		Width:  16,
-		Height: 16,
-		Label:  "nebula",
+		Width:           16,
+		Height:          16,
+		Label:           "nebula",
+		PowerPreference: gputypes.PowerPreferenceHighPerformance,
 	})
 	if err != nil {
 		if mode == GPUBackendWGPU {
@@ -266,6 +267,17 @@ func (g *GPURuntime) ensureInitLocked(ctx context.Context) error {
 	}
 
 	info := r.AdapterInfo()
+	if mode == GPUBackendAuto && info.DeviceType == gputypes.DeviceTypeCPU {
+		// Reject CPU Vulkan emulators (such as Mesa llvmpipe/lavapipe on headless
+		// Linux CI VMs) in auto mode and fall back to Nebula's deterministic pure-Go
+		// software backend, matching nt3d's GPU setup policy.
+		_ = r.Close()
+		g.activeMode = GPUBackendSoftware
+		g.adapterName = "software-cpu"
+		g.softSceneRend = nt3d.NewSoftwareRenderer()
+		g.initialized = true
+		return nil
+	}
 	name := info.Name
 	if name == "" {
 		name = "wgpu-adapter"

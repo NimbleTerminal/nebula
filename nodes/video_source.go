@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -381,22 +382,43 @@ func (n *VideoSourceNode) Run(ctx context.Context, out nebula.Emitter) error {
 	if interval < time.Millisecond {
 		interval = time.Millisecond
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	minYield := min(interval, time.Millisecond)
+	if runtime.GOOS == "js" {
+		minYield = min(interval, 16*time.Millisecond)
+	}
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+	go func() {
+		select {
+		case <-n.doneCh:
+			cancelLoop()
+		case <-loopCtx.Done():
+		}
+	}()
+
+	nextTick := time.Now().Add(interval)
+	wait := interval
 
 	for {
-		select {
-		case <-ctx.Done():
+		if err := nebula.SleepYield(loopCtx, wait); err != nil {
 			return nil
+		}
+		if err := n.stepAndEmit(ctx, out, false); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			n.host.Logf("video frame error: %v", err)
+		}
+		select {
 		case <-n.doneCh:
 			return nil
-		case <-ticker.C:
-			if err := n.stepAndEmit(ctx, out, false); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				n.host.Logf("video frame error: %v", err)
-			}
+		default:
+		}
+		nextTick = nextTick.Add(interval)
+		wait = time.Until(nextTick)
+		if wait < minYield {
+			wait = minYield
+			nextTick = time.Now().Add(wait)
 		}
 	}
 }

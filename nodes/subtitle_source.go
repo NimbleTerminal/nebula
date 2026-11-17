@@ -142,6 +142,7 @@ type SubtitleSourceNode struct {
 	mu            sync.Mutex
 	runtimeInline string
 	hasRuntime    bool
+	inputGen      uint64
 	emitCount     uint64
 	lastTable     *nebula.Table
 }
@@ -284,8 +285,13 @@ func buildCueSheetTable(cues []ntvideo.CaptionCue) (*nebula.Table, float64, erro
 	return tbl, maxEnd, nil
 }
 
-func (n *SubtitleSourceNode) loadAndEmit(ctx context.Context, out nebula.Emitter) error {
+func (n *SubtitleSourceNode) loadAndEmit(ctx context.Context, out nebula.Emitter, fromStartup bool) error {
 	n.mu.Lock()
+	if fromStartup && n.inputGen > 0 {
+		n.mu.Unlock()
+		return nil
+	}
+	startGen := n.inputGen
 	hasRuntime := n.hasRuntime
 	runtimeInline := n.runtimeInline
 	n.mu.Unlock()
@@ -347,6 +353,10 @@ func (n *SubtitleSourceNode) loadAndEmit(ctx context.Context, out nebula.Emitter
 	}
 
 	n.mu.Lock()
+	if startGen < n.inputGen {
+		n.mu.Unlock()
+		return nil
+	}
 	n.emitCount++
 	n.lastTable = tbl
 	n.mu.Unlock()
@@ -361,7 +371,7 @@ func (n *SubtitleSourceNode) loadAndEmit(ctx context.Context, out nebula.Emitter
 // startup so downstream cold/hot cue latches populate immediately, while
 // remaining active as an InputNode for runtime trigger/data reloads.
 func (n *SubtitleSourceNode) Run(ctx context.Context, out nebula.Emitter) error {
-	if err := n.loadAndEmit(ctx, out); err != nil {
+	if err := n.loadAndEmit(ctx, out, true); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -390,10 +400,14 @@ func (n *SubtitleSourceNode) OnInput(
 		n.mu.Lock()
 		n.runtimeInline = s
 		n.hasRuntime = true
+		n.inputGen++
 		n.mu.Unlock()
-		return n.loadAndEmit(ctx, out)
+		return n.loadAndEmit(ctx, out, false)
 	case "trigger":
-		return n.loadAndEmit(ctx, out)
+		n.mu.Lock()
+		n.inputGen++
+		n.mu.Unlock()
+		return n.loadAndEmit(ctx, out, false)
 	}
 	return nil
 }

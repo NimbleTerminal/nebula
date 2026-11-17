@@ -6,6 +6,7 @@ package nodes
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"time"
 
 	"nimbleterminal.dev/nebula"
@@ -77,20 +78,28 @@ func (n *timerSourceNode) Run(ctx context.Context, out nebula.Emitter) error {
 		}
 	}
 
-	ticker := time.NewTicker(n.interval)
-	defer ticker.Stop()
+	minYield := min(n.interval, time.Millisecond)
+	if runtime.GOOS == "js" {
+		minYield = min(n.interval, 16*time.Millisecond)
+	}
+	nextTick := time.Now().Add(n.interval)
+	wait := n.interval
 
 	for {
-		select {
-		case <-ctx.Done():
+		if err := nebula.SleepYield(ctx, wait); err != nil {
 			return nil
-		case <-ticker.C:
-			if err := emitTick(); err != nil {
-				return err
-			}
-			if n.maxTicks > 0 && count >= n.maxTicks {
-				return nil
-			}
+		}
+		if err := emitTick(); err != nil {
+			return err
+		}
+		if n.maxTicks > 0 && count >= n.maxTicks {
+			return nil
+		}
+		nextTick = nextTick.Add(n.interval)
+		wait = time.Until(nextTick)
+		if wait < minYield {
+			wait = minYield
+			nextTick = time.Now().Add(wait)
 		}
 	}
 }

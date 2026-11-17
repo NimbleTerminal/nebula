@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -178,7 +179,11 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	return booba.Run(wrapped, tea.WithContext(ctx))
+	progOpts := []tea.ProgramOption{tea.WithContext(ctx)}
+	if runtime.GOOS == "js" {
+		progOpts = append(progOpts, tea.WithFPS(30))
+	}
+	return booba.Run(wrapped, progOpts...)
 }
 
 func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out io.Writer) error {

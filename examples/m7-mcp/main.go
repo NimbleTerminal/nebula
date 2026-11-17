@@ -249,7 +249,11 @@ edges:
 	// Step 5: Execute Bounded Runtime Wave ("run")
 	runRes, err := client.CallTool(ctx, "run", map[string]any{})
 	if err != nil || runRes.IsError {
-		return fmt.Errorf("run tool failed: err=%v text=%s", err, runRes.Content[0].Text)
+		errText := ""
+		if len(runRes.Content) > 0 {
+			errText = runRes.Content[0].Text
+		}
+		return fmt.Errorf("run tool failed: err=%v text=%s", err, errText)
 	}
 	var runPayload struct {
 		Mode     string `json:"mode"`

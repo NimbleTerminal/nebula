@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,12 +72,26 @@ edges:
 		t.Fatalf("NewEngine: %v", err)
 	}
 
-	var overlayPayload map[string]any
+	var (
+		tapMu          sync.Mutex
+		gotCues        bool
+		overlayPayload map[string]any
+	)
 	eng.SetTap(nebula.TapConfig{
-		WatchedNodes: map[string]string{"lyrics": "overlay"},
+		WatchedNodes: map[string]string{
+			"subs":   "cues",
+			"lyrics": "overlay",
+		},
 	}, func(ev nebula.OutletTapEvent) {
-		if raw, ok := ev.Value.JSON(); ok {
-			_ = json.Unmarshal(raw, &overlayPayload)
+		tapMu.Lock()
+		defer tapMu.Unlock()
+		switch {
+		case ev.NodeID == "subs" && ev.Outlet == "cues":
+			gotCues = true
+		case ev.NodeID == "lyrics" && ev.Outlet == "overlay":
+			if raw, ok := ev.Value.JSON(); ok {
+				_ = json.Unmarshal(raw, &overlayPayload)
+			}
 		}
 	})
 
@@ -85,8 +100,18 @@ edges:
 	done := make(chan error, 1)
 	go func() { done <- eng.Run(ctx) }()
 
-	if err := eng.Barrier(ctx); err != nil {
-		t.Fatalf("Barrier 1: %v", err)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := eng.Barrier(ctx); err != nil {
+			t.Fatalf("Barrier 1: %v", err)
+		}
+		tapMu.Lock()
+		ready := gotCues
+		tapMu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	ptsVal, _ := nebula.NumberValue(2.0)
 	if err := eng.SendInput(ctx, "lyrics", "pts", ptsVal); err != nil {
@@ -95,8 +120,12 @@ edges:
 	if err := eng.Barrier(ctx); err != nil {
 		t.Fatalf("Barrier 2: %v", err)
 	}
-	if overlayPayload["active"] != true {
-		t.Fatalf("expected lyrics.overlay active=true at pts=2.0s, got %+v", overlayPayload)
+	tapMu.Lock()
+	active := overlayPayload["active"]
+	snap := overlayPayload
+	tapMu.Unlock()
+	if active != true {
+		t.Fatalf("expected lyrics.overlay active=true at pts=2.0s, got %+v", snap)
 	}
 
 	cancel()

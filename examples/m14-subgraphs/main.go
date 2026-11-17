@@ -170,10 +170,13 @@ func runM14Walkthrough(
 
 	clk := nebula.NewManualClock(time.Date(2026, 11, 13, 21, 0, 0, 0, time.UTC))
 	var (
-		mu          sync.Mutex
-		latest      nebula.FrameRenderEvent
-		tappedLyric string
+		mu             sync.Mutex
+		latest         nebula.FrameRenderEvent
+		tappedLyric    string
+		gotCues        bool
+		gotInitialMode bool
 	)
+	_, hasModeFlip := runSpec.Nodes["mode_flip"]
 	eng, err := nebula.NewEngine(runSpec, cat, nebula.EngineOptions{
 		Policy: nebula.Policy{
 			Grants:     []nodegraph.Capability{nodegraph.MustParseCapability("gpu")},
@@ -182,16 +185,26 @@ func runM14Walkthrough(
 		Clock:  clk,
 		Output: io.Discard,
 		Tap: nebula.TapConfig{
-			WatchedNodes: map[string]string{"lyrics": "text"},
+			WatchedNodes: map[string]string{
+				"lyrics":    "text",
+				"srt":       "cues",
+				"mode_flip": "value",
+			},
 		},
 		OnTap: func(ev nebula.OutletTapEvent) {
+			mu.Lock()
+			if ev.NodeID == "srt" && ev.Outlet == "cues" {
+				gotCues = true
+			}
+			if ev.NodeID == "mode_flip" && ev.Outlet == "value" {
+				gotInitialMode = true
+			}
 			if ev.NodeID == "lyrics" && ev.Outlet == "text" {
 				if s, ok := ev.Value.StringVal(); ok && strings.TrimSpace(s) != "" {
-					mu.Lock()
 					tappedLyric = strings.ReplaceAll(strings.TrimSpace(s), "\n", " / ")
-					mu.Unlock()
 				}
 			}
+			mu.Unlock()
 		},
 		OnRender: func(ev nebula.FrameRenderEvent) {
 			if ev.NodeID == "stage_out" && ev.Frame != nil {
@@ -217,9 +230,18 @@ func runM14Walkthrough(
 		_ = stopEngine()
 		return err
 	}
-	if err := eng.Barrier(runCtx); err != nil {
-		_ = stopEngine()
-		return err
+	for {
+		if err := eng.Barrier(runCtx); err != nil {
+			_ = stopEngine()
+			return err
+		}
+		mu.Lock()
+		ready := gotCues && (!hasModeFlip || gotInitialMode)
+		mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	stepPTS := func(pts float64) (nebula.FrameRenderEvent, string, error) {
