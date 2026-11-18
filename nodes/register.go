@@ -13,6 +13,7 @@ func RegisterCore(cat *nebula.Catalog) error {
 		HTTPSourceDescriptor(),
 		TimerSourceDescriptor(),
 		VideoSourceDescriptor(),
+		CameraSourceDescriptor(),
 		SubtitleSourceDescriptor(),
 		FilterTransformDescriptor(),
 		TableTransformDescriptor(),

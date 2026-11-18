@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"nimbleterminal.dev/nebula"
+	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
 
 func FuzzHNTypesetter(f *testing.F) {
@@ -741,5 +742,57 @@ func FuzzGPUShaderAndCameraPose(f *testing.F) {
 				}
 			}
 		}
+	})
+}
+
+func FuzzCameraSource(f *testing.F) {
+	f.Add("synth:bars", "YUYV", 64, 48, 30.0, true, 2)
+	f.Add("synth:cyber", "UYVY", 32, 32, 0.0, false, 1)
+	f.Add("video0", "YUYV", 640, 480, 24.0, true, 0)
+	f.Add("/dev/video0", "YUYV", 640, 480, 30.0, true, 0)
+	f.Add("../video0", "BAD", 33, -5, -1.0, false, -2)
+
+	f.Fuzz(func(t *testing.T, device, format string, width, height int, fps float64, autoplay bool, maxFrames int) {
+		if len(device) > 512 || len(format) > 64 {
+			return
+		}
+		spec := &nodegraph.Spec{
+			Version: 1,
+			Name:    "fuzz-camera",
+			Nodes: map[string]nodegraph.NodeSpec{
+				"cam": {
+					Type: CameraSourceID,
+					Params: map[string]any{
+						"device":     device,
+						"format":     format,
+						"width":      width,
+						"height":     height,
+						"fps":        fps,
+						"autoplay":   autoplay,
+						"max_frames": maxFrames,
+					},
+				},
+			},
+		}
+		cat := DefaultCatalog()
+		if _, err := nodegraph.Validate(spec, cat.SharedRegistry(), nodegraph.ValidateOptions{
+			Backend: cat.BackendProfile(),
+		}); err != nil {
+			return
+		}
+		// Zero-grant Policy must never allow non-synth camera instantiation!
+		eng, err := nebula.NewEngine(spec, cat, nebula.EngineOptions{})
+		if err != nil {
+			return
+		}
+		rawNode, ok := eng.Node("cam")
+		if !ok {
+			t.Fatalf("missing cam node after NewEngine")
+		}
+		camNode := rawNode.(*CameraSourceNode)
+		if !camNode.isSynth {
+			t.Fatalf("non-synth camera device %q constructed under zero-grant Policy", device)
+		}
+		_ = camNode.Close()
 	})
 }

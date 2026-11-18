@@ -3,6 +3,7 @@ import { BoobaTerminal, installActionBar, installRendererHud, parseRendererFromU
 const presets = {
   'gpu-3d': 'WebGPU Compute & 3D Diorama',
   'shader-lab': 'Composable WGSL Shadertoy & 3D Orbit Lab',
+  'camera-fx': 'Live Camera & WGSL Lens Lab',
   'video-fx': 'GPU Video Compositor & Cinema FX',
   'lyric-fx': 'PTS Subtitles, tuiffects & Stage Curtain',
   'subgraphs': 'Composable Subgraphs & Component Library',
@@ -15,6 +16,7 @@ const presets = {
 const help = {
   'gpu-3d': 'Drag nodes or divider · F: layout (Split/Graph/Output) · v: vector/grid · i: inspector (tune shader/3D params live) · a: add node · Ctrl+S: export YAML · q: quit.',
   'shader-lab': 'Multi-pass gpu/shader@1 + temporal feedback · Drag/scroll on right 3D Viewer to orbit & zoom · i: edit WGSL code/feedback_mix live · t: tap pass · q: quit.',
+  'camera-fx': 'source/camera@1 -> WGSL lens -> 3D stage · Select cam & set device="default" in Inspector for live webcam · Drag 3D Viewer to orbit · q: quit.',
   'video-fx': 'Live WGSL chroma-key video compositor + cinema grade + post-FX · i: select fx & switch effect (crt/glitch/kaleidoscope/chromatic/pixelate) · F: layout · q: quit.',
   'lyric-fx': 'PTS-locked SRT subtitles + tuiffects entrance animations + WGSL radial swirl & 800ms stage curtain · w: inline params · t: tap stage · F: layout · q: quit.',
   'subgraphs': 'Composed from stdlib graph/cinema-stage@1 + graph/lyric-overlay@1 · Enter/double-click graph/* card to drill in · Backspace/Esc to return · G: promote group · q: quit.',

@@ -395,6 +395,7 @@ func (e *Engine) constructNodeRuntime(id string, ns nodegraph.NodeSpec) (*nodeRu
 		nodeID:  id,
 		fetcher: newScopedHTTPFetcher(id, ns.Capabilities, e.opts.Policy),
 		fs:      newScopedFileHost(id, ns.Capabilities, e.opts.Policy),
+		camera:  newScopedCameraHost(id, ns.Capabilities, e.opts.Policy),
 		gpu:     newScopedGPUHost(id, ns.Capabilities, e.opts.Policy, e.gpuRuntime),
 	}
 	inst, err := desc.Factory(NodeInit{
@@ -1294,6 +1295,7 @@ type nodeHost struct {
 	nodeID  string
 	fetcher *scopedHTTPFetcher
 	fs      *scopedFileHost
+	camera  *scopedCameraHost
 	gpu     *scopedGPUHost
 }
 
@@ -1307,6 +1309,10 @@ func (h *nodeHost) HTTPClient() *http.Client {
 
 func (h *nodeHost) FS() FileHost {
 	return h.fs
+}
+
+func (h *nodeHost) Camera() CameraHost {
+	return h.camera
 }
 
 func (h *nodeHost) GPU() GPUHost {

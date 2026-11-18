@@ -593,12 +593,28 @@ type FileHost interface {
 	OpenRead(rawPath string) (*os.File, string, error)
 }
 
+// CameraWorkerPaths carries trusted host-configured executable paths for
+// confined native camera capture helpers (empty strings resolve beside the host
+// executable per ntmediabox convention).
+type CameraWorkerPaths struct {
+	WorkerPath string
+	StagePath  string
+}
+
+// CameraHost exposes capability-scoped camera device authorization to a single
+// instantiated node. Nodes without matching "camera:<scope>" declarations and
+// Policy grants fail closed with ErrCapabilityDenied.
+type CameraHost interface {
+	AuthorizeDevice(rawDevice string) (device string, paths CameraWorkerPaths, err error)
+}
+
 // HostServices exposes capability-scoped I/O and diagnostic hooks to a single
 // instantiated node. A node never receives authority granted to sibling nodes.
 type HostServices interface {
 	FetchHTTP(ctx context.Context, method, rawURL string) (HTTPResponse, error)
 	HTTPClient() *http.Client
 	FS() FileHost
+	Camera() CameraHost
 	GPU() GPUHost
 	Output() io.Writer
 	NotifyRender(ev FrameRenderEvent)

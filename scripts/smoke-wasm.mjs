@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const preset = process.argv[2] || 'gpu-3d';
-assert.ok(['gpu-3d', 'shader-lab', 'video-fx', 'lyric-fx', 'subgraphs', 'layout-apps', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
+assert.ok(['gpu-3d', 'shader-lab', 'camera-fx', 'video-fx', 'lyric-fx', 'subgraphs', 'layout-apps', 'wasm-hn', 'charts'].includes(preset), `unsupported smoke preset: ${preset}`);
 
 const storage = new Map();
 Object.defineProperty(globalThis, 'localStorage', {
@@ -90,6 +90,8 @@ try {
         return text.includes('NEBULA OPS DECK') || text.includes('OPS DECK') || text.includes('3D Projected Ops Wall') || text.includes('Nebula Composed Ops Deck');
       case 'shader-lab':
         return hasRasterFrame(text) && (text.includes('Shader Lab') || text.includes('Aurora') || text.includes('Chromatic Echo'));
+      case 'camera-fx':
+        return hasRasterFrame(text) && (text.includes('camera-fx') || text.includes('Camera'));
       default:
         return hasRasterFrame(text);
     }

@@ -23,6 +23,7 @@ require (
 	golang.org/x/image v0.48.0
 	nimbleterminal.dev/booba v0.13.0
 	nimbleterminal.dev/nt3d v0.11.0
+	nimbleterminal.dev/ntcamera v0.1.0
 	nimbleterminal.dev/ntfonts v0.3.1
 	nimbleterminal.dev/ntgpuimage v0.6.0
 	nimbleterminal.dev/nthtml v0.5.0
@@ -68,8 +69,8 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	nimbleterminal.dev/ntcanvas v0.1.4 // indirect
-	nimbleterminal.dev/ntconfine v0.2.0 // indirect
-	nimbleterminal.dev/ntconfine/pkg/confine v0.2.0 // indirect
+	nimbleterminal.dev/ntconfine v0.3.0 // indirect
+	nimbleterminal.dev/ntconfine/pkg/confine v0.3.0 // indirect
 	nimbleterminal.dev/ntmediabox/pkg/mediabox v0.2.0 // indirect
 	nimbleterminal.dev/ntsvg v0.6.0 // indirect
 )

@@ -242,7 +242,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
-	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com)")
+	capFlags := fs.StringArray("cap", nil, "Grant host capability (repeatable, e.g. --cap net:hacker-news.firebaseio.com --cap camera:video0)")
 	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses")
 	fps := fs.Float64("fps", nebula.DefaultFPS, "Frame clock frequency in Hz")
@@ -252,6 +252,8 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	watch := fs.Bool("watch", false, "Watch <spec-file> and hot-reload edits without restarting unaffected nodes")
 	watchInterval := fs.Duration("watch-interval", nebula.DefaultWatchInterval, "Polling interval when --watch is enabled")
 	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
+	cameraWorker := fs.String("camera-worker", "", "Optional trusted ntcamera-worker executable path on Linux when --cap camera:* is granted")
+	cameraStage := fs.String("camera-stage", "", "Optional trusted ntconfine-stage executable path on Linux when --cap camera:* is granted")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -304,9 +306,11 @@ func runGraph(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 
 	policy := nebula.Policy{
-		Grants:          grants,
-		AllowPrivateNet: *allowPrivateNet,
-		GPUBackend:      gpuBackend,
+		Grants:           grants,
+		AllowPrivateNet:  *allowPrivateNet,
+		GPUBackend:       gpuBackend,
+		CameraWorkerPath: strings.TrimSpace(*cameraWorker),
+		CameraStagePath:  strings.TrimSpace(*cameraStage),
 	}
 
 	if !*once && !*inline && isInteractiveTerminal(stdin, stdout) {
@@ -415,6 +419,8 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	benchInterval := fs.Duration("bench-interval", 8*time.Millisecond, "Interval between synthetic drag motion events for --bench-drag")
 	mcpListen := fs.String("mcp-listen", "", "Expose a loopback/unix MCP co-editing endpoint (e.g. 127.0.0.1:9777 or /tmp/nebula.sock)")
 	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
+	cameraWorker := fs.String("camera-worker", "", "Optional trusted ntcamera-worker executable path on Linux when --cap camera:* is granted")
+	cameraStage := fs.String("camera-stage", "", "Optional trusted ntconfine-stage executable path on Linux when --cap camera:* is granted")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -530,16 +536,20 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		}
 	}
 
+	editPolicy := nebula.Policy{
+		Grants:           grants,
+		AllowPrivateNet:  *allowPrivateNet,
+		GPUBackend:       gpuBackend,
+		CameraWorkerPath: strings.TrimSpace(*cameraWorker),
+		CameraStagePath:  strings.TrimSpace(*cameraStage),
+	}
+
 	st, err := studio.New(ctx, studio.Config{
-		InitialSpec:       spec,
-		SpecPath:          specPath,
-		Catalog:           cat,
-		PersistLibraryDir: persistLibDir,
-		Policy: nebula.Policy{
-			Grants:          grants,
-			AllowPrivateNet: *allowPrivateNet,
-			GPUBackend:      gpuBackend,
-		},
+		InitialSpec:         spec,
+		SpecPath:            specPath,
+		Catalog:             cat,
+		PersistLibraryDir:   persistLibDir,
+		Policy:              editPolicy,
 		Clock:               clk,
 		Mode:                mode,
 		Layout:              layout,
@@ -574,12 +584,8 @@ func runEdit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			Version:           version,
 			Catalog:           cat,
 			PersistLibraryDir: persistLibDir,
-			Policy: nebula.Policy{
-				Grants:          grants,
-				AllowPrivateNet: *allowPrivateNet,
-				GPUBackend:      gpuBackend,
-			},
-			Studio: mcpBridge,
+			Policy:            editPolicy,
+			Studio:            mcpBridge,
 		})
 		if mErr != nil {
 			_ = st.Shutdown()
@@ -645,6 +651,8 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	libFlags := fs.StringArray("lib", nil, "Load workspace subgraph component library directory (repeatable)")
 	allowPrivateNet := fs.Bool("allow-private-net", false, "Allow HTTP connections to loopback/private addresses during run")
 	gpuBackendStr := fs.String("gpu-backend", "auto", "GPU backend when --cap gpu is granted: auto, wgpu, or software")
+	cameraWorker := fs.String("camera-worker", "", "Optional trusted ntcamera-worker executable path on Linux when --cap camera:* is granted")
+	cameraStage := fs.String("camera-stage", "", "Optional trusted ntconfine-stage executable path on Linux when --cap camera:* is granted")
 	maxRunDuration := fs.Duration("max-run-duration", mcp.DefaultRunTimeout, "Maximum execution timeout per MCP run call (max 15s)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -697,9 +705,11 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		WorkspaceRoot: *rootDir,
 		DefaultSpec:   targetSpec,
 		Policy: nebula.Policy{
-			Grants:          grants,
-			AllowPrivateNet: *allowPrivateNet,
-			GPUBackend:      gpuBackend,
+			Grants:           grants,
+			AllowPrivateNet:  *allowPrivateNet,
+			GPUBackend:       gpuBackend,
+			CameraWorkerPath: strings.TrimSpace(*cameraWorker),
+			CameraStagePath:  strings.TrimSpace(*cameraStage),
 		},
 		MaxRunDuration: *maxRunDuration,
 	})

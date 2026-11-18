@@ -154,6 +154,7 @@ edges:
 - [x] **Milestone 15 — `ntlayout` Studio shell & `surface/layout@1` app composition:** Declarative `"ntlayout": "1"` Grid + Flexbox Studio shell chrome (`studio/shell.ntlayout.json`, `studio/shell_layout.go`) with `$right-pane` splitter, `$dock-rows` inspector sizing, and `< 76ch` single-pane responsive collapse, plus multi-stream `surface/layout@1` (`nodes/layout_surface.go`, `FuzzLayoutSurface`) composing `string`/ANSI, `table`, `document`, `json`, and `frame<rgba8>` streams across `term` (merged box-drawing borders) and `px` (`frame<rgba8>`) backends into downstream 3D GPU scenes (`examples/m15-layout-apps`, Browser Studio `layout-apps` preset, [design note](docs/design/2026-11-15-m15-ntlayout-studio-and-surface-composition.md)).
 - [x] **Milestone 16 — 3D spatial multi-panel projection (`ntlayout/spatial`):** `surface/layout@1.boxes` slot-geometry outlet, `transform/spatial-layout@1` (`Cylinder` concave/convex, `Plane`, camera-tracking `Billboard` with `panel_scale` air-gaps and standalone shader/video wall mode, `FuzzSpatialLayout`), `Scene3DPayload` `panel`/`quad` 3D bezel meshes + column-major `transform` + `uv_rect` sub-atlas crops, `RGBA16Float` WebGPU UV pass, and stdlib `graph/control-room-wall@1` (`examples/m16-spatial-wall`, [design note](docs/design/2026-11-15-m16-spatial-multi-panel-projection.md)).
 - [x] **Milestone 17 — 3D `Scene` values, composable WGSL `gpu/shader@1`, & 3D Viewer camera:** First-class `scene` (`scene<format>`) port type and immutable `nebula.Scene` (`NewScene`, `NewLazyScene`, `NormalizeToUnit`, `RenderPreviewFrame`), programmable Shadertoy-style `gpu/shader@1` (`ch0`..`ch2`, cycle-breaking `feedback`, pure-Go `naga` `ValidateWGSL` diagnostics on `error`, `FuzzGPUShaderAndCameraPose`), bounded `Camera3DPose` JSON wire contract, and presenter-aware Split-Pane Studio 3D Viewer mouse-drag orbit/pan/zoom routing (`examples/m17-shader-scene`, Browser Studio `shader-lab` preset, [design note](docs/design/2026-11-16-m17-scene-wgsl-shader-and-viewer-camera.md)).
+- [x] **Milestone 18 — Live camera capture (`source/camera@1` via `ntcamera`):** Capability-scoped `CameraHost` (`camera:<device>` / `camera:*`, `ErrDeviceBlocked`, host-only `--camera-worker`/`--camera-stage`), `source/camera@1` (`nodes/camera_source.go`, `FuzzCameraSource`) streaming RGBA8 frames across confined Linux V4L2 (`YUYV`/`UYVY`), macOS AVFoundation (`BGRA`), browser `getUserMedia` (`ntcamera/browser` with immediate `play=false` / `Close()` track release), and zero-capability `synth:bars` test signals directly into WGSL shaders and 3D stages (`examples/m18-camera`, Browser Studio `camera-fx` preset, [design note](docs/design/2026-11-18-m18-camera-source.md)).
 
 ## Open Collaboration
 
@@ -161,15 +162,15 @@ Run `task ci` before submitting changes. It checks Go formatting, module
 tidiness, dependency checksums, `golangci-lint`, `govulncheck`, `go vet`,
 `CGO_ENABLED=0` and race-enabled unit tests, `GOOS=js GOARCH=wasm` builds and
 Node execution tests, headless Browser Nebula Studio smoke checks across all
-eight offline presets, reproducible WASI Preview 1 guest builds, third-party
-notices, and bounded fuzzing across all twelve fuzz targets. It requires Go
+nine offline presets, reproducible WASI Preview 1 guest builds, third-party
+notices, and bounded fuzzing across all thirteen fuzz targets. It requires Go
 1.26.8+, a C compiler for the race detector, [Task](https://taskfile.dev), and
 Node.js.
 
 ```sh
 task check              # vet, no-cgo & -race tests, js/wasm tests, site smoke checks, WASI guests & notices
 task lint               # golangci-lint across all packages
-task fuzz               # 12 fuzz targets, 5s each (override with DURATION=30s)
+task fuzz               # 13 fuzz targets, 5s each (override with DURATION=30s)
 task ci                 # full CI preflight matching GitHub Actions
 ```
 

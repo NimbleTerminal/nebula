@@ -44,6 +44,7 @@ func BackendProfile() *nodegraph.BackendProfile {
 			"gpu",
 			"storage",
 			"tty",
+			"camera",
 		},
 	}
 }

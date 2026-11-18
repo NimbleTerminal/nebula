@@ -1,0 +1,102 @@
+version: 1
+name: m18-camera-lab
+description: Live camera capture (source/camera@1 via ntcamera) feeding a Camera Lab WGSL exposure/mirror/swirl lens shader, 3D diorama stage, and broadcast monitor.
+groups:
+  camera_lens:
+    label: Camera Source & WGSL Lens Grade
+    nodes: [cam, lens]
+  stage_3d:
+    label: 3D Broadcast Stage & Monitor
+    nodes: [bloom, monitor, stage]
+nodes:
+  bloom:
+    type: gpu/filter@1
+    capabilities: [gpu]
+    params:
+      effect: bloom
+      strength: 0.32
+      threshold: 0.68
+    ui:
+      x: 880
+      y: 120
+      label: Specular Bloom
+  cam:
+    type: source/camera@1
+    capabilities: ['camera:*']
+    params:
+      autoplay: true
+      device: synth:bars
+      format: auto
+      fps: 30
+      height: 480
+      width: 640
+    ui:
+      x: 40
+      y: 120
+      label: Live Camera / Bars
+  lens:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let center = vec2<f32>(0.5, 0.5);
+        let rel = uv - center;
+        let dist = length(rel);
+        let angle = uni.params[0].z * (1.0 - smoothstep(0.0, 0.62, dist)) * sin(uni.time * 0.9);
+        let warped = center + rot2d(angle) * rel;
+        let sampleUV = vec2<f32>(1.0 - warped.x, warped.y);
+        let raw = sample0(clamp(sampleUV, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+        let exposed = raw * exp2(uni.params[0].x);
+        let contrasted = clamp((exposed - vec3<f32>(0.5)) * max(0.2, uni.params[0].y) + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+        let vig = 1.0 - 0.35 * dist * dist;
+        return vec4<f32>(contrasted * vig, 1.0);
+      height: 480
+      p0: 0.08
+      p1: 1.12
+      p2: 0.45
+      speed: 1
+      width: 640
+    ui:
+      x: 320
+      y: 120
+      label: Camera Lab WGSL Lens
+  monitor:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 68
+      max_rows: 22
+      mesh: quad
+      mode: auto
+      title: Nebula M18 · source/camera@1 -> WGSL Lens -> 3D Stage
+    ui:
+      x: 1160
+      y: 120
+      label: Camera Stage Viewer
+  stage:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#070b14'
+      distance: 2.9
+      fov: 44
+      grid: true
+      height: 360
+      mesh: diorama
+      pitch: 18
+      spin: 5
+      width: 640
+      yaw: 24
+    ui:
+      x: 600
+      y: 120
+      label: 3D Camera Diorama
+edges:
+  - from: bloom.texture
+    to: monitor.texture
+  - from: cam.frame
+    to: lens.ch0
+  - from: lens.texture
+    to: stage.albedo
+  - from: stage.texture
+    to: bloom.texture

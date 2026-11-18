@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	nodegraph "nimbleterminal.dev/ntnodegraph"
 )
@@ -35,6 +36,7 @@ var (
 	ErrCapabilityDenied = errors.New("nebula: capability denied by host policy")
 	ErrNetworkBlocked   = errors.New("nebula: network target blocked by policy")
 	ErrPathBlocked      = errors.New("nebula: filesystem target blocked by policy")
+	ErrDeviceBlocked    = errors.New("nebula: camera device blocked by policy")
 	ErrResponseTooLarge = errors.New("nebula: HTTP response exceeds byte limit")
 )
 
@@ -112,6 +114,16 @@ type Policy struct {
 	// GPUBackend controls WebGPU vs software execution once Grants covers "gpu".
 	// Zero value defaults to GPUBackendAuto.
 	GPUBackend GPUBackendMode
+
+	// CameraWorkerPath optionally specifies a trusted ntcamera-worker executable
+	// path on Linux when Grants covers "camera:<device>". Empty resolves beside
+	// the host executable per ntmediabox convention.
+	CameraWorkerPath string
+
+	// CameraStagePath optionally specifies a trusted ntconfine-stage executable
+	// path on Linux when Grants covers "camera:<device>". Empty resolves beside
+	// the host executable per ntmediabox convention.
+	CameraStagePath string
 }
 
 // Allows reports whether Policy grants req.
@@ -580,4 +592,59 @@ func (h *scopedFileHost) OpenRead(rawPath string) (*os.File, string, error) {
 		}
 	}
 	return f, realTarget, nil
+}
+
+const maxCameraDeviceBytes = 128
+
+type scopedCameraHost struct {
+	nodeID   string
+	nodeCaps []nodegraph.Capability
+	policy   Policy
+}
+
+func newScopedCameraHost(nodeID string, nodeCaps []nodegraph.Capability, policy Policy) *scopedCameraHost {
+	return &scopedCameraHost{
+		nodeID:   nodeID,
+		nodeCaps: append([]nodegraph.Capability(nil), nodeCaps...),
+		policy:   policy,
+	}
+}
+
+func (h *scopedCameraHost) AuthorizeDevice(rawDevice string) (string, CameraWorkerPaths, error) {
+	cleaned := strings.TrimSpace(rawDevice)
+	if cleaned == "" || len(cleaned) > maxCameraDeviceBytes {
+		return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: empty or oversized camera device %q", h.nodeID, ErrDeviceBlocked, rawDevice)
+	}
+	if cleaned == "*" || strings.Contains(cleaned, "..") || strings.ContainsAny(cleaned, `/\*`) {
+		return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: invalid camera device %q", h.nodeID, ErrDeviceBlocked, rawDevice)
+	}
+	for _, r := range cleaned {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: control/whitespace rune in camera device %q", h.nodeID, ErrDeviceBlocked, rawDevice)
+		}
+	}
+
+	reqCap := nodegraph.Capability{Kind: "camera", Scope: cleaned}
+	if !reqCap.Valid() {
+		return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: invalid camera capability scope %q", h.nodeID, ErrDeviceBlocked, rawDevice)
+	}
+
+	declared := false
+	for _, nc := range h.nodeCaps {
+		if nc.Kind == "camera" && nc.Valid() && nc.Covers(reqCap) {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: %q not declared on node", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	if !h.policy.Allows(reqCap) {
+		return "", CameraWorkerPaths{}, fmt.Errorf("node %q: %w: %q", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+
+	return cleaned, CameraWorkerPaths{
+		WorkerPath: h.policy.CameraWorkerPath,
+		StagePath:  h.policy.CameraStagePath,
+	}, nil
 }

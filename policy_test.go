@@ -400,3 +400,69 @@ func TestScopedHTTPClientStreamingAndCapabilityIsolation(t *testing.T) {
 	}
 	_ = respLocal.Body.Close()
 }
+
+func TestScopedCameraHostFailClosedAndIsolation(t *testing.T) {
+	// 1. Zero-value Policy fails closed even if node declares camera:video0.
+	nodeCaps := []nodegraph.Capability{nodegraph.MustParseCapability("camera:video0")}
+	zeroHost := newScopedCameraHost("cam", nodeCaps, Policy{})
+	if _, _, err := zeroHost.AuthorizeDevice("video0"); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("zero Policy AuthorizeDevice = %v, want ErrCapabilityDenied", err)
+	}
+
+	// 2. Policy grants camera:video0, but node omits declaration -> fails closed.
+	policyV0 := Policy{
+		Grants:           nodeCaps,
+		CameraWorkerPath: "/opt/nebula/ntcamera-worker",
+		CameraStagePath:  "/opt/nebula/ntconfine-stage",
+	}
+	undeclaredHost := newScopedCameraHost("cam", nil, policyV0)
+	if _, _, err := undeclaredHost.AuthorizeDevice("video0"); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("undeclared node cap = %v, want ErrCapabilityDenied", err)
+	}
+
+	// 3. Matching node declaration + Policy grant succeeds and propagates trusted worker paths.
+	scopedV0 := newScopedCameraHost("cam", nodeCaps, policyV0)
+	dev, paths, err := scopedV0.AuthorizeDevice("  video0  ")
+	if err != nil {
+		t.Fatalf("AuthorizeDevice(video0) failed: %v", err)
+	}
+	if dev != "video0" || paths.WorkerPath != "/opt/nebula/ntcamera-worker" || paths.StagePath != "/opt/nebula/ntconfine-stage" {
+		t.Fatalf("unexpected authorized result: dev=%q paths=%+v", dev, paths)
+	}
+
+	// 4. Exact camera:video0 grant never bleeds to video1 or default.
+	wildcardNode := newScopedCameraHost("cam", []nodegraph.Capability{nodegraph.MustParseCapability("camera:*")}, policyV0)
+	if _, _, err := wildcardNode.AuthorizeDevice("video1"); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("camera:video0 policy allowed video1: %v", err)
+	}
+	if _, _, err := wildcardNode.AuthorizeDevice("default"); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("camera:video0 policy allowed default: %v", err)
+	}
+
+	// 5. Wildcard camera:* Policy grant covers any well-formed bare device selector (including AVFoundation IDs).
+	wildcardPolicy := Policy{Grants: []nodegraph.Capability{nodegraph.MustParseCapability("camera:*")}}
+	wildcardOK := newScopedCameraHost("cam", []nodegraph.Capability{nodegraph.MustParseCapability("camera:*")}, wildcardPolicy)
+	for _, validDev := range []string{"default", "video0", "video2", "usb-cam_01.front", "AppleExternalCamera:1234"} {
+		got, _, aErr := wildcardOK.AuthorizeDevice(validDev)
+		if aErr != nil || got != validDev {
+			t.Fatalf("AuthorizeDevice(%q) = (%q, %v), want ok", validDev, got, aErr)
+		}
+	}
+
+	// 6. Adversarial path traversal, slashes, wildcards, whitespace, and control chars fail closed with ErrDeviceBlocked.
+	for _, bad := range []string{
+		"",
+		"   ",
+		"*",
+		"/dev/video0",
+		"../video0",
+		"video0/../../etc/passwd",
+		`video0\evil`,
+		"video 0",
+		"video0\x00",
+	} {
+		if _, _, err := wildcardOK.AuthorizeDevice(bad); !errors.Is(err, ErrDeviceBlocked) {
+			t.Fatalf("AuthorizeDevice(%q) = %v, want ErrDeviceBlocked", bad, err)
+		}
+	}
+}
