@@ -164,7 +164,7 @@ func TestSceneValueFeedsNT3DSurfaceAndCameraPose(t *testing.T) {
 		g, bErr := nt3d.BuildCuboid(nt3d.Cuboid{
 			Size:     nt3dmath.Vec3{X: 12, Y: 8, Z: 4},
 			Color:    color.RGBA{R: 96, G: 212, B: 255, A: 255},
-			Material: &nt3d.Material{Specular: 0.45, Shininess: 48},
+			Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.45, Shininess: 48}},
 		})
 		if bErr != nil {
 			return nil, bErr

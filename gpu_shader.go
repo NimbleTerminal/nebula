@@ -7,13 +7,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"math"
-	"strings"
 
 	"github.com/gogpu/gputypes"
 	"github.com/gogpu/naga"
+	"github.com/gogpu/naga/valid"
+	"github.com/gogpu/naga/wgsl"
 	"github.com/gogpu/wgpu"
 	"nimbleterminal.dev/ntgpuimage"
 )
@@ -85,24 +87,22 @@ func ValidateWGSL(wgslSrc string) error {
 	if len(wgslSrc) > MaxWGSLShaderBytes {
 		return fmt.Errorf("%w: WGSL shader (%d B) exceeds max %d B", ErrInvalidValue, len(wgslSrc), MaxWGSLShaderBytes)
 	}
-	ast, err := naga.Parse(wgslSrc)
+	mod, _, err := wgsl.Parse(wgslSrc, wgsl.ParseOptions{})
 	if err != nil {
+		var pe *wgsl.ParseError
+		if errors.As(err, &pe) {
+			if loc, ok := pe.Location(wgslSrc); ok {
+				return fmt.Errorf("WGSL parse error (%d:%d): %w", loc.Line, loc.Column, err)
+			}
+		}
 		return fmt.Errorf("WGSL parse error: %w", err)
 	}
-	mod, err := naga.LowerWithSource(ast, wgslSrc)
+	info, err := valid.Validate(mod, valid.Options{})
 	if err != nil {
-		return fmt.Errorf("WGSL lower error: %w", err)
+		return fmt.Errorf("WGSL validation failed: %w", err)
 	}
-	valErrs, err := naga.Validate(mod)
-	if err != nil {
-		return fmt.Errorf("WGSL validate error: %w", err)
-	}
-	if len(valErrs) > 0 {
-		msgs := make([]string, 0, min(4, len(valErrs)))
-		for i := 0; i < len(valErrs) && i < 4; i++ {
-			msgs = append(msgs, valErrs[i].Error())
-		}
-		return fmt.Errorf("WGSL validation failed: %s", strings.Join(msgs, "; "))
+	if _, _, err := naga.ProcessOverrides(mod, info, naga.OverrideOptions{}); err != nil {
+		return fmt.Errorf("WGSL override validation failed: %w", err)
 	}
 	return nil
 }

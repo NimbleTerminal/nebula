@@ -489,9 +489,9 @@ func (n *SpatialLayoutNode) LastPlacements() []spatial.PanelPlacement {
 }
 
 func (n *SpatialLayoutNode) buildSpatialSurface(yawOvr, pitchOvr *float64) spatial.Surface {
-	// Align forward/normal directions with nt3d.Camera's default Beta=0 eye direction
+	// Align forward/normal directions with nt3d.Camera's default Azimuth=0 eye direction
 	// so panels face directly into gpu/scene3d@1's camera at yaw=0.
-	eye0 := (nt3d.Camera{Alpha: 0, Beta: 0, Distance: 1.0}).Eye()
+	eye0 := (nt3d.Camera{Elevation: 0, Azimuth: 0, Distance: 1.0}).Eye()
 	eyeDir := spatial.Vec3{X: eye0.X, Y: eye0.Y, Z: 0}.Normalize()
 	if eyeDir == (spatial.Vec3{}) {
 		eyeDir = spatial.Vec3{X: 0, Y: -1, Z: 0}
@@ -520,7 +520,7 @@ func (n *SpatialLayoutNode) buildSpatialSurface(yawOvr, pitchOvr *float64) spati
 		if pitchOvr != nil {
 			pitch = *pitchOvr
 		}
-		camEye := (nt3d.Camera{Alpha: pitch, Beta: yaw, Distance: 3.2}).Eye()
+		camEye := (nt3d.Camera{Elevation: pitch, Azimuth: yaw, Distance: 3.2}).Eye()
 		return spatial.Billboard{
 			Origin:         spatial.Vec3{X: 0, Y: 0, Z: n.cfg.elevation},
 			CameraPos:      spatial.Vec3{X: camEye.X, Y: camEye.Y, Z: camEye.Z},
@@ -799,7 +799,7 @@ func (n *SpatialLayoutNode) buildNebulaScene(
 			bezelG, err = nt3d.BuildCuboid(nt3d.Cuboid{
 				Size:     nt3dmath.Vec3{X: 1.03, Y: 1.03, Z: 0.04},
 				Color:    color.RGBA{R: 30, G: 41, B: 59, A: 255},
-				Material: &nt3d.Material{Specular: 0.55, Shininess: 64},
+				Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.55, Shininess: 64}},
 			})
 			if err != nil {
 				return nil, err
@@ -830,10 +830,12 @@ func (n *SpatialLayoutNode) buildNebulaScene(
 			geom = remapGeometryUVRect(geom, p.uvRect)
 			if unlit {
 				if geom.Material == nil {
-					geom.Material = &nt3d.Material{Unlit: true}
+					geom.Material = &nt3d.Material{Shading: nt3d.ShadeUnlit}
 				} else {
 					cp := *geom.Material
-					cp.Unlit = true
+					cp.Shading = nt3d.ShadeUnlit
+					cp.Phong = nt3d.PhongStyle{}
+					cp.PBR = nt3d.PBRStyle{}
 					geom.Material = &cp
 				}
 			}

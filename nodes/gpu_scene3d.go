@@ -683,11 +683,11 @@ func buildNT3DSceneFramesWithScene(
 	}
 
 	cam := nt3d.Camera{
-		Alpha:      math.Max(-89.0, math.Min(89.0, pitch)),
-		Beta:       yaw,
+		Elevation:  math.Max(-89.0, math.Min(89.0, pitch)),
+		Azimuth:    yaw,
 		Distance:   dist,
 		Target:     camTarget,
-		YFOV:       fov * math.Pi / 180.0,
+		FOV:        fov,
 		Projection: nt3d.Perspective,
 	}
 	if payload != nil && payload.CameraPos != nil && !hasOrbitOverride {
@@ -696,7 +696,7 @@ func buildNT3DSceneFramesWithScene(
 			Y: float32(payload.CameraPos[1]),
 			Z: float32(payload.CameraPos[2]),
 		}, camTarget)
-		cam.YFOV = fov * math.Pi / 180.0
+		cam.FOV = fov
 	}
 
 	lighting := nt3d.Lighting{
@@ -740,19 +740,26 @@ func buildNT3DSceneFramesWithScene(
 			var mat *nt3d.Material
 			if unlit {
 				mat = &nt3d.Material{
-					Unlit:   true,
+					Shading: nt3d.ShadeUnlit,
 					Texture: softTex,
 				}
 			} else {
 				mat = &nt3d.Material{
-					Specular:  0.45,
-					Shininess: 48,
-					Texture:   softTex,
+					Phong:   nt3d.PhongStyle{Specular: 0.45, Shininess: 48},
+					Texture: softTex,
 				}
 			}
 			litG.Material = mat
-		} else if unlit && litG.Material == nil {
-			litG.Material = &nt3d.Material{Unlit: true}
+		} else if unlit {
+			if litG.Material == nil {
+				litG.Material = &nt3d.Material{Shading: nt3d.ShadeUnlit}
+			} else if litG.Material.Shading != nt3d.ShadeUnlit {
+				cp := *litG.Material
+				cp.Shading = nt3d.ShadeUnlit
+				cp.Phong = nt3d.PhongStyle{}
+				cp.PBR = nt3d.PBRStyle{}
+				litG.Material = &cp
+			}
 		}
 		id, err := litScene.SetGeometry(name, litG)
 		if err != nil {
@@ -819,7 +826,7 @@ func buildNT3DSceneFramesWithScene(
 			if xf == (nt3dmath.Mat4{}) {
 				xf = nt3dmath.Identity()
 			}
-			objUnlit := obj.Geometry.Material != nil && obj.Geometry.Material.Unlit
+			objUnlit := obj.Geometry.Material != nil && obj.Geometry.Material.Shading == nt3d.ShadeUnlit
 			if err := addItem(name, obj.Geometry, customNorm.Mul(xf), obj.Textured, objUnlit); err != nil {
 				return nt3d.Frame{}, nil, err
 			}
@@ -828,7 +835,7 @@ func buildNT3DSceneFramesWithScene(
 		bezelG, bezelErr := nt3d.BuildCuboid(nt3d.Cuboid{
 			Size:     nt3dmath.Vec3{X: 1.03, Y: 1.03, Z: 0.04},
 			Color:    color.RGBA{R: 30, G: 41, B: 59, A: 255},
-			Material: &nt3d.Material{Specular: 0.55, Shininess: 64},
+			Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.55, Shininess: 64}},
 		})
 		if bezelErr != nil {
 			return nt3d.Frame{}, nil, bezelErr
@@ -892,7 +899,7 @@ func buildNT3DSceneFramesWithScene(
 			Height:       0.28,
 			Segments:     40,
 			Color:        color.RGBA{R: 48, G: 62, B: 92, A: 255},
-			Material:     &nt3d.Material{Specular: 0.35, Shininess: 32},
+			Material:     &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.35, Shininess: 32}},
 		})
 		if err != nil {
 			return nt3d.Frame{}, nil, err
@@ -906,7 +913,7 @@ func buildNT3DSceneFramesWithScene(
 			Segments: 28,
 			Rings:    18,
 			Color:    color.RGBA{R: 255, G: 168, B: 76, A: 255},
-			Material: &nt3d.Material{Specular: 0.75, Shininess: 96},
+			Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.75, Shininess: 96}},
 		})
 		if err != nil {
 			return nt3d.Frame{}, nil, err
@@ -953,8 +960,7 @@ func buildNT3DSceneFramesWithScene(
 
 func buildShapeGeometry(shape string, col color.RGBA) (nt3d.Geometry, error) {
 	mat := &nt3d.Material{
-		Specular:  0.45,
-		Shininess: 48,
+		Phong: nt3d.PhongStyle{Specular: 0.45, Shininess: 48},
 	}
 	switch shape {
 	case "quad":
@@ -1063,7 +1069,7 @@ func encodeGeometryUVMask(g nt3d.Geometry, textured, unlit bool) nt3d.Geometry {
 		}
 	}
 	out.Vertices = verts
-	out.Material = &nt3d.Material{Unlit: true}
+	out.Material = &nt3d.Material{Shading: nt3d.ShadeUnlit}
 	out.Lines = nil
 	out.Points = nil
 	out.Boxes = nil

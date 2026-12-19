@@ -4,9 +4,9 @@
 set -eu
 
 root=$(pwd)
-ntcamera_dir=${NTCAMERA_DIR:-"$root/../ntcamera"}
-if [ ! -f "$ntcamera_dir/internal/avfoundation/Capture.swift" ]; then
-    echo "Set NTCAMERA_DIR to the sibling ntcamera checkout (expected $ntcamera_dir)." >&2
+ntcamera_dir=${NTCAMERA_DIR:-$(GOWORK=off go list -m -f '{{.Dir}}' nimbleterminal.dev/ntcamera)}
+if [ -z "$ntcamera_dir" ] || [ ! -f "$ntcamera_dir/internal/avfoundation/Capture.swift" ]; then
+    echo "Could not locate ntcamera Capture.swift (set NTCAMERA_DIR or run go mod download)." >&2
     exit 1
 fi
 ntcamera_dir=$(cd "$ntcamera_dir" && pwd)
@@ -17,18 +17,30 @@ build=$(mktemp -d "$root/bin/.mac-camera-build.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
 
 xcrun swiftc -parse-as-library -O -emit-library -static \
+    -module-cache-path "$build/module-cache" \
     -module-name NTCameraCapture "$ntcamera_dir/internal/avfoundation/Capture.swift" \
     -o "$build/libNTCameraCapture.a"
 swiftc=$(xcrun --find swiftc)
 swiftlib="$(dirname "$swiftc")/../lib/swift/macosx"
 
-(cd "$build" && GOWORK=off go work init "$ntcamera_dir" "$root/../ntconfine" "$root/../ntconfine/pkg/confine")
-(
-    cd "$ntcamera_dir"
-    CGO_ENABLED=1 GOWORK="$build/go.work" CGO_LDFLAGS="\"-L$build\" \"-L$swiftlib\"" \
+if [ -n "${NTCAMERA_DIR:-}" ]; then
+    work_dirs="$ntcamera_dir"
+    if [ -d "$root/../ntconfine/pkg/confine" ]; then
+        work_dirs="$work_dirs $root/../ntconfine $root/../ntconfine/pkg/confine"
+    fi
+    # shellcheck disable=SC2086
+    (cd "$build" && GOWORK=off go work init $work_dirs)
+    (
+        cd "$ntcamera_dir"
+        CGO_ENABLED=1 GOWORK="$build/go.work" CGO_LDFLAGS="\"-L$build\" \"-L$swiftlib\"" \
+            go build -mod=readonly -tags 'ntcamera_macos ntcamera_avfoundation' \
+            -o "$contents/MacOS/ntcamera-worker" ./cmd/ntcamera-worker
+    )
+else
+    CGO_ENABLED=1 GOWORK=off CGO_LDFLAGS="\"-L$build\" \"-L$swiftlib\"" \
         go build -mod=readonly -tags 'ntcamera_macos ntcamera_avfoundation' \
-        -o "$contents/MacOS/ntcamera-worker" ./cmd/ntcamera-worker
-)
+        -o "$contents/MacOS/ntcamera-worker" nimbleterminal.dev/ntcamera/cmd/ntcamera-worker
+fi
 
 CGO_ENABLED=0 GOWORK=off go build -mod=readonly -tags ntcamera_macos \
     -o "$contents/MacOS/m18-camera" ./examples/m18-camera

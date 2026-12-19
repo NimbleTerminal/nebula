@@ -307,7 +307,7 @@ func (s *Scene) RenderPreviewFrame(ctx context.Context, width, height int) (*Fra
 		}
 		g := obj.Geometry
 		if g.Material == nil {
-			g.Material = &nt3d.Material{Specular: 0.4, Shininess: 40}
+			g.Material = &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.4, Shininess: 40}}
 		}
 		id, sErr := scn.SetGeometry(name, g)
 		if sErr != nil {
@@ -320,10 +320,10 @@ func (s *Scene) RenderPreviewFrame(ctx context.Context, width, height int) (*Fra
 		_ = scn.SetTransform(id, norm.Mul(xf))
 	}
 	cam := nt3d.Camera{
-		Alpha:      26,
-		Beta:       35,
+		Elevation:  26,
+		Azimuth:    35,
 		Distance:   3.2,
-		YFOV:       45.0 * math.Pi / 180.0,
+		FOV:        45.0,
 		Projection: nt3d.Perspective,
 	}
 	frm3d, err := scn.Frame(cam, width, height)

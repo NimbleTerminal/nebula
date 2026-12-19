@@ -36,6 +36,7 @@ func installMockBrowserCameraJS(t *testing.T) js.Value {
 		};
 		mock.video = video;
 		const graphics = {
+			setTransform() {},
 			drawImage() {},
 			getImageData(x, y, w, h) {
 				const arr = new Uint8ClampedArray(w * h * 4);

@@ -457,7 +457,7 @@ func buildLazyCADPodScene(resolveCalls *atomic.Int32) (*nebula.Scene, error) {
 			Height:       24.0,
 			Segments:     36,
 			Color:        color.RGBA{R: 56, G: 189, B: 248, A: 255},
-			Material:     &nt3d.Material{Specular: 0.45, Shininess: 48},
+			Material:     &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.45, Shininess: 48}},
 		})
 		if err != nil {
 			return nil, err
@@ -467,7 +467,7 @@ func buildLazyCADPodScene(resolveCalls *atomic.Int32) (*nebula.Scene, error) {
 			Segments: 32,
 			Rings:    20,
 			Color:    color.RGBA{R: 251, G: 146, B: 60, A: 255},
-			Material: &nt3d.Material{Specular: 0.75, Shininess: 96},
+			Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.75, Shininess: 96}},
 		})
 		if err != nil {
 			return nil, err
@@ -478,7 +478,7 @@ func buildLazyCADPodScene(resolveCalls *atomic.Int32) (*nebula.Scene, error) {
 			Segments:    40,
 			Sides:       20,
 			Color:       color.RGBA{R: 167, G: 139, B: 250, A: 255},
-			Material:    &nt3d.Material{Specular: 0.6, Shininess: 64},
+			Material:    &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.6, Shininess: 64}},
 		})
 		if err != nil {
 			return nil, err

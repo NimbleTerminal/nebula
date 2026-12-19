@@ -43,21 +43,21 @@ and client-side `GOOS=js GOARCH=wasm` browser sessions.
 
 ## Install
 
-Requires Go 1.26.8 or later (`go.mod` pins `toolchain go1.27.4` for builds and
+Requires Go 1.26.12 or later (`go.mod` pins `toolchain go1.27.5` for builds and
 `govulncheck`).
 
 ```sh
 go get nimbleterminal.dev/nebula@latest
 ```
 
-To build for `GOOS=js GOARCH=wasm` or match NimbleTerminal's vector outline
-renderer when embedding `nebula/studio` in a downstream Go module, include the
-same `replace` directives in your application's `go.mod` (Go does not inherit
-replacements from dependencies):
+When embedding `nebula` or `nebula/studio` in a downstream Go module, include
+the same temporary `replace` directives in your application's `go.mod` (Go does
+not inherit replacements from dependencies):
 
 ```go
-replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-20261020122444-536722b0bdb6
 replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
+replace github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261213223344-84bcc0aa131c
+replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet v0.0.0-20261214174418-9b407e825b29
 ```
 
 ## Packages
@@ -72,7 +72,7 @@ replace github.com/srwiley/rasterx => github.com/neomantra/rasterx v0.1.1
 
 ## Quick Start
 
-Requires Go 1.26.8+ and [Task](https://taskfile.dev).
+Requires Go 1.26.12+ and [Task](https://taskfile.dev).
 
 ```sh
 # Build library, bin/nebula CLI, and all Milestone 1–17 examples
@@ -164,7 +164,7 @@ tidiness, dependency checksums, `golangci-lint`, `govulncheck`, `go vet`,
 Node execution tests, headless Browser Nebula Studio smoke checks across all
 nine offline presets, reproducible WASI Preview 1 guest builds, third-party
 notices, and bounded fuzzing across all thirteen fuzz targets. It requires Go
-1.26.8+, a C compiler for the race detector, [Task](https://taskfile.dev), and
+1.26.12+, a C compiler for the race detector, [Task](https://taskfile.dev), and
 Node.js.
 
 ```sh

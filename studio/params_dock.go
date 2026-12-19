@@ -340,12 +340,17 @@ func (m *Model) stepParamsDock() tea.Cmd {
 	var cmds []tea.Cmd
 
 	m.dockDirty = false
-	m.dockUI.BeginFrame()
-	cmds = append(cmds, m.buildParamsDockWidgets(true)...)
-	m.dockUI.EndFrame()
+	for range 8 {
+		m.dockUI.BeginFrame()
+		cmds = append(cmds, m.buildParamsDockWidgets(true)...)
+		m.dockUI.EndFrame()
 
-	if m.dockUI.Active == 0 {
-		m.dockSliderUndoRecorded = false
+		if m.dockUI.Active == 0 {
+			m.dockSliderUndoRecorded = false
+		}
+		if !m.dockUI.HasPendingInput() {
+			break
+		}
 	}
 	if m.dockDirty {
 		m.cachedDockView = ""
