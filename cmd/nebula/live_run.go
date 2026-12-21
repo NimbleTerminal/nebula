@@ -5,10 +5,12 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"image/color"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +36,7 @@ type liveEngineDoneMsg struct{}
 type liveEventPump struct {
 	mu          sync.Mutex
 	latestFrame *nebula.FrameRenderEvent
-	latestTTY   *nebula.FrameRenderEvent
+	latestTTYs  map[string]nebula.FrameRenderEvent
 	diags       []string
 	logs        bytes.Buffer
 	status      string
@@ -43,7 +45,8 @@ type liveEventPump struct {
 
 func newLiveEventPump() *liveEventPump {
 	return &liveEventPump{
-		notify: make(chan struct{}, 1),
+		latestTTYs: make(map[string]nebula.FrameRenderEvent),
+		notify:     make(chan struct{}, 1),
 	}
 }
 
@@ -59,9 +62,14 @@ func (p *liveEventPump) pushRender(ev nebula.FrameRenderEvent) {
 	cp := ev
 	if ev.Frame != nil {
 		p.latestFrame = &cp
+		if ev.Document != nil && ev.TTY != "" {
+			p.latestTTYs[ev.NodeID] = ev
+		} else {
+			delete(p.latestTTYs, ev.NodeID)
+		}
 	} else if ev.TTY != "" {
-		p.latestTTY = &cp
-		if ev.Document == nil {
+		p.latestTTYs[ev.NodeID] = ev
+		if p.latestFrame != nil && p.latestFrame.NodeID == ev.NodeID {
 			p.latestFrame = nil
 		}
 	}
@@ -99,13 +107,23 @@ func (p *liveEventPump) writeLog(b []byte) (int, error) {
 	return n, err
 }
 
-func (p *liveEventPump) drain() (frameEv, ttyEv *nebula.FrameRenderEvent, diags []string, rawLogs, status string) {
+func (p *liveEventPump) drain() (frameEv *nebula.FrameRenderEvent, ttyEvs []nebula.FrameRenderEvent, diags []string, rawLogs, status string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	frameEv = p.latestFrame
 	p.latestFrame = nil
-	ttyEv = p.latestTTY
-	p.latestTTY = nil
+	if len(p.latestTTYs) > 0 {
+		keys := make([]string, 0, len(p.latestTTYs))
+		for k := range p.latestTTYs {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		ttyEvs = make([]nebula.FrameRenderEvent, 0, len(keys))
+		for _, k := range keys {
+			ttyEvs = append(ttyEvs, p.latestTTYs[k])
+		}
+		clear(p.latestTTYs)
+	}
 	if len(p.diags) > 0 {
 		diags = append([]string(nil), p.diags...)
 		p.diags = p.diags[:0]
@@ -116,7 +134,7 @@ func (p *liveEventPump) drain() (frameEv, ttyEv *nebula.FrameRenderEvent, diags 
 	}
 	status = p.status
 	p.status = ""
-	return frameEv, ttyEv, diags, rawLogs, status
+	return frameEv, ttyEvs, diags, rawLogs, status
 }
 
 type liveLogWriter struct {
@@ -141,29 +159,32 @@ func settleLiveMouse() tea.Msg {
 }
 
 type liveRunModel struct {
-	eng           *nebula.Engine
-	catalog       *nebula.Catalog
-	runCtx        context.Context
-	cancelRun     context.CancelFunc
-	runDone       <-chan struct{}
-	pump          *liveEventPump
-	session       *ntpicture.TerminalSession
-	pic           *ntpicture.Picture
-	cols          int
-	rows          int
-	scrollY       int
-	surfaceID     string
-	surfaceMode   string
-	surfaceFit    string
-	lastOverlay   *nebula.CellOverlay
-	hasRaster     bool
-	lastTTY       string
-	ttyIsRaster   bool
-	logLines      []string
-	diagLines     []string
-	statusMsg     string
-	lastMouseSync time.Time
-	exiting       bool
+	eng              *nebula.Engine
+	catalog          *nebula.Catalog
+	runCtx           context.Context
+	cancelRun        context.CancelFunc
+	runDone          <-chan struct{}
+	pump             *liveEventPump
+	session          *ntpicture.TerminalSession
+	pic              *ntpicture.Picture
+	cols             int
+	rows             int
+	scrollY          int
+	surfaceID        string
+	rasterNodeID     string
+	rasterCaptionTTY string
+	dedicatedTTYs    map[string]string
+	surfaceMode      string
+	surfaceFit       string
+	lastOverlay      *nebula.CellOverlay
+	hasRaster        bool
+	lastTTY          string
+	ttyIsRaster      bool
+	logLines         []string
+	diagLines        []string
+	statusMsg        string
+	lastMouseSync    time.Time
+	exiting          bool
 }
 
 func runGraphAltScreen(
@@ -258,16 +279,17 @@ func runGraphAltScreen(
 	})
 
 	model := &liveRunModel{
-		eng:       eng,
-		catalog:   cat,
-		runCtx:    runCtx,
-		cancelRun: cancelRun,
-		runDone:   runDone,
-		pump:      pump,
-		session:   picSession,
-		pic:       surfPic,
-		cols:      max(40, initCols),
-		rows:      max(10, initRows),
+		eng:           eng,
+		catalog:       cat,
+		runCtx:        runCtx,
+		cancelRun:     cancelRun,
+		runDone:       runDone,
+		pump:          pump,
+		session:       picSession,
+		pic:           surfPic,
+		cols:          max(40, initCols),
+		rows:          max(10, initRows),
+		dedicatedTTYs: make(map[string]string),
 	}
 
 	prog := tea.NewProgram(
@@ -364,6 +386,9 @@ func (m *liveRunModel) applyGeometry() tea.Cmd {
 		return m.pic.SetVisible(false)
 	}
 	bodyRows := max(4, m.rows-1)
+	if len(m.dedicatedTTYs) > 0 {
+		bodyRows = max(4, bodyRows/2)
+	}
 	return tea.Batch(
 		m.pic.SetVisible(true),
 		m.pic.SetSize(max(8, m.cols), bodyRows),
@@ -414,7 +439,7 @@ func (m *liveRunModel) syncSurfaceMode(ev *nebula.FrameRenderEvent) tea.Cmd {
 }
 
 func (m *liveRunModel) drainEvents() tea.Cmd {
-	frameEv, ttyEv, diags, rawLogs, status := m.pump.drain()
+	frameEv, ttyEvs, diags, rawLogs, status := m.pump.drain()
 	var cmds []tea.Cmd
 
 	if status != "" {
@@ -436,38 +461,120 @@ func (m *liveRunModel) drainEvents() tea.Cmd {
 		m.logLines = lines
 	}
 
-	if ttyEv != nil {
-		m.surfaceID = ttyEv.NodeID
-		if ttyEv.Document == nil {
-			if m.hasRaster {
-				m.hasRaster = false
-				cmds = append(cmds, m.applyGeometry())
-			}
+	hadDedicated := len(m.dedicatedTTYs) > 0
+	for _, ttyEv := range ttyEvs {
+		if ttyEv.NodeID == m.rasterNodeID && ttyEv.Frame == nil {
+			m.hasRaster = false
+			m.rasterNodeID = ""
+			m.rasterCaptionTTY = ""
+			m.lastOverlay = nil
+			cmds = append(cmds, m.applyGeometry())
 		}
 		if !strings.Contains(ttyEv.TTY, "\x1b_G") {
-			m.lastTTY = ttyEv.TTY
-			m.ttyIsRaster = false
+			m.dedicatedTTYs[ttyEv.NodeID] = ttyEv.TTY
 		}
 	}
 
 	if frameEv != nil && frameEv.Frame != nil {
-		m.surfaceID = frameEv.NodeID
+		m.rasterNodeID = frameEv.NodeID
 		m.lastOverlay = frameEv.Overlay
 		cmds = append(cmds, m.syncSurfaceMode(frameEv))
-		if !m.hasRaster {
-			m.hasRaster = true
-			cmds = append(cmds, m.applyGeometry())
+		wasRaster := m.hasRaster
+		m.hasRaster = true
+		if frameEv.Document != nil {
+			if frameEv.TTY != "" && !strings.Contains(frameEv.TTY, "\x1b_G") {
+				m.dedicatedTTYs[frameEv.NodeID] = frameEv.TTY
+			}
+		} else {
+			delete(m.dedicatedTTYs, frameEv.NodeID)
+			if frameEv.TTY != "" && !strings.Contains(frameEv.TTY, "\x1b_G") {
+				m.rasterCaptionTTY = frameEv.TTY
+			} else {
+				m.rasterCaptionTTY = ""
+			}
 		}
-		if frameEv.TTY != "" && !strings.Contains(frameEv.TTY, "\x1b_G") {
-			m.lastTTY = frameEv.TTY
-			m.ttyIsRaster = frameEv.Document == nil
-		} else if frameEv.TTY == "" {
-			m.ttyIsRaster = frameEv.Document == nil
+		if !wasRaster {
+			cmds = append(cmds, m.applyGeometry())
 		}
 		cmds = append(cmds, m.pic.SetImageImmutable(frameEv.Frame.RGBA()))
 	}
 
+	m.refreshLiveTTY()
+	if hadDedicated != (len(m.dedicatedTTYs) > 0) && m.hasRaster {
+		cmds = append(cmds, m.applyGeometry())
+	}
+
 	return tea.Batch(cmds...)
+}
+
+func (m *liveRunModel) refreshLiveTTY() {
+	sp := m.eng.FlatSpec()
+	if sp == nil {
+		sp = m.eng.Spec()
+	}
+	if sp != nil {
+		if m.rasterNodeID != "" {
+			if _, ok := sp.Nodes[m.rasterNodeID]; !ok {
+				m.hasRaster = false
+				m.rasterNodeID = ""
+				m.rasterCaptionTTY = ""
+				m.lastOverlay = nil
+			}
+		}
+		for id := range m.dedicatedTTYs {
+			if _, ok := sp.Nodes[id]; !ok {
+				delete(m.dedicatedTTYs, id)
+			}
+		}
+	}
+
+	ids := make([]string, 0, len(m.dedicatedTTYs))
+	for id, tty := range m.dedicatedTTYs {
+		if strings.TrimSpace(tty) != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		var ay, ax, by, bx float64
+		if sp != nil {
+			if na, ok := sp.Nodes[a]; ok && na.UI != nil {
+				ax, ay = na.UI.X, na.UI.Y
+			}
+			if nb, ok := sp.Nodes[b]; ok && nb.UI != nil {
+				bx, by = nb.UI.X, nb.UI.Y
+			}
+		}
+		if c := cmp.Compare(ay, by); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(ax, bx); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+
+	var active []string
+	if m.rasterNodeID != "" {
+		active = append(active, m.rasterNodeID)
+	}
+	for _, id := range ids {
+		if !slices.Contains(active, id) {
+			active = append(active, id)
+		}
+	}
+	m.surfaceID = strings.Join(active, " + ")
+
+	if len(ids) > 0 {
+		blocks := make([]string, 0, len(ids))
+		for _, id := range ids {
+			blocks = append(blocks, strings.TrimRight(m.dedicatedTTYs[id], "\n"))
+		}
+		m.lastTTY = strings.Join(blocks, "\n\n")
+		m.ttyIsRaster = false
+		return
+	}
+	m.lastTTY = m.rasterCaptionTTY
+	m.ttyIsRaster = m.rasterCaptionTTY != ""
 }
 
 func (m *liveRunModel) triggerSources() {

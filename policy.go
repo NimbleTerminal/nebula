@@ -37,6 +37,7 @@ var (
 	ErrNetworkBlocked   = errors.New("nebula: network target blocked by policy")
 	ErrPathBlocked      = errors.New("nebula: filesystem target blocked by policy")
 	ErrDeviceBlocked    = errors.New("nebula: camera device blocked by policy")
+	ErrAudioBlocked     = errors.New("nebula: audio device blocked by policy")
 	ErrResponseTooLarge = errors.New("nebula: HTTP response exceeds byte limit")
 )
 
@@ -647,4 +648,55 @@ func (h *scopedCameraHost) AuthorizeDevice(rawDevice string) (string, CameraWork
 		WorkerPath: h.policy.CameraWorkerPath,
 		StagePath:  h.policy.CameraStagePath,
 	}, nil
+}
+
+const maxAudioDeviceBytes = 128
+
+type scopedAudioHost struct {
+	nodeID   string
+	nodeCaps []nodegraph.Capability
+	policy   Policy
+}
+
+func newScopedAudioHost(nodeID string, nodeCaps []nodegraph.Capability, policy Policy) *scopedAudioHost {
+	return &scopedAudioHost{
+		nodeID:   nodeID,
+		nodeCaps: append([]nodegraph.Capability(nil), nodeCaps...),
+		policy:   policy,
+	}
+}
+
+func (h *scopedAudioHost) AuthorizeDevice(rawDevice string) (string, error) {
+	cleaned := strings.TrimSpace(rawDevice)
+	if cleaned == "" || len(cleaned) > maxAudioDeviceBytes {
+		return "", fmt.Errorf("node %q: %w: empty or oversized audio device %q", h.nodeID, ErrAudioBlocked, rawDevice)
+	}
+	if cleaned == "*" || strings.Contains(cleaned, "..") || strings.ContainsAny(cleaned, `/\*`) {
+		return "", fmt.Errorf("node %q: %w: invalid audio device %q", h.nodeID, ErrAudioBlocked, rawDevice)
+	}
+	for _, r := range cleaned {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("node %q: %w: control/whitespace rune in audio device %q", h.nodeID, ErrAudioBlocked, rawDevice)
+		}
+	}
+
+	reqCap := nodegraph.Capability{Kind: "audio", Scope: cleaned}
+	if !reqCap.Valid() {
+		return "", fmt.Errorf("node %q: %w: invalid audio capability scope %q", h.nodeID, ErrAudioBlocked, rawDevice)
+	}
+
+	declared := false
+	for _, nc := range h.nodeCaps {
+		if nc.Kind == "audio" && nc.Valid() && nc.Covers(reqCap) {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return "", fmt.Errorf("node %q: %w: %q not declared on node", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	if !h.policy.Allows(reqCap) {
+		return "", fmt.Errorf("node %q: %w: %q", h.nodeID, ErrCapabilityDenied, reqCap)
+	}
+	return cleaned, nil
 }

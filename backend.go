@@ -45,6 +45,7 @@ func BackendProfile() *nodegraph.BackendProfile {
 			"storage",
 			"tty",
 			"camera",
+			"audio",
 		},
 	}
 }

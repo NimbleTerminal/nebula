@@ -9,6 +9,7 @@ package studio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"image"
@@ -111,10 +112,20 @@ func newEngineEventPump() *engineEventPump {
 
 func (p *engineEventPump) pushRender(ev nebula.FrameRenderEvent) {
 	p.mu.Lock()
-	if len(p.renders) >= 16 {
-		p.renders = p.renders[len(p.renders)-15:]
+	replaced := false
+	for i := len(p.renders) - 1; i >= 0; i-- {
+		if p.renders[i].NodeID == ev.NodeID {
+			p.renders[i] = ev
+			replaced = true
+			break
+		}
 	}
-	p.renders = append(p.renders, ev)
+	if !replaced {
+		if len(p.renders) >= 32 {
+			p.renders = p.renders[len(p.renders)-31:]
+		}
+		p.renders = append(p.renders, ev)
+	}
 	p.mu.Unlock()
 	p.ping()
 }
@@ -223,6 +234,14 @@ func settleMouse() tea.Msg {
 	return nil
 }
 
+func studioEditorTheme() editor.Theme {
+	th := editor.DefaultTheme()
+	if th.TypeColors != nil {
+		th.TypeColors[nebula.BaseAudioPCM] = color.NRGBA{R: 34, G: 211, B: 238, A: 255}
+	}
+	return th
+}
+
 type topBarButton struct {
 	id       string
 	startCol int
@@ -256,6 +275,8 @@ type Model struct {
 	lastTTY              string
 	lastTTYFromRaster    bool
 	lastTTYNodeID        string
+	dedicatedTTYs        map[string]string
+	rasterCaptionTTY     string
 	lastRasterNodeID     string
 	lastSurfaceID        string
 	lastSurfaceRGBA      *image.RGBA
@@ -388,15 +409,18 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 		layout:         cfg.Layout,
 		showParamsDock: !cfg.HideParamsDock,
 		specRev:        1,
+		dedicatedTTYs:  make(map[string]string),
 		lastTapEvents:  make(map[string]nebula.OutletTapEvent),
 		tapSparklines:  make(map[string][]float64),
 	}
 	m.initParamsDock(max(28, cols/3), 12)
 
+	edTheme := studioEditorTheme()
 	ed := editor.New(eng.Spec(), cat.SharedRegistry(), editor.Options{
 		BackendProfile: *cat.BackendProfile(),
 		Library:        cat.Library(),
 		Mode:           cfg.Mode,
+		Theme:          &edTheme,
 		Layout:         cfg.GraphLayout,
 		PictureSession: picSession,
 		OnPerfEvent:    cfg.OnPerfEvent,
@@ -439,6 +463,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 				m.lastReport = &rep
 				m.dockDirty = true
 				m.statusBanner = formatReloadSummary(rep)
+				m.pruneRemovedSurfaceState()
 				m.syncEngineTapWithSpec(rootSpec)
 				if cfg.AutoTriggerOnReload && rep.RuntimeChanged {
 					m.TriggerSources()
@@ -465,6 +490,7 @@ func New(parentCtx context.Context, cfg Config) (*Model, error) {
 			m.dirtyDisk = true
 			m.dockDirty = true
 			m.statusBanner = formatReloadSummary(rep)
+			m.pruneRemovedSurfaceState()
 			m.syncEngineTapWithSpec(next)
 			if cfg.AutoTriggerOnReload && rep.RuntimeChanged {
 				m.TriggerSources()
@@ -500,6 +526,113 @@ func (m *Model) LastReloadReport() *nebula.ReloadReport {
 // LastSurfaceTTY returns the latest rendered TTY surface snapshot.
 func (m *Model) LastSurfaceTTY() string {
 	return m.lastTTY
+}
+
+func (m *Model) activeRuntimeSpec() *nodegraph.Spec {
+	if m.engine == nil {
+		return nil
+	}
+	if sp := m.engine.FlatSpec(); sp != nil {
+		return sp
+	}
+	return m.engine.Spec()
+}
+
+func (m *Model) sortedDedicatedTTYIDs(spec *nodegraph.Spec) []string {
+	if len(m.dedicatedTTYs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(m.dedicatedTTYs))
+	for id, tty := range m.dedicatedTTYs {
+		if strings.TrimSpace(tty) != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		var ay, ax, by, bx float64
+		if spec != nil {
+			if na, ok := spec.Nodes[a]; ok && na.UI != nil {
+				ax, ay = na.UI.X, na.UI.Y
+			}
+			if nb, ok := spec.Nodes[b]; ok && nb.UI != nil {
+				bx, by = nb.UI.X, nb.UI.Y
+			}
+		}
+		if c := cmp.Compare(ay, by); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(ax, bx); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return ids
+}
+
+func (m *Model) activeSurfaceSummary() string {
+	var parts []string
+	if m.lastRasterNodeID != "" {
+		parts = append(parts, m.lastRasterNodeID)
+	}
+	for _, id := range m.sortedDedicatedTTYIDs(m.activeRuntimeSpec()) {
+		if !slices.Contains(parts, id) {
+			parts = append(parts, id)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " + ")
+	}
+	return m.lastSurfaceID
+}
+
+func (m *Model) pruneRemovedSurfaceState() bool {
+	spec := m.activeRuntimeSpec()
+	changed := false
+	if spec != nil {
+		if m.lastRasterNodeID != "" {
+			if _, ok := spec.Nodes[m.lastRasterNodeID]; !ok {
+				m.hasRasterFrame = false
+				m.lastRasterNodeID = ""
+				m.lastSurfaceRGBA = nil
+				m.lastSurfaceOverlay = nil
+				m.rasterCaptionTTY = ""
+				changed = true
+			}
+		}
+		for id := range m.dedicatedTTYs {
+			if _, ok := spec.Nodes[id]; !ok {
+				delete(m.dedicatedTTYs, id)
+				changed = true
+			}
+		}
+	}
+	if changed {
+		m.refreshComposedTTY(spec)
+	}
+	return changed
+}
+
+func (m *Model) refreshComposedTTY(spec *nodegraph.Spec) {
+	ids := m.sortedDedicatedTTYIDs(spec)
+	if len(ids) > 0 {
+		blocks := make([]string, 0, len(ids))
+		for _, id := range ids {
+			blocks = append(blocks, strings.TrimRight(m.dedicatedTTYs[id], "\n"))
+		}
+		m.lastTTY = strings.Join(blocks, "\n\n")
+		m.lastTTYFromRaster = false
+		m.lastTTYNodeID = ids[0]
+		if m.lastRasterNodeID != "" {
+			m.lastSurfaceID = m.lastRasterNodeID
+		} else {
+			m.lastSurfaceID = ids[0]
+		}
+		return
+	}
+	m.lastTTY = m.rasterCaptionTTY
+	m.lastTTYFromRaster = m.rasterCaptionTTY != ""
+	m.lastTTYNodeID = m.lastRasterNodeID
+	m.lastSurfaceID = m.lastRasterNodeID
 }
 
 // LastSurfaceMode returns the latest dynamic presentation mode reported by a raster surface.
@@ -629,8 +762,8 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 	var cmds []tea.Cmd
 
 	viewerNeedsRefresh := false
+	prevDedicated := !m.lastTTYFromRaster && m.lastTTY != ""
 	for _, ev := range renders {
-		m.lastSurfaceID = ev.NodeID
 		if ev.Frame != nil {
 			m.hasRasterFrame = true
 			m.lastRasterNodeID = ev.NodeID
@@ -638,13 +771,17 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 			m.lastSurfaceMode = ev.RenderMode
 			m.lastSurfaceFit = ev.Fit
 			m.lastSurfaceOverlay = ev.Overlay
-			dedicatedOtherTTY := m.lastTTY != "" && !m.lastTTYFromRaster && m.lastTTYNodeID != "" && m.lastTTYNodeID != ev.NodeID
-			if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") && !dedicatedOtherTTY {
-				m.lastTTY = ev.TTY
-				m.lastTTYNodeID = ev.NodeID
-				m.lastTTYFromRaster = ev.Document == nil
-			} else if ev.TTY == "" && !dedicatedOtherTTY {
-				m.lastTTYFromRaster = ev.Document == nil
+			if ev.Document != nil {
+				if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") {
+					m.dedicatedTTYs[ev.NodeID] = ev.TTY
+				}
+			} else {
+				delete(m.dedicatedTTYs, ev.NodeID)
+				if ev.TTY != "" && !strings.Contains(ev.TTY, "\x1b_G") {
+					m.rasterCaptionTTY = ev.TTY
+				} else {
+					m.rasterCaptionTTY = ""
+				}
 			}
 			viewerNeedsRefresh = true
 			continue
@@ -655,24 +792,22 @@ func (m *Model) DrainEngineEvents() tea.Cmd {
 				m.lastRasterNodeID = ""
 				m.lastSurfaceRGBA = nil
 				m.lastSurfaceOverlay = nil
+				m.rasterCaptionTTY = ""
 			}
 			if !strings.Contains(ev.TTY, "\x1b_G") {
-				m.lastTTY = ev.TTY
-				m.lastTTYNodeID = ev.NodeID
-				m.lastTTYFromRaster = false
+				m.dedicatedTTYs[ev.NodeID] = ev.TTY
 			}
 			viewerNeedsRefresh = true
 		}
 	}
-	if m.lastRasterNodeID != "" && m.engine != nil {
-		if spec := m.engine.Spec(); spec != nil {
-			if _, ok := spec.Nodes[m.lastRasterNodeID]; !ok {
-				m.hasRasterFrame = false
-				m.lastRasterNodeID = ""
-				m.lastSurfaceRGBA = nil
-				viewerNeedsRefresh = true
-			}
-		}
+	if m.pruneRemovedSurfaceState() {
+		viewerNeedsRefresh = true
+	} else if len(renders) > 0 {
+		m.refreshComposedTTY(m.activeRuntimeSpec())
+	}
+	nowDedicated := !m.lastTTYFromRaster && m.lastTTY != ""
+	if prevDedicated != nowDedicated {
+		viewerNeedsRefresh = true
 	}
 
 	activeTap := m.activeViewerTapNode()
@@ -1583,8 +1718,8 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 		hdrBG = "#0369A1"
 	}
 	surfTitle := "LIVE NEBULA SURFACE"
-	if m.lastSurfaceID != "" {
-		surfTitle = fmt.Sprintf("LIVE SURFACE · %s", m.lastSurfaceID)
+	if summary := m.activeSurfaceSummary(); summary != "" {
+		surfTitle = fmt.Sprintf("LIVE SURFACE · %s", summary)
 	}
 	if activeTap != "" {
 		hdrBG = "#B45309"
@@ -1594,7 +1729,10 @@ func (m *Model) renderOutputPane(cols, rows int) string {
 		}
 		if m.abCompare && m.lastSurfaceRGBA != nil {
 			hdrBG = "#0E7490"
-			surfName := m.lastSurfaceID
+			surfName := m.lastRasterNodeID
+			if surfName == "" {
+				surfName = m.lastSurfaceID
+			}
 			if surfName == "" {
 				surfName = "Surface"
 			}

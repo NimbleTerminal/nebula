@@ -1589,3 +1589,176 @@ func TestStudioNTLayoutShellResponsiveBreakpointsAndSplitter(t *testing.T) {
 		t.Fatalf("expected 4 lines at minimal 96x4 viewport, got %d", gotLines)
 	}
 }
+
+func TestStudioMultiSurfaceRasterAndMultipleTTYSurfacesNoFlicker(t *testing.T) {
+	spec, err := nodegraph.ParseYAML([]byte(`version: 1
+name: multi-tty-no-flicker
+nodes:
+  probe:
+    type: source/media-probe@1
+    params:
+      columns: 16
+      max_cover_size: 96
+      source: synth:album
+    ui: {x: 40, y: 40}
+  synth:
+    type: source/audio@1
+    params:
+      autoplay: false
+      block_frames: 512
+      fps: 0
+      sample_rate: 44100
+      source: synth:chords
+    ui: {x: 40, y: 200}
+  analyze:
+    type: transform/audio-analyze@1
+    params:
+      bands: 8
+      fft_size: 512
+    ui: {x: 300, y: 200}
+  stage_view:
+    type: surface/image@1
+    params:
+      columns: 36
+      max_rows: 10
+      mode: glyph
+      title: COVER STAGE
+    ui: {x: 600, y: 40}
+  vu:
+    type: surface/audio@1
+    params:
+      columns: 48
+      device: none
+      title: NEBULA VU PANEL
+    ui: {x: 600, y: 200}
+  eq_chart:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 48
+      mode: tty
+      palette: nebula
+      rows: 8
+      title: FFT SPECTRUM PANEL
+      x: label
+      y: magnitude
+    ui: {x: 900, y: 200}
+edges:
+  - from: probe.cover
+    to: stage_view.frame
+  - from: probe.info
+    to: vu.info
+  - from: synth.pcm
+    to: analyze.pcm
+  - from: synth.pcm
+    to: vu.pcm
+  - from: analyze.spectrum
+    to: eq_chart.data
+  - from: analyze.spectrum
+    to: vu.spectrum
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	clk := nebula.NewManualClock(time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC))
+
+	st, err := New(ctx, Config{
+		InitialSpec:    spec,
+		Catalog:        nodes.DefaultCatalog(),
+		Clock:          clk,
+		Mode:           editor.RenderGrid,
+		Layout:         LayoutSplit,
+		Width:          140,
+		Height:         40,
+		HideParamsDock: true,
+	})
+	if err != nil {
+		t.Fatalf("studio.New: %v", err)
+	}
+	defer func() { _ = st.Shutdown() }()
+
+	stepCmd := func(cmd tea.Cmd) {
+		var walk func(tea.Cmd, int)
+		walk = func(c tea.Cmd, depth int) {
+			if c == nil || depth > 6 {
+				return
+			}
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if _, isPump := msg.(pumpTickMsg); isPump {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					walk(sub, depth+1)
+				}
+				return
+			}
+			_, next := st.Update(msg)
+			walk(next, depth+1)
+		}
+		walk(cmd, 0)
+	}
+	stepCmd(st.Init())
+
+	// Wait for initial probe.cover -> stage_view render.
+	for range 50 {
+		_ = st.Engine().Barrier(ctx)
+		_, _ = clk.Advance(ctx, 16*time.Millisecond)
+		_ = st.Engine().Barrier(ctx)
+		stepCmd(st.DrainEngineEvents())
+		if st.hasRasterFrame {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Step synth -> both vu and eq_chart emit TTY frames.
+	if err := st.Engine().SendInput(ctx, "synth", "trigger", nebula.BangValue()); err != nil {
+		t.Fatalf("SendInput synth trigger: %v", err)
+	}
+	_ = st.Engine().Barrier(ctx)
+	_, _ = clk.Advance(ctx, 16*time.Millisecond)
+	_ = st.Engine().Barrier(ctx)
+	stepCmd(st.DrainEngineEvents())
+
+	checkStableView := func(label string) {
+		t.Helper()
+		view := st.View().Content
+		for _, want := range []string{
+			"LIVE SURFACE · stage_view + vu + eq_chart",
+			"NEBULA VU PANEL",
+			"FFT SPECTRUM PANEL",
+		} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s: expected Studio View() to contain %q without flickering; got:\n%s", label, want, view)
+			}
+		}
+		// Verify deterministic (UI.Y, UI.X, ID) order: vu (x=600,y=200) appears above eq_chart (x=900,y=200).
+		if strings.Index(st.LastSurfaceTTY(), "NEBULA VU PANEL") > strings.Index(st.LastSurfaceTTY(), "FFT SPECTRUM PANEL") {
+			t.Fatalf("%s: expected vu before eq_chart in composed TTY:\n%s", label, st.LastSurfaceTTY())
+		}
+	}
+	checkStableView("initial multi-surface render")
+
+	// Simulate staggered single-surface pump arrivals (first only eq_chart, then only vu):
+	// neither staggered arrival may overwrite the sibling TTY surface or flicker the header!
+	st.pump.pushRender(nebula.FrameRenderEvent{
+		NodeID: "eq_chart",
+		TTY:    "FFT SPECTRUM PANEL\n  bar0 ████████",
+	})
+	stepCmd(st.DrainEngineEvents())
+	checkStableView("after isolated eq_chart frame")
+
+	st.pump.pushRender(nebula.FrameRenderEvent{
+		NodeID: "vu",
+		TTY:    "NEBULA VU PANEL · updated\nL ██████░░ -12.0 dB",
+	})
+	stepCmd(st.DrainEngineEvents())
+	checkStableView("after isolated vu frame")
+}

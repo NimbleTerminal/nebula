@@ -504,6 +504,16 @@ func FormatValuePreview(
 		lines = []string{val.Type().String(), summary}
 		return strings.Join(lines, " · "), lines, summary, float64(objsCount), false
 
+	case BaseAudioPCM:
+		aud, _ := val.Audio()
+		if aud == nil {
+			return "audio/pcm(nil)", []string{"audio/pcm(nil)"}, "audio/pcm(nil)", 0, false
+		}
+		rms := aud.CombinedRMS()
+		summary = fmt.Sprintf("%dHz %dch · %.1f dBFS", aud.SampleRate(), aud.Channels(), aud.DBFS())
+		lines = formatAudioPreviewLines(aud, maxCols, maxRows)
+		return strings.Join(lines, "\n"), lines, summary, rms, true
+
 	case nodegraph.BaseEvent:
 		payload, _ := val.EventPayload()
 		if payload == nil {

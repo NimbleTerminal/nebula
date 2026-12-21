@@ -1,6 +1,6 @@
 module nimbleterminal.dev/nebula
 
-go 1.26.12
+go 1.27.0
 
 toolchain go1.27.5
 
@@ -9,20 +9,22 @@ require (
 	charm.land/bubbletea/v2 v2.4.1
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/Gaurav-Gosain/tuiffects v0.7.1
-	github.com/NimbleMarkets/ntcharts/v2 v2.11.0
+	github.com/NimbleMarkets/ntcharts/v2 v2.12.0
 	github.com/charmbracelet/x/ansi v0.12.1
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/extism/go-sdk v1.7.1
-	github.com/go-webgpu/goffi v0.6.9-0.20261213231421-384c00c72a45
-	github.com/gogpu/gputypes v0.9.2
-	github.com/gogpu/naga v0.22.8
+	github.com/go-webgpu/goffi v0.6.10
+	github.com/gogpu/gputypes v0.9.3
+	github.com/gogpu/naga v0.22.11
 	github.com/gogpu/wgpu v0.35.7
 	github.com/mattn/go-runewidth v0.0.33
 	github.com/spf13/pflag v1.1.0
 	github.com/tetratelabs/wazero v1.12.0
+	gitlab.com/gomidi/midi/v2 v2.3.24
 	golang.org/x/image v0.49.0
 	nimbleterminal.dev/booba v0.15.0
 	nimbleterminal.dev/nt3d v0.16.1
+	nimbleterminal.dev/ntaudio v0.2.0
 	nimbleterminal.dev/ntcamera v0.3.2
 	nimbleterminal.dev/ntfonts v0.3.1
 	nimbleterminal.dev/ntgpuimage v0.7.0
@@ -31,9 +33,9 @@ require (
 	nimbleterminal.dev/ntlayout v0.2.0
 	nimbleterminal.dev/ntmediabox v0.4.0
 	nimbleterminal.dev/ntnodegraph v0.2.2
-	nimbleterminal.dev/ntpicture v0.3.2-0.20261213232530-5f25c959b63e
+	nimbleterminal.dev/ntpicture v0.3.2
 	nimbleterminal.dev/nttypeset v0.4.0
-	nimbleterminal.dev/ntvideo v0.7.0
+	nimbleterminal.dev/ntvideo v0.9.0
 )
 
 require (
@@ -57,6 +59,7 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 // indirect
+	github.com/sinshu/go-meltysynth v0.0.0-20230205031334-05d311382fc4 // indirect
 	github.com/srwiley/rasterx v0.0.0-20261128054241-78f2104be592 // indirect
 	github.com/tetratelabs/wabin v0.0.0-20230304001439-f6f874872834 // indirect
 	github.com/xo/terminfo v1.3.1 // indirect

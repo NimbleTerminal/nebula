@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -752,6 +753,9 @@ func FuzzCameraSource(f *testing.F) {
 	f.Add("/dev/video0", "YUYV", 640, 480, 30.0, true, 0)
 	f.Add("../video0", "BAD", 33, -5, -1.0, false, -2)
 
+	cat := DefaultCatalog()
+	valOpts := nodegraph.ValidateOptions{Backend: cat.BackendProfile()}
+
 	f.Fuzz(func(t *testing.T, device, format string, width, height int, fps float64, autoplay bool, maxFrames int) {
 		if len(device) > 512 || len(format) > 64 {
 			return
@@ -774,10 +778,7 @@ func FuzzCameraSource(f *testing.F) {
 				},
 			},
 		}
-		cat := DefaultCatalog()
-		if _, err := nodegraph.Validate(spec, cat.SharedRegistry(), nodegraph.ValidateOptions{
-			Backend: cat.BackendProfile(),
-		}); err != nil {
+		if _, err := nodegraph.Validate(spec, cat.SharedRegistry(), valOpts); err != nil {
 			return
 		}
 		// Zero-grant Policy must never allow non-synth camera instantiation!
@@ -795,4 +796,155 @@ func FuzzCameraSource(f *testing.F) {
 		}
 		_ = camNode.Close()
 	})
+}
+
+func FuzzAudioNodes(f *testing.F) {
+	f.Add([]byte(`{"key":60,"vel":100,"chan":0,"dur_ms":250}`), []byte{0, 64, 128, 255, 32, 96, 200, 10}, "synth:sine440", "none", 48000, 16)
+	f.Add([]byte(`{"notes":[48,55,60,64,67],"vel":127,"dur_ms":500}`), []byte{255, 0, 255, 0, 128, 128, 64, 192}, "synth:chords", "default", 44100, 24)
+	f.Add([]byte(`{"key":-5,"notes":[999]}`), []byte{}, "../secret.wav", "/dev/dsp", 22050, 8)
+
+	cat := DefaultCatalog()
+	valOpts := nodegraph.ValidateOptions{Backend: cat.BackendProfile()}
+
+	f.Fuzz(func(t *testing.T, noteJSON, pcmSeed []byte, source, device string, sampleRate, bands int) {
+		if len(noteJSON) > 16<<10 || len(pcmSeed) > 8192 || len(source) > 256 || len(device) > 128 {
+			return
+		}
+
+		// 1. Fuzz live MIDI note JSON parser: all returned MIDI fields must be bounded and finite.
+		if keys, vel, ch, durMs, err := parseLiveNoteJSON(noteJSON); err == nil {
+			if len(keys) == 0 || len(keys) > 16 {
+				t.Fatalf("invalid live note key count %d", len(keys))
+			}
+			for _, k := range keys {
+				if k > 127 {
+					t.Fatalf("out-of-range MIDI key %d", k)
+				}
+			}
+			if vel < 1 || vel > 127 || ch > 15 || math.IsNaN(durMs) || math.IsInf(durMs, 0) || durMs <= 0 || durMs > 10000 {
+				t.Fatalf("out-of-bounds live note fields vel=%d ch=%d durMs=%v", vel, ch, durMs)
+			}
+		}
+
+		// 2. Fuzz AudioBuffer + transform/audio-analyze@1 FFT & ShaderUniforms compatibility.
+		if len(pcmSeed) >= 2 {
+			sr := min(max(sampleRate, nebula.MinAudioSampleRate), nebula.MaxAudioSampleRate)
+			nFrames := min(max(len(pcmSeed)/2, 1), 1024)
+			left := make([]float32, nFrames)
+			right := make([]float32, nFrames)
+			for i := range nFrames {
+				bL := pcmSeed[(2*i)%len(pcmSeed)]
+				bR := pcmSeed[(2*i+1)%len(pcmSeed)]
+				left[i] = (float32(bL)/127.5 - 1.0) * 1.25
+				right[i] = (float32(bR)/127.5 - 1.0) * 1.25
+			}
+			buf, err := nebula.NewAudioBuffer(sr, left, right, 0.1, 1)
+			if err != nil {
+				t.Fatalf("NewAudioBuffer failed on bounded inputs: %v", err)
+			}
+			if math.IsNaN(buf.CombinedRMS()) || math.IsInf(buf.CombinedRMS(), 0) || math.IsNaN(buf.DBFS()) || math.IsInf(buf.DBFS(), 0) {
+				t.Fatalf("non-finite AudioBuffer metrics rms=%v dbfs=%v", buf.CombinedRMS(), buf.DBFS())
+			}
+
+			nb := min(max(bands, minAnalyzerBands), maxAnalyzerBands)
+			anAny, err := newAudioAnalyzeNode(nebula.NodeInit{
+				ID:   "fuzz-analyze",
+				Type: AudioAnalyzeID,
+				Params: nebula.NewParams(map[string]any{
+					"bands":        nb,
+					"fft_size":     256,
+					"smoothing":    0.35,
+					"feedback_mix": 0.65,
+				}),
+			})
+			if err != nil {
+				t.Fatalf("newAudioAnalyzeNode: %v", err)
+			}
+			an := anAny.(*AudioAnalyzeNode)
+			pcmVal, err := nebula.AudioValue(buf)
+			if err != nil {
+				t.Fatalf("AudioValue: %v", err)
+			}
+			emitted := make(map[string]nebula.Value, 5)
+			err = an.OnInput(context.Background(), "pcm", pcmVal, nebula.InletState{}, fuzzEmitterFunc(func(_ context.Context, outlet string, v nebula.Value) error {
+				emitted[outlet] = v
+				return nil
+			}))
+			if err != nil {
+				t.Fatalf("AudioAnalyzeNode.OnInput failed: %v", err)
+			}
+			rawUni, ok := emitted["uniforms"].JSON()
+			if !ok || !json.Valid(rawUni) {
+				t.Fatalf("AudioAnalyzeNode emitted invalid uniforms JSON: %q", string(rawUni))
+			}
+			// Must parse cleanly through gpu/shader@1's parseShaderUniformJSON!
+			var defs [16]float32
+			if params, _, _, err := parseShaderUniformJSON(rawUni, defs); err != nil {
+				t.Fatalf("gpu/shader@1 rejected analyzer uniforms %q: %v", string(rawUni), err)
+			} else {
+				for idx, pv := range params {
+					if math.IsNaN(float64(pv)) || math.IsInf(float64(pv), 0) {
+						t.Fatalf("non-finite analyzer shader param[%d]=%v", idx, pv)
+					}
+				}
+			}
+		}
+
+		// 3. Zero-grant Policy must NEVER allow non-synth audio source or non-"none" speaker device!
+		spec := &nodegraph.Spec{
+			Version: 1,
+			Name:    "fuzz-audio-policy",
+			Nodes: map[string]nodegraph.NodeSpec{
+				"src": {
+					Type: AudioSourceID,
+					Params: map[string]any{
+						"source":   source,
+						"fps":      0.0,
+						"autoplay": false,
+					},
+				},
+				"out": {
+					Type: AudioSurfaceID,
+					Params: map[string]any{
+						"device": device,
+					},
+				},
+			},
+			Edges: []nodegraph.EdgeSpec{
+				{From: nodegraph.PortRef{Node: "src", Port: "pcm"}, To: nodegraph.PortRef{Node: "out", Port: "pcm"}},
+			},
+		}
+		if _, err := nodegraph.Validate(spec, cat.SharedRegistry(), valOpts); err != nil {
+			return
+		}
+		eng, err := nebula.NewEngine(spec, cat, nebula.EngineOptions{})
+		if err != nil {
+			return
+		}
+		defer eng.Stop()
+		rawSrc, ok := eng.Node("src")
+		if !ok {
+			t.Fatalf("missing src node after NewEngine")
+		}
+		srcNode := rawSrc.(*AudioSourceNode)
+		if !strings.HasPrefix(strings.ToLower(srcNode.source), "synth:") || srcNode.sf2Path != "" {
+			t.Fatalf("non-synth audio source %q constructed under zero-grant Policy", srcNode.source)
+		}
+		rawOut, ok := eng.Node("out")
+		if !ok {
+			t.Fatalf("missing out node after NewEngine")
+		}
+		outNode := rawOut.(*AudioSurfaceNode)
+		if outNode.sink != nil || !strings.EqualFold(outNode.device, "none") {
+			t.Fatalf("speaker device %q constructed under zero-grant Policy", outNode.device)
+		}
+		_ = srcNode.Close()
+		_ = outNode.Close()
+	})
+}
+
+type fuzzEmitterFunc func(ctx context.Context, outlet string, v nebula.Value) error
+
+func (fn fuzzEmitterFunc) Emit(ctx context.Context, outlet string, v nebula.Value) error {
+	return fn(ctx, outlet, v)
 }

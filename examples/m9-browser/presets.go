@@ -45,6 +45,9 @@ var shaderLabStudioYAML []byte
 //go:embed camera-fx-studio.yaml
 var cameraFXStudioYAML []byte
 
+//go:embed audio-fx-studio.yaml
+var audioFXStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -76,6 +79,13 @@ var presets = []Preset{
 		Description: "Live source/camera@1 (synth:bars or browser getUserMedia webcam) -> WGSL exposure/mirror/swirl lens -> 3D stage.",
 		SpecYAML:    cameraFXStudioYAML,
 		Grants:      []string{"gpu", "camera:*"},
+	},
+	{
+		ID:          "audio-fx",
+		Title:       "SoundFont 2 Synth, FFT Spectrum & Audio-Reactive WGSL Studio",
+		Description: "source/audio@1 (SF2+MIDI) + source/media-probe@1 -> Hann FFT & beat analyzer -> WGSL cover shader -> 3D stage + EQ & WebAudio.",
+		SpecYAML:    audioFXStudioYAML,
+		Grants:      []string{"gpu", "audio:*"},
 	},
 	{
 		ID:          "video-fx",
@@ -137,7 +147,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, shader-lab, camera-fx, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, shader-lab, camera-fx, audio-fx, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

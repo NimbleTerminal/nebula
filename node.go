@@ -608,6 +608,13 @@ type CameraHost interface {
 	AuthorizeDevice(rawDevice string) (device string, paths CameraWorkerPaths, err error)
 }
 
+// AudioHost exposes capability-scoped audio output/input device authorization
+// to a single instantiated node. Nodes without matching "audio:<scope>"
+// declarations and Policy grants fail closed with ErrCapabilityDenied.
+type AudioHost interface {
+	AuthorizeDevice(rawDevice string) (device string, err error)
+}
+
 // HostServices exposes capability-scoped I/O and diagnostic hooks to a single
 // instantiated node. A node never receives authority granted to sibling nodes.
 type HostServices interface {
@@ -615,6 +622,7 @@ type HostServices interface {
 	HTTPClient() *http.Client
 	FS() FileHost
 	Camera() CameraHost
+	Audio() AudioHost
 	GPU() GPUHost
 	Output() io.Writer
 	NotifyRender(ev FrameRenderEvent)

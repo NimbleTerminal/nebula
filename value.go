@@ -189,6 +189,7 @@ type Value struct {
 	frm *Frame
 	tex TextureHandle
 	scn *Scene
+	aud *AudioBuffer
 	any any
 }
 
@@ -314,6 +315,14 @@ func SceneValue(scn *Scene) (Value, error) {
 	return Value{typ: dt, scn: scn}, nil
 }
 
+// AudioValue wraps a non-nil *AudioBuffer as an "audio/pcm" Value.
+func AudioValue(aud *AudioBuffer) (Value, error) {
+	if aud == nil || aud.NumFrames() <= 0 {
+		return Value{}, fmt.Errorf("%w: nil or empty audio buffer", ErrInvalidValue)
+	}
+	return Value{typ: TypeAudioPCM, aud: aud}, nil
+}
+
 // BangValue constructs a payload-free trigger "event" Value.
 func BangValue() Value {
 	return Value{typ: nodegraph.TypeEvent}
@@ -348,6 +357,8 @@ func (v Value) Valid() bool {
 		return v.tex.ID != 0 && v.tex.Width > 0 && v.tex.Height > 0
 	case nodegraph.BaseScene:
 		return v.scn != nil
+	case BaseAudioPCM:
+		return v.aud != nil && v.aud.NumFrames() > 0
 	default:
 		return true
 	}
@@ -437,6 +448,14 @@ func (v Value) Scene() (*Scene, bool) {
 	return v.scn, true
 }
 
+// Audio returns v's *AudioBuffer (for "audio/pcm") or false.
+func (v Value) Audio() (*AudioBuffer, bool) {
+	if v.typ.Base != BaseAudioPCM || v.aud == nil {
+		return nil, false
+	}
+	return v.aud, true
+}
+
 // EventPayload returns the optional payload attached to an "event" Value.
 func (v Value) EventPayload() (any, bool) {
 	if v.typ.Base != nodegraph.BaseEvent {
@@ -486,6 +505,12 @@ func (v Value) Summary() string {
 			return fmt.Sprintf("%s(name=%q, %d objs)", v.typ, v.scn.name, v.scn.ObjectCountHint())
 		}
 		return fmt.Sprintf("%s(%d objs)", v.typ, v.scn.ObjectCountHint())
+	case BaseAudioPCM:
+		if v.aud == nil {
+			return "audio/pcm(nil)"
+		}
+		return fmt.Sprintf("audio/pcm(%dHz, %dch, %df, rms=%.3f)",
+			v.aud.SampleRate(), v.aud.Channels(), v.aud.NumFrames(), v.aud.CombinedRMS())
 	case nodegraph.BaseEvent:
 		if v.any == nil {
 			return "event(bang)"

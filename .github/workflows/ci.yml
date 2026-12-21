@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        go: ['1.26.12', '1.27.5']
+        go: ['1.27.0', '1.27.5']
     runs-on: ${{ matrix.os }}
     env:
       # Do not silently upgrade the compiler when testing the minimum version.
@@ -36,7 +36,7 @@ jobs:
         with:
           version: '3.x'
       - name: Check minimum Go compatibility
-        if: matrix.go == '1.26.12'
+        if: matrix.go == '1.27.0'
         run: |
           task vet
           task test-no-cgo

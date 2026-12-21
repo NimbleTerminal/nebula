@@ -254,7 +254,7 @@ input-colour policy so the default behaviour stays upstream's.
 If you enjoy these effects, the credit belongs upstream, with ChrisBuilds.
 ```
 
-## github.com/NimbleMarkets/ntcharts/v2 v2.11.0
+## github.com/NimbleMarkets/ntcharts/v2 v2.12.0
 
 ```
 MIT License
@@ -289,7 +289,7 @@ The source code of this project is released under the MIT License, see [LICENSE]
 
   * [`./web/_assets/NimbyFlame.svg`](./web/_assets/NimbyFlame.svg) remains **All Rights Reserved** by Neomantra Corp.  You may use it only in unmodified form and only as part of this project (e.g., in forks or distributions of the project).  You may **not** extract it for unrelated use, modify it, or redistribute it separately without explicit permission.
 
-  * [`./examples/picture/Fuji-01.png`](./examples/picture/Fuji-01.png) is from https://www.hypertalking.com/2023/05/08/1-bit-pixel-art-of-hokusais-the-great-wave-off-kanagawa/ and distributed under the "Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International License", http://creativecommons.org/licenses/by-nc-nd/4.0/.
+  * [`./examples/picture/Fuji-01.png`](https://github.com/NimbleMarkets/ntcharts/blob/v2.11.0/examples/picture/Fuji-01.png) is from https://www.hypertalking.com/2023/05/08/1-bit-pixel-art-of-hokusais-the-great-wave-off-kanagawa/ and distributed under the "Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International License", http://creativecommons.org/licenses/by-nc-nd/4.0/.
 ```
 
 ## github.com/NimbleMarkets/oksvg v0.1.7
@@ -988,7 +988,7 @@ For more information, please refer to <https://unlicense.org/>
 ---
 ```
 
-## github.com/go-webgpu/goffi v0.6.9-0.20261213231421-384c00c72a45
+## github.com/go-webgpu/goffi v0.6.10
 
 ```
 MIT License
@@ -1080,7 +1080,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/gogpu/gputypes v0.9.2
+## github.com/gogpu/gputypes v0.9.3
 
 ```
 MIT License
@@ -1106,7 +1106,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/gogpu/naga v0.22.8
+## github.com/gogpu/naga v0.22.11
 
 ```
 MIT License
@@ -1353,6 +1353,36 @@ in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## github.com/sinshu/go-meltysynth v0.0.0-20230205031334-05d311382fc4
+
+```
+MIT License
+
+MeltySynth:
+Copyright (C) 2021 Nobuaki Tanaka
+
+Go-MeltySynth:
+Copyright (C) 2022 Nobuaki Tanaka
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
@@ -1847,6 +1877,32 @@ SOFTWARE.
 MIT License
 
 Copyright (c) 2026 Zac Krebbekx
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## gitlab.com/gomidi/midi/v2 v2.3.24
+
+```
+MIT License
+
+Copyright (c) 2017 Marc Rene Arns
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2375,6 +2431,32 @@ The following files are under their respective licenses:
 MIT License
 
 Copyright (c) 2026 Neomantra Corp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## nimbleterminal.dev/ntaudio v0.2.0
+
+```
+MIT License
+
+Copyright (c) 2026 Neomantra Corp.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4102,7 +4184,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntpicture v0.3.2-0.20261213232530-5f25c959b63e
+## nimbleterminal.dev/ntpicture v0.3.2
 
 ```
 MIT License
@@ -4231,7 +4313,7 @@ Review the copies in `web/licenses/` against the pinned booba runtime's
 for gloss, Copyright (c) 2026 Neomantra Corp. It carries no third-party notice.
 ```
 
-## nimbleterminal.dev/ntvideo v0.7.0
+## nimbleterminal.dev/ntvideo v0.9.0
 
 ```
 MIT License
