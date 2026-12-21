@@ -74,7 +74,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("m9-browser", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, shader-lab, camera-fx, audio-fx, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts")
+	presetID := fs.String("preset", "gpu-3d", "Preset patch to launch: gpu-3d, shader-lab, camera-fx, audio-fx, max-msp, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts")
 	gpuBackendRaw := fs.String("gpu-backend", "auto", "GPU backend: auto, wgpu, or software")
 	modeRaw := fs.String("mode", "vector", "Initial editor render mode: vector or grid")
 	layoutRaw := fs.String("layout", "split", "Initial Studio layout: split, graph, or output")
@@ -142,12 +142,23 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 		Mode:                mode,
 		Layout:              layout,
 		ShowInspector:       false,
-		AutoTriggerOnReload: true,
+		AutoTriggerOnReload: preset.ID != "max-msp",
 	})
 	if err != nil {
 		return fmt.Errorf("init studio (%s): %w", preset.ID, err)
 	}
 	defer func() { _ = st.Shutdown() }()
+
+	if preset.ID == "max-msp" {
+		st.Editor().SelectNode("dub_fx")
+		for _, id := range []string{"metro", "seq_arp", "dub_fx"} {
+			_ = st.Editor().SetNodeParamsExpanded(id, true)
+		}
+		for _, id := range []string{"seq_chords", "seq_arp", "seq_bass"} {
+			_ = st.Editor().SetNodePreviewExpanded(id, true)
+		}
+		st.SetPinnedParamNode("dub_fx")
+	}
 
 	wrapped, err := bubblehelp.NewModelWithFallback(st, func(inner tea.Model) bubblehelp.Description {
 		m := inner.(*studio.Model)
@@ -189,7 +200,7 @@ func runMain(args []string, stdout, stderr io.Writer) error {
 func runM9Walkthrough(ctx context.Context, gpuBackend nebula.GPUBackendMode, out io.Writer) error {
 	fmt.Fprintln(out, "=== Nebula Milestone 9: Browser Build & Nested WASI Studio Walkthrough ===")
 
-	for _, presetID := range []string{"gpu-3d", "shader-lab", "camera-fx", "audio-fx", "video-fx", "lyric-fx", "subgraphs", "layout-apps", "wasm-hn", "charts"} {
+	for _, presetID := range []string{"gpu-3d", "shader-lab", "camera-fx", "audio-fx", "max-msp", "video-fx", "lyric-fx", "subgraphs", "layout-apps", "wasm-hn", "charts"} {
 		p, err := lookupPreset(presetID)
 		if err != nil {
 			return err

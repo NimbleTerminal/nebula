@@ -48,6 +48,9 @@ var cameraFXStudioYAML []byte
 //go:embed audio-fx-studio.yaml
 var audioFXStudioYAML []byte
 
+//go:embed max-msp-studio.yaml
+var maxMSPStudioYAML []byte
+
 // Preset describes a self-contained browser/native Nebula Studio patch.
 type Preset struct {
 	ID             string
@@ -85,6 +88,13 @@ var presets = []Preset{
 		Title:       "SoundFont 2 Synth, FFT Spectrum & Audio-Reactive WGSL Studio",
 		Description: "source/audio@1 (SF2+MIDI) + source/media-probe@1 -> Hann FFT & beat analyzer -> WGSL cover shader -> 3D stage + EQ & WebAudio.",
 		SpecYAML:    audioFXStudioYAML,
+		Grants:      []string{"gpu", "audio:*"},
+	},
+	{
+		ID:          "max-msp",
+		Title:       "Max/MSP/Jitter Euclidean Synth, SVF Dub Delay & Vector Scope Studio",
+		Description: "[metro] BPM/swing -> 3 Euclidean [step-seq] voices + [lfo] sweep -> 4-ch SF2 rack -> [svf~] dub delay -> WGSL Lissajous scope & WebAudio.",
+		SpecYAML:    maxMSPStudioYAML,
 		Grants:      []string{"gpu", "audio:*"},
 	},
 	{
@@ -147,7 +157,7 @@ func lookupPreset(id string) (Preset, error) {
 			return p, nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, shader-lab, camera-fx, audio-fx, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
+	return Preset{}, fmt.Errorf("unknown preset %q (expected gpu-3d, shader-lab, camera-fx, audio-fx, max-msp, video-fx, lyric-fx, subgraphs, layout-apps, wasm-hn, live-hn, or charts)", id)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

@@ -76,6 +76,14 @@ func buildProceduralSoundFont() []byte {
 			releaseTC:  -200, // ~0.89s lush decay
 			harmonics:  [][2]float64{{1, 0.74}, {2, 0.18}, {3, 0.08}},
 		},
+		{
+			presetName: "Nebula Bell Pluck",
+			instName:   "BellPluckInst",
+			sampleName: "BellPluckWave",
+			patch:      3,
+			releaseTC:  -1650, // ~0.38s glassy chime decay
+			harmonics:  [][2]float64{{1, 0.56}, {2, 0.14}, {3, 0.18}, {6, 0.08}, {9, 0.04}},
+		},
 	}
 
 	totalSamples := len(waves) * waveStride
@@ -236,6 +244,16 @@ func builtinSynthMIDIBytes(pattern string) (raw []byte, tempoBPM float64, preset
 	var tr smf.Track
 
 	switch strings.ToLower(strings.TrimSpace(pattern)) {
+	case "live":
+		tempoBPM = 120.0
+		presetName = "Nebula Multi-Channel SF2 Rack"
+		tr.Add(0, smf.MetaTempo(tempoBPM))
+		tr.Add(0, smf.Message{0xC0, 0}) // Ch 0 -> Patch 0: Nebula Electric Grand
+		tr.Add(0, smf.Message{0xC1, 1}) // Ch 1 -> Patch 1: Nebula Pulse Arp
+		tr.Add(0, smf.Message{0xC2, 2}) // Ch 2 -> Patch 2: Nebula Sub Pad
+		tr.Add(0, smf.Message{0xC3, 3}) // Ch 3 -> Patch 3: Nebula Bell Pluck
+		tr.Close(480)
+
 	case "arp":
 		tempoBPM = 132.0
 		presetName = "Nebula Pulse Arp"

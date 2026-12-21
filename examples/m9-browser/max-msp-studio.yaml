@@ -1,0 +1,297 @@
+version: 1
+name: m20-max-msp-studio
+description: Cycling '74 Max/MSP/Jitter-style generative AV patcher — [metro] BPM/swing clock -> 3 Euclidean/Dorian [step-seq] voices + 2 [lfo] modulators -> 4-channel SF2 rack (synth:live) -> [svf~] resonant filter & ping-pong dub delay -> Hann FFT -> WGSL Lissajous vector oscilloscope, 3D stage, EQ & live WebAudio [dac~].
+groups:
+  jitter_visuals:
+    label: 'Jitter Visuals: Lissajous Vector Scope, 3D Stage & Spectrum'
+    nodes: [eq_scope, jit_scope, jit_stage, jit_view]
+  max_control:
+    label: 'Max Control: [metro] Clock, Euclidean [step-seq] & [lfo] Modulators'
+    nodes: [metro, pan_lfo, seq_arp, seq_bass, seq_chords, sweep_lfo]
+  msp_signal:
+    label: 'MSP Signal: Multi-Channel SF2 Synth, [svf~] Dub Delay, FFT & [dac~]'
+    nodes: [dac, dub_fx, fft, synth]
+nodes:
+  dac:
+    type: surface/audio@1
+    capabilities: ['audio:*']
+    params:
+      columns: 58
+      device: default
+      emit_wav: false
+      title: MSP [dac~] STEREO VU & DUB MONITOR
+    ui:
+      x: 1020
+      y: 340
+      label: '[dac~] Stereo Speaker & VU'
+  dub_fx:
+    type: transform/audio-delay@1
+    params:
+      cutoff_hz: 2200
+      delay_ms: 368
+      drive: 1.22
+      feedback: 0.52
+      filter_mode: lowpass
+      mix: 0.38
+      ping_pong: true
+      resonance: 0.46
+    ui:
+      x: 700
+      y: 220
+      label: '[svf~ + tapout~] Filter & Dub Delay'
+  eq_scope:
+    type: surface/ntcharts@1
+    params:
+      chart: bar
+      columns: 58
+      mode: tty
+      palette: emerald
+      rows: 8
+      title: MSP [spectroscope~] 16-Band FFT
+      x: label
+      y: magnitude
+    ui:
+      x: 1340
+      y: 340
+      label: '[spectroscope~] FFT Bars'
+  fft:
+    type: transform/audio-analyze@1
+    params:
+      bands: 16
+      beat_cooldown_ms: 170
+      beat_threshold: 1.22
+      feedback_mix: 0.82
+      fft_size: 1024
+      smoothing: 0.38
+    ui:
+      x: 1020
+      y: 140
+      label: '[fft~] Spectrum & Beat Uniforms'
+  jit_scope:
+    type: gpu/shader@1
+    capabilities: [gpu]
+    params:
+      code: |-
+        let bass = uni.params[0].x;
+        let mid = uni.params[0].y;
+        let treb = uni.params[0].z;
+        let fb_mix = uni.params[0].w;
+        let rms = uni.params[1].x;
+        let beat = uni.params[1].z;
+        let p = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(2.2, 2.0);
+        let r = length(p);
+        let ang = atan2(p.y, p.x);
+        let gridLine = max(
+          smoothstep(0.018, 0.0, abs(fract(p.x * 2.0 + 0.5) - 0.5)),
+          smoothstep(0.018, 0.0, abs(fract(p.y * 2.0 + 0.5) - 0.5))
+        ) * 0.11;
+        let freqX = 2.0 + floor(bass * 3.0 + 0.5);
+        let freqY = 3.0 + floor(mid * 4.0 + 0.5);
+        let lissY = (0.42 + 0.36 * rms) * sin(freqX * p.x * 2.4 + uni.time * 2.2) * cos(freqY * p.x * 1.3 - uni.time * 1.4);
+        let traceDist = abs(p.y - lissY);
+        let traceCore = smoothstep(0.045 + 0.03 * beat, 0.0, traceDist);
+        let traceGlow = exp(-traceDist * (9.0 - 3.5 * bass)) * (0.45 + 0.85 * rms);
+        let sector = clamp(i32(((ang + 3.14159265) / 6.2831853) * 8.0), 0, 7);
+        var bandAmp = uni.params[2].x;
+        if (sector == 1) { bandAmp = uni.params[2].y; }
+        if (sector == 2) { bandAmp = uni.params[2].z; }
+        if (sector == 3) { bandAmp = uni.params[2].w; }
+        if (sector == 4) { bandAmp = uni.params[3].x; }
+        if (sector == 5) { bandAmp = uni.params[3].y; }
+        if (sector == 6) { bandAmp = uni.params[3].z; }
+        if (sector == 7) { bandAmp = uni.params[3].w; }
+        let haloR = 0.42 + 0.34 * bandAmp + 0.08 * beat * sin(ang * 6.0 + uni.time * 4.0);
+        let halo = smoothstep(0.04, 0.0, abs(r - haloR));
+        let phosphor = vec3<f32>(0.08, 0.96, 0.68) * (traceCore + traceGlow * 0.65)
+                     + vec3<f32>(0.22 + 0.75 * beat, 0.78, 1.0) * halo * 0.85
+                     + vec3<f32>(0.06, 0.28, 0.24) * gridLine
+                     + vec3<f32>(0.95, 0.45, 0.85) * treb * exp(-r * 2.6) * 0.45;
+        let fbUV = vec2<f32>(0.5, 0.5) + rot2d(0.012 + 0.02 * bass) * ((uv - vec2<f32>(0.5, 0.5)) * (0.988 - 0.012 * beat));
+        let trail = sampleFeedback(clamp(fbUV, vec2<f32>(0.0), vec2<f32>(1.0))).rgb * clamp(fb_mix, 0.0, 0.90);
+        let bg = vec3<f32>(0.02, 0.04, 0.07) * (1.0 - 0.25 * r);
+        return vec4<f32>(clamp(max(bg + phosphor, trail * 0.92 + phosphor * 0.65), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+      height: 162
+      speed: 1
+      width: 288
+    ui:
+      x: 1340
+      y: 60
+      label: '[jit.gl.pix] Lissajous Vector Scope'
+  jit_stage:
+    type: gpu/scene3d@1
+    capabilities: [gpu]
+    params:
+      background: '#050811'
+      distance: 2.8
+      fov: 44
+      grid: true
+      height: 162
+      mesh: diorama
+      pitch: 17
+      spin: 6
+      width: 288
+      yaw: 24
+    ui:
+      x: 1640
+      y: 60
+      label: '[jit.gl.model] 3D Scope Stage'
+  jit_view:
+    type: surface/nt3d@1
+    capabilities: [gpu]
+    params:
+      columns: 64
+      max_rows: 16
+      mesh: quad
+      mode: auto
+      title: Nebula Max/MSP/Jitter · Euclidean Synth, SVF Dub Delay & Vector Scope
+    ui:
+      x: 1920
+      y: 60
+      label: '[jit.world] 3D Orbit Window'
+  metro:
+    type: source/metro@1
+    params:
+      autoplay: true
+      bar_steps: 16
+      bpm: 122
+      subdiv: 4
+      swing: 0.08
+    ui:
+      x: 40
+      y: 220
+      label: '[metro 122bpm] Master Transport'
+  pan_lfo:
+    type: transform/lfo@1
+    params:
+      max: 0.78
+      min: -0.78
+      period_steps: 24
+      shape: sine
+    ui:
+      x: 360
+      y: 440
+      label: '[cycle~] Stereo Auto-Pan LFO'
+  seq_arp:
+    type: transform/step-seq@1
+    params:
+      accent: 18
+      channel: 1
+      chord: single
+      dur_ms: 175
+      hits: 7
+      mode: arp_pendulum
+      octaves: 2
+      program: 1
+      root: 62
+      rotate: 2
+      scale: dorian
+      steps: 16
+      velocity: 102
+    ui:
+      x: 360
+      y: 180
+      label: '[live.step] Ch1 Euclidean Pulse Arp'
+  seq_bass:
+    type: transform/step-seq@1
+    params:
+      accent: 20
+      channel: 2
+      chord: single
+      dur_ms: 260
+      hits: 5
+      mode: fifth_pulse
+      octaves: 1
+      program: 2
+      root: 38
+      rotate: 0
+      scale: minor_pentatonic
+      steps: 16
+      velocity: 114
+    ui:
+      x: 360
+      y: 310
+      label: '[live.step] Ch2 Euclidean Sub Bass'
+  seq_chords:
+    type: transform/step-seq@1
+    params:
+      accent: 14
+      channel: 0
+      chord: seventh
+      dur_ms: 520
+      hits: 3
+      mode: euclidean
+      octaves: 1
+      program: 0
+      root: 50
+      rotate: 0
+      scale: dorian
+      steps: 16
+      velocity: 92
+    ui:
+      x: 360
+      y: 50
+      label: '[live.step] Ch0 Dorian 7th Chords'
+  sweep_lfo:
+    type: transform/lfo@1
+    params:
+      max: 5200
+      min: 540
+      period_steps: 64
+      shape: triangle
+    ui:
+      x: 360
+      y: 560
+      label: '[cycle~] Filter Cutoff Sweep LFO'
+  synth:
+    type: source/audio@1
+    params:
+      autoplay: true
+      block_frames: 1024
+      fps: 30
+      gain: 1.05
+      loop: false
+      sample_rate: 48000
+      source: synth:live
+    ui:
+      x: 700
+      y: 60
+      label: '[poly~ sf2] 4-Channel SoundFont Rack'
+edges:
+  - from: dub_fx.pcm
+    to: dac.pcm
+  - from: dub_fx.pcm
+    to: fft.pcm
+  - from: fft.spectrum
+    to: dac.spectrum
+  - from: fft.spectrum
+    to: eq_scope.data
+  - from: fft.uniforms
+    to: jit_scope.uniforms
+  - from: jit_scope.texture
+    to: jit_stage.albedo
+  - from: jit_stage.texture
+    to: jit_view.texture
+  - from: metro.step
+    to: pan_lfo.step
+  - from: metro.step
+    to: seq_arp.step
+  - from: metro.step
+    to: seq_bass.step
+  - from: metro.step
+    to: seq_chords.step
+  - from: metro.step
+    to: sweep_lfo.step
+  - from: pan_lfo.value
+    to: seq_arp.pan
+  - from: seq_arp.note
+    to: synth.note
+  - from: seq_bass.note
+    to: synth.note
+  - from: seq_chords.note
+    to: synth.note
+  - from: sweep_lfo.value
+    to: dub_fx.cutoff_hz
+  - from: synth.meta
+    to: dac.info
+  - from: synth.pcm
+    to: dub_fx.pcm

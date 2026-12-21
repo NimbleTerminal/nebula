@@ -46,6 +46,7 @@ func TestM9BrowserPresetsCanonicalAndWalkthrough(t *testing.T) {
 		"[shader-lab] Composable WGSL Shadertoy & 3D Orbit Studio",
 		"[camera-fx] Live Camera & WGSL Lens Grade Studio",
 		"[audio-fx] SoundFont 2 Synth, FFT Spectrum & Audio-Reactive WGSL Studio",
+		"[max-msp] Max/MSP/Jitter Euclidean Synth, SVF Dub Delay & Vector Scope Studio",
 		"[video-fx] GPU Video Compositor & Cinema FX Studio",
 		"[lyric-fx] PTS Subtitles, tuiffects & Stage Curtain Studio",
 		"[subgraphs] Composable Subgraphs & Component Library Studio",

@@ -943,6 +943,131 @@ func FuzzAudioNodes(f *testing.F) {
 	})
 }
 
+func FuzzMaxMSPNodes(f *testing.F) {
+	f.Add("euclidean", "dorian", "seventh", "lowpass", "triangle", "0,-,2,4", 60, 16, 5, 2400.0, 0.45, 320.0, 0.55)
+	f.Add("pattern", "minor_pentatonic", "single", "bandpass", "sample_hold", "0,3,-,7,.,-2", 38, 12, 7, 650.0, 0.88, 120.0, 0.85)
+	f.Add("arp_pendulum", "chromatic", "triad", "highpass", "sine", "99,-99,bad", 72, 8, 8, 12000.0, 0.0, 15.0, 0.0)
+
+	f.Fuzz(func(
+		t *testing.T,
+		seqMode, scale, chord, filterMode, lfoShape, pattern string,
+		root, steps, hits int,
+		cutoff, res, delayMs, feedback float64,
+	) {
+		if len(seqMode) > 32 || len(scale) > 32 || len(chord) > 32 || len(filterMode) > 32 || len(lfoShape) > 32 || len(pattern) > 256 {
+			return
+		}
+
+		// 1. Fuzz transform/step-seq@1: emitted note JSON must always satisfy parseLiveNoteMessage!
+		seqAny, seqErr := newStepSeqNode(nebula.NodeInit{
+			ID:   "fuzz-seq",
+			Type: StepSeqID,
+			Params: nebula.NewParams(map[string]any{
+				"mode":    seqMode,
+				"scale":   scale,
+				"chord":   chord,
+				"pattern": pattern,
+				"root":    min(max(root, 24), 96),
+				"steps":   min(max(steps, 2), 32),
+				"hits":    min(max(hits, 0), 32),
+			}),
+		})
+		if seqErr == nil {
+			seqNode := seqAny.(*StepSeqNode)
+			for s := -3; s <= 5; s++ {
+				sv, _ := nebula.NumberValue(float64(s))
+				err := seqNode.OnInput(context.Background(), "step", sv, nebula.InletState{}, fuzzEmitterFunc(func(_ context.Context, outlet string, v nebula.Value) error {
+					if outlet == "note" {
+						raw, ok := v.JSON()
+						if !ok || !json.Valid(raw) {
+							t.Fatalf("step-seq emitted invalid JSON: %q", string(raw))
+						}
+						if _, pErr := parseLiveNoteMessage(raw); pErr != nil {
+							t.Fatalf("step-seq emitted note rejected by source/audio@1: %v (%s)", pErr, string(raw))
+						}
+					}
+					return nil
+				}))
+				if err != nil {
+					t.Fatalf("StepSeqNode.OnInput failed: %v", err)
+				}
+			}
+		}
+
+		// 2. Fuzz transform/lfo@1: all emitted numbers must be finite and within [min, max] when depth <= 1.
+		lfoAny, lfoErr := newControlLFONode(nebula.NodeInit{
+			ID:   "fuzz-lfo",
+			Type: ControlLFOID,
+			Params: nebula.NewParams(map[string]any{
+				"shape":        lfoShape,
+				"period_steps": 16.0,
+				"min":          100.0,
+				"max":          5000.0,
+			}),
+		})
+		if lfoErr == nil {
+			lfoNode := lfoAny.(*ControlLFONode)
+			sv, _ := nebula.NumberValue(float64(steps))
+			err := lfoNode.OnInput(context.Background(), "step", sv, nebula.InletState{}, fuzzEmitterFunc(func(_ context.Context, outlet string, v nebula.Value) error {
+				num, ok := v.Number()
+				if !ok || math.IsNaN(num) || math.IsInf(num, 0) {
+					t.Fatalf("non-finite LFO outlet %s=%v", outlet, num)
+				}
+				if outlet == "value" && (num < 99.999 || num > 5000.001) {
+					t.Fatalf("LFO value %v outside [100, 5000]", num)
+				}
+				return nil
+			}))
+			if err != nil {
+				t.Fatalf("ControlLFONode.OnInput failed: %v", err)
+			}
+		}
+
+		// 3. Fuzz transform/audio-delay@1 SVF + ping-pong delay stability: never NaN/Inf or > [-1, 1].
+		if !math.IsNaN(cutoff) && !math.IsInf(cutoff, 0) &&
+			!math.IsNaN(res) && !math.IsInf(res, 0) &&
+			!math.IsNaN(delayMs) && !math.IsInf(delayMs, 0) &&
+			!math.IsNaN(feedback) && !math.IsInf(feedback, 0) {
+			dlyAny, dlyErr := newAudioDelayNode(nebula.NodeInit{
+				ID:   "fuzz-delay",
+				Type: AudioDelayID,
+				Params: nebula.NewParams(map[string]any{
+					"filter_mode": filterMode,
+					"cutoff_hz":   min(max(cutoff, minSVFCutoffHz), maxSVFCutoffHz),
+					"resonance":   min(max(res, 0.0), maxSVFResonance),
+					"delay_ms":    min(max(delayMs, minDelayMs), maxDelayMs),
+					"feedback":    min(max(feedback, 0.0), maxDelayFeedbk),
+					"mix":         0.5,
+					"ping_pong":   true,
+				}),
+			})
+			if dlyErr == nil {
+				dly := dlyAny.(*AudioDelayNode)
+				left := make([]float32, 256)
+				right := make([]float32, 256)
+				for i := range 256 {
+					left[i] = float32(math.Sin(float64(i) * 0.23))
+					right[i] = float32(math.Cos(float64(i) * 0.17))
+				}
+				buf, _ := nebula.NewAudioBuffer(48000, left, right, 0, 1)
+				pcmVal, _ := nebula.AudioValue(buf)
+				err := dly.OnInput(context.Background(), "pcm", pcmVal, nebula.InletState{}, fuzzEmitterFunc(func(_ context.Context, outlet string, v nebula.Value) error {
+					if outlet == "pcm" {
+						outAud, ok := v.Audio()
+						if !ok || outAud == nil || math.IsNaN(outAud.CombinedRMS()) || math.IsInf(outAud.CombinedRMS(), 0) || outAud.CombinedPeak() > 1.0001 {
+							t.Fatalf("unstable audio-delay output: %v", outAud)
+						}
+					}
+					return nil
+				}))
+				if err != nil {
+					t.Fatalf("AudioDelayNode.OnInput failed: %v", err)
+				}
+			}
+		}
+	})
+}
+
 type fuzzEmitterFunc func(ctx context.Context, outlet string, v nebula.Value) error
 
 func (fn fuzzEmitterFunc) Emit(ctx context.Context, outlet string, v nebula.Value) error {

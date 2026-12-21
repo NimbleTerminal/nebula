@@ -77,7 +77,7 @@ func AudioSourceDescriptor() nebula.NodeDescriptor {
 					Name:        "source",
 					Type:        nodegraph.ParamString,
 					Default:     "synth:chords",
-					Description: "Audio source: synth:<chords|arp|bass|ambient|voice|sine440>, or local .mid/.midi/.wav file path (requires fs:<path>).",
+					Description: "Audio source: synth:<live|chords|arp|bass|ambient|voice|sine440>, or local .mid/.midi/.wav file path (requires fs:<path>).",
 				},
 				{
 					Name:        "sf2",
@@ -150,9 +150,19 @@ func AudioSourceDescriptor() nebula.NodeDescriptor {
 	}
 }
 
+type liveNoteMessage struct {
+	keys      []uint8
+	vel       uint8
+	ch        uint8
+	durFrames uint64
+	durMs     float64
+	prog      int // -1 when omitted, else 0..127
+	panCC     int // -1 when omitted, else 0..127
+}
+
 type audioGenerator interface {
 	NextBlock(left, right []float32) (eof bool, err error)
-	PushLiveNotes(keys []uint8, vel uint8, chanIdx uint8, durFrames uint64)
+	PushLiveNotes(msg liveNoteMessage)
 	Backend() string
 	Preset() string
 	TempoBPM() float64
@@ -263,14 +273,17 @@ func buildAudioGenerator(
 				formant:    true,
 				preset:     "Synthetic Vowel Formant",
 			}, nil
+		case "live":
+			midRaw, bpm, presetName := builtinSynthMIDIBytes("live")
+			return newSF2MIDIGenerator(rawSF2, midRaw, sampleRate, blockFrames, false, true, bpm, presetName)
 		case "", "chords", "arp", "bass", "ambient":
 			if variant == "" {
 				variant = "chords"
 			}
 			midRaw, bpm, presetName := builtinSynthMIDIBytes(variant)
-			return newSF2MIDIGenerator(rawSF2, midRaw, sampleRate, blockFrames, loop, bpm, presetName)
+			return newSF2MIDIGenerator(rawSF2, midRaw, sampleRate, blockFrames, loop, false, bpm, presetName)
 		default:
-			return nil, fmt.Errorf("%w: unknown synth audio source %q (expected synth:chords, synth:arp, synth:bass, synth:ambient, synth:voice, or synth:sine440)",
+			return nil, fmt.Errorf("%w: unknown synth audio source %q (expected synth:live, synth:chords, synth:arp, synth:bass, synth:ambient, synth:voice, or synth:sine440)",
 				nodegraph.ErrInvalidParam, src)
 		}
 	}
@@ -282,7 +295,7 @@ func buildAudioGenerator(
 		if err != nil {
 			return nil, err
 		}
-		return newSF2MIDIGenerator(rawSF2, midRaw, sampleRate, blockFrames, loop, 0, filepath.Base(src))
+		return newSF2MIDIGenerator(rawSF2, midRaw, sampleRate, blockFrames, loop, false, 0, filepath.Base(src))
 	case ".wav":
 		wavRaw, err := readBoundedHostFile(host, src, maxAudioWAVBytes)
 		if err != nil {
@@ -433,21 +446,18 @@ func (n *AudioSourceNode) OnInput(
 		if !ok || len(raw) == 0 {
 			return nil
 		}
-		keys, vel, ch, durMs, err := parseLiveNoteJSON(raw)
+		msg, err := parseLiveNoteMessage(raw)
 		if err != nil {
 			return err
 		}
-		durFrames := uint64((durMs * float64(n.sampleRate)) / 1000.0)
+		durFrames := uint64((msg.durMs * float64(n.sampleRate)) / 1000.0)
 		if durFrames < 64 {
 			durFrames = uint64(n.sampleRate / 4)
 		}
+		msg.durFrames = durFrames
 		n.mu.Lock()
-		n.gen.PushLiveNotes(keys, vel, ch, durFrames)
+		n.gen.PushLiveNotes(msg)
 		n.mu.Unlock()
-		if n.fps <= 0 {
-			_, err := n.stepAndEmit(ctx, state, out)
-			return err
-		}
 		return nil
 
 	case "trigger":
@@ -538,20 +548,31 @@ func (n *AudioSourceNode) stepAndEmit(
 func (n *AudioSourceNode) Close() error { return nil }
 
 func parseLiveNoteJSON(raw []byte) (keys []uint8, vel uint8, ch uint8, durMs float64, err error) {
+	msg, err := parseLiveNoteMessage(raw)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	return msg.keys, msg.vel, msg.ch, msg.durMs, nil
+}
+
+func parseLiveNoteMessage(raw []byte) (liveNoteMessage, error) {
 	if len(raw) > maxLiveNoteJSONBytes {
-		return nil, 0, 0, 0, fmt.Errorf("%w: note JSON exceeds %d B", nebula.ErrInvalidValue, maxLiveNoteJSONBytes)
+		return liveNoteMessage{}, fmt.Errorf("%w: note JSON exceeds %d B", nebula.ErrInvalidValue, maxLiveNoteJSONBytes)
 	}
 	var payload struct {
-		Key   *int    `json:"key"`
-		Notes []int   `json:"notes"`
-		Vel   *int    `json:"vel"`
-		Chan  int     `json:"chan"`
-		DurMs float64 `json:"dur_ms"`
+		Key   *int     `json:"key"`
+		Notes []int    `json:"notes"`
+		Vel   *int     `json:"vel"`
+		Chan  int      `json:"chan"`
+		Prog  *int     `json:"prog"`
+		Pan   *float64 `json:"pan"`
+		DurMs float64  `json:"dur_ms"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
 	if err := dec.Decode(&payload); err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("%w: invalid note JSON: %v", nebula.ErrInvalidValue, err)
+		return liveNoteMessage{}, fmt.Errorf("%w: invalid note JSON: %v", nebula.ErrInvalidValue, err)
 	}
+	var keys []uint8
 	if payload.Key != nil {
 		if *payload.Key >= 0 && *payload.Key <= 127 {
 			keys = append(keys, uint8(*payload.Key))
@@ -566,7 +587,7 @@ func parseLiveNoteJSON(raw []byte) (keys []uint8, vel uint8, ch uint8, durMs flo
 		}
 	}
 	if len(keys) == 0 {
-		return nil, 0, 0, 0, fmt.Errorf("%w: note JSON requires key (0..127) or notes array", nebula.ErrInvalidValue)
+		return liveNoteMessage{}, fmt.Errorf("%w: note JSON requires key (0..127) or notes array", nebula.ErrInvalidValue)
 	}
 	v := 100
 	if payload.Vel != nil {
@@ -578,7 +599,23 @@ func parseLiveNoteJSON(raw []byte) (keys []uint8, vel uint8, ch uint8, durMs flo
 		d = 320.0
 	}
 	d = min(d, 10000.0)
-	return keys, uint8(v), uint8(c), d, nil
+	prog := -1
+	if payload.Prog != nil && *payload.Prog >= 0 && *payload.Prog <= 127 {
+		prog = *payload.Prog
+	}
+	panCC := -1
+	if payload.Pan != nil && !math.IsNaN(*payload.Pan) && !math.IsInf(*payload.Pan, 0) {
+		clampedPan := min(max(*payload.Pan, -1.0), 1.0)
+		panCC = min(max(int(math.Round((clampedPan+1.0)*63.5)), 0), 127)
+	}
+	return liveNoteMessage{
+		keys:  keys,
+		vel:   uint8(v),
+		ch:    uint8(c),
+		durMs: d,
+		prog:  prog,
+		panCC: panCC,
+	}, nil
 }
 
 // sf2MIDIGenerator drives ntaudio/inst/sf2.Synth + ntaudio/output/offline.SongRenderer.
@@ -588,6 +625,7 @@ type sf2MIDIGenerator struct {
 	liveRing   interface{ TryPush(ntaudio.Event) bool }
 	sampleRate int
 	loop       bool
+	liveOnly   bool
 	songFrames uint64
 	tempoBPM   float64
 	presetName string
@@ -596,7 +634,7 @@ type sf2MIDIGenerator struct {
 func newSF2MIDIGenerator(
 	rawSF2, rawMID []byte,
 	sampleRate, blockFrames int,
-	loop bool,
+	loop, liveOnly bool,
 	tempoBPM float64,
 	presetName string,
 ) (*sf2MIDIGenerator, error) {
@@ -621,7 +659,7 @@ func newSF2MIDIGenerator(
 	}
 	sr := offline.NewSongRenderer(song, synth, seq.Config{SampleRate: sampleRate})
 	dur := song.Duration()
-	if loop && dur > 0 {
+	if !liveOnly && loop && dur > 0 {
 		sr.Sequencer().SetLoop(0, dur, true)
 	}
 	sr.Sequencer().Play()
@@ -634,13 +672,18 @@ func newSF2MIDIGenerator(
 		return nil, err
 	}
 
+	var songFrames uint64
+	if !liveOnly {
+		songFrames = ntaudio.DurationToFrames(dur+500*time.Millisecond, sampleRate)
+	}
 	return &sf2MIDIGenerator{
 		sr:         sr,
 		out:        out,
-		liveRing:   sr.AddProducer(512),
+		liveRing:   sr.AddProducer(1024),
 		sampleRate: sampleRate,
 		loop:       loop,
-		songFrames: ntaudio.DurationToFrames(dur+500*time.Millisecond, sampleRate),
+		liveOnly:   liveOnly,
+		songFrames: songFrames,
 		tempoBPM:   tempoBPM,
 		presetName: presetName,
 	}, nil
@@ -650,21 +693,27 @@ func (g *sf2MIDIGenerator) NextBlock(left, right []float32) (bool, error) {
 	if err := g.out.Step(left, right); err != nil {
 		return false, err
 	}
-	if !g.loop && g.songFrames > 0 && g.out.Clock().PlayedFrames() >= g.songFrames {
+	if !g.liveOnly && !g.loop && g.songFrames > 0 && g.out.Clock().PlayedFrames() >= g.songFrames {
 		return true, nil
 	}
 	return false, nil
 }
 
-func (g *sf2MIDIGenerator) PushLiveNotes(keys []uint8, vel uint8, chanIdx uint8, durFrames uint64) {
+func (g *sf2MIDIGenerator) PushLiveNotes(msg liveNoteMessage) {
 	if g.liveRing == nil {
 		return
 	}
 	nowFrame := g.out.Clock().PlayedFrames()
-	offFrame := nowFrame + durFrames
-	for _, k := range keys {
-		g.liveRing.TryPush(ntaudio.NoteOnEvent(nowFrame, 0, chanIdx, k, vel))
-		g.liveRing.TryPush(ntaudio.NoteOffEvent(offFrame, 0, chanIdx, k, 0))
+	offFrame := nowFrame + msg.durFrames
+	if msg.prog >= 0 && msg.prog <= 127 {
+		g.liveRing.TryPush(ntaudio.ProgramEvent(nowFrame, 0, msg.ch, uint8(msg.prog)))
+	}
+	if msg.panCC >= 0 && msg.panCC <= 127 {
+		g.liveRing.TryPush(ntaudio.CCEvent(nowFrame, 0, msg.ch, 10, uint8(msg.panCC)))
+	}
+	for _, k := range msg.keys {
+		g.liveRing.TryPush(ntaudio.NoteOnEvent(nowFrame, 0, msg.ch, k, msg.vel))
+		g.liveRing.TryPush(ntaudio.NoteOffEvent(offFrame, 0, msg.ch, k, 0))
 	}
 }
 
@@ -707,10 +756,10 @@ func (g *oscAudioGenerator) NextBlock(left, right []float32) (bool, error) {
 	return false, nil
 }
 
-func (g *oscAudioGenerator) PushLiveNotes(_ []uint8, _ uint8, _ uint8, _ uint64) {}
-func (g *oscAudioGenerator) Backend() string                                     { return "ntaudio/synthetic" }
-func (g *oscAudioGenerator) Preset() string                                      { return g.preset }
-func (g *oscAudioGenerator) TempoBPM() float64                                   { return 0 }
+func (g *oscAudioGenerator) PushLiveNotes(_ liveNoteMessage) {}
+func (g *oscAudioGenerator) Backend() string                 { return "ntaudio/synthetic" }
+func (g *oscAudioGenerator) Preset() string                  { return g.preset }
+func (g *oscAudioGenerator) TempoBPM() float64               { return 0 }
 
 // wavAudioGenerator plays and linearly resamples decoded WAV buffers.
 type wavAudioGenerator struct {
@@ -780,7 +829,7 @@ func (g *wavAudioGenerator) NextBlock(left, right []float32) (bool, error) {
 	return eof && errors.Is(nil, nil), nil
 }
 
-func (g *wavAudioGenerator) PushLiveNotes(_ []uint8, _ uint8, _ uint8, _ uint64) {}
-func (g *wavAudioGenerator) Backend() string                                     { return "ntaudio/wav" }
-func (g *wavAudioGenerator) Preset() string                                      { return g.preset }
-func (g *wavAudioGenerator) TempoBPM() float64                                   { return 0 }
+func (g *wavAudioGenerator) PushLiveNotes(_ liveNoteMessage) {}
+func (g *wavAudioGenerator) Backend() string                 { return "ntaudio/wav" }
+func (g *wavAudioGenerator) Preset() string                  { return g.preset }
+func (g *wavAudioGenerator) TempoBPM() float64               { return 0 }

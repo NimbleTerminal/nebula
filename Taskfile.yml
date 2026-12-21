@@ -8,7 +8,7 @@ env:
 
 vars:
   EXE: '{{if eq OS "windows"}}.exe{{end}}'
-  WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps ./examples/m16-spatial-wall ./examples/m17-shader-scene ./examples/m18-camera ./examples/m19-audio
+  WASM_PKGS: . ./nodes ./studio ./mcp ./cmd/nebula ./examples/m1-hn-spec ./examples/m2-hn-runtime ./examples/m3-fourth-node ./examples/m4-wasm-hn ./examples/m5-hot-reload ./examples/m6-editor ./examples/m7-mcp ./examples/m8-gpu-3d ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps ./examples/m16-spatial-wall ./examples/m17-shader-scene ./examples/m18-camera ./examples/m19-audio ./examples/m20-maxmsp
   GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
   GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
@@ -96,6 +96,7 @@ tasks:
         ./nodes:FuzzGPUShaderAndCameraPose
         ./nodes:FuzzCameraSource
         ./nodes:FuzzAudioNodes
+        ./nodes:FuzzMaxMSPNodes
     env:
       NEBULA_FUZZ_DURATION: '{{.DURATION}}'
     cmds:
@@ -126,6 +127,7 @@ tasks:
       - go build -mod=readonly -o bin/m17-shader-scene{{.EXE}} ./examples/m17-shader-scene
       - go build -mod=readonly -o bin/m18-camera{{.EXE}} ./examples/m18-camera
       - go build -mod=readonly -o bin/m19-audio{{.EXE}} ./examples/m19-audio
+      - go build -mod=readonly -o bin/m20-maxmsp{{.EXE}} ./examples/m20-maxmsp
 
   test:
     desc: Run the test suite under the race detector
@@ -166,7 +168,7 @@ tasks:
       GOOS: js
       GOARCH: wasm
     cmds:
-      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps ./examples/m16-spatial-wall ./examples/m17-shader-scene ./examples/m18-camera ./examples/m19-audio'
+      - 'go test -mod=readonly -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" . ./nodes ./studio ./mcp ./internal/wasmabi ./examples/m4-wasm-hn ./examples/m9-browser ./examples/m10-charts ./examples/m11-gpu-video ./examples/m12-inspector-tap ./examples/m13-rick-subtitles ./examples/m14-subgraphs ./examples/m15-layout-apps ./examples/m16-spatial-wall ./examples/m17-shader-scene ./examples/m18-camera ./examples/m19-audio ./examples/m20-maxmsp'
 
   build-wasm:
     desc: Build the browser Nebula Studio WebAssembly binary
@@ -194,6 +196,7 @@ tasks:
       - node scripts/smoke-wasm.mjs shader-lab
       - node scripts/smoke-wasm.mjs camera-fx
       - node scripts/smoke-wasm.mjs audio-fx
+      - node scripts/smoke-wasm.mjs max-msp
       - node scripts/smoke-wasm.mjs video-fx
       - node scripts/smoke-wasm.mjs lyric-fx
       - node scripts/smoke-wasm.mjs subgraphs
@@ -349,6 +352,11 @@ tasks:
     desc: Run the Milestone 19 audio & media probe (ntvideo + ntaudio SoundFont2/MIDI), FFT shader, and hot-reload walkthrough
     cmds:
       - go run ./examples/m19-audio
+
+  example-m20:
+    desc: Run the Milestone 20 Max/MSP/Jitter generative Euclidean sequencer, SVF dub delay, and vector scope walkthrough
+    cmds:
+      - go run ./examples/m20-maxmsp
 
   build-macos-camera:
     desc: Build and sign bin/NebulaCamera.app with native AVFoundation ntcamera-worker on macOS

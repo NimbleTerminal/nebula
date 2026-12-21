@@ -66,7 +66,7 @@ replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet
 | Package | Description |
 | --- | --- |
 | `nimbleterminal.dev/nebula` | Push-based, frame-synchronous `Engine`, `Catalog`, `Value`, columnar `Table`, stereo `AudioBuffer` (`audio/pcm`) & 3D `Scene` (`Camera3DPose`), fail-closed `Policy` (`net:*`, `fs:*`, `camera:*`, `audio:*`, `gpu` + SSRF dial guards), `NodeHost` WASI runtime (`Extism`/`wazero` & `JSNodeHost`), `GPURuntime` (`wgpu`, `naga` WGSL validation + CPU fallback), `SetTap` outlet probing, and surgical `Reload` / `WatchSpecFile`. |
-| `nimbleterminal.dev/nebula/nodes` | Built-in node catalog (`source/{http,timer,video,camera,media-probe,audio,subtitles}`, `transform/{hn-typesetter,filter,table,aggregate,audio-analyze,cue-sync,tuiffects,timeline-lfo,toggle,spatial-layout}`, `wasm/neomantra.hn-typesetter`, `gpu/{compute,shader,scene3d,filter}`, `surface/{layout,nthtml,ntcharts,image,video,audio,nt3d,log}`) plus embedded `graph/*` component `stdlib`. |
+| `nimbleterminal.dev/nebula/nodes` | Built-in node catalog (`source/{http,timer,metro,video,camera,media-probe,audio,subtitles}`, `transform/{hn-typesetter,filter,table,aggregate,step-seq,lfo,audio-delay,audio-analyze,cue-sync,tuiffects,timeline-lfo,toggle,spatial-layout}`, `wasm/neomantra.hn-typesetter`, `gpu/{compute,shader,scene3d,filter}`, `surface/{layout,nthtml,ntcharts,image,video,audio,nt3d,log}`) plus embedded `graph/*` component `stdlib`. |
 | `nimbleterminal.dev/nebula/studio` | Split-Pane Nebula Studio Bubble Tea v2 IDE (`studio.Model`) combining the live `ntnodegraph/editor` canvas, `ntlayout` responsive shell & draggable splitter, interactive 3D Viewer orbit/pan/zoom camera routing, `ntimgui` Parameter & Tap Dock, A/B wipe comparison, and `RemoteBridge` MCP co-editing. |
 | `nimbleterminal.dev/nebula/mcp` | Capability-gated Model Context Protocol server (`mcp.Server`, `FileStore`, `StudioStore`, loopback TCP & stdio transports) adding bounded `run` wave execution and live Studio patching onto `ntnodegraph/ngmcp`. |
 | `./cmd/nebula` | CLI tool (`run`, `edit`, `mcp`, `validate`, `catalog`, `fmt`, `diff`, `schema`, `version`). |
@@ -76,11 +76,12 @@ replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet
 Requires Go 1.27.0+ and [Task](https://taskfile.dev).
 
 ```sh
-# Build library, bin/nebula CLI, and all Milestone 1–19 examples
+# Build library, bin/nebula CLI, and all Milestone 1–20 examples
 task build
 
 # Launch interactive Split-Pane Nebula Studio or run milestone walkthroughs
 task studio
+task example-m20        # Max/MSP/Jitter [metro] -> Euclidean [step-seq] + [lfo] -> SF2 + SVF dub delay + Lissajous scope
 task example-m19        # ntvideo media probe/cover + ntaudio SoundFont2/MIDI -> FFT -> WGSL 3D stage
 task example-m18        # live camera capture (source/camera@1 via ntcamera) -> WGSL lens -> 3D stage
 task example-m17        # composable WGSL Shadertoy + lazy 3D Scene + Studio orbit camera
@@ -92,7 +93,7 @@ task example-m11        # GPU video compositor, chroma-key & 16-preset WGSL filt
 task example-m10        # columnar nebula.Table dataflow & ntcharts OHLCV/bar surfaces
 task example-m8         # zero-copy WebGPU compute, 3D nt3d diorama & bloom post-FX
 
-# Build, smoke-test, and serve client-side Browser Nebula Studio (11 presets, zero backend)
+# Build, smoke-test, and serve client-side Browser Nebula Studio (12 presets, zero backend)
 task build-wasm-site
 task serve-wasm-site    # http://127.0.0.1:8000/web/
 task record-demo        # re-record docs/media/demo.gif via ntrecord
@@ -159,6 +160,7 @@ edges:
 - [x] **Milestone 17 — 3D `Scene` values, composable WGSL `gpu/shader@1`, & 3D Viewer camera:** First-class `scene` (`scene<format>`) port type and immutable `nebula.Scene` (`NewScene`, `NewLazyScene`, `NormalizeToUnit`, `RenderPreviewFrame`), programmable Shadertoy-style `gpu/shader@1` (`ch0`..`ch2`, cycle-breaking `feedback`, pure-Go `naga` `ValidateWGSL` diagnostics on `error`, `FuzzGPUShaderAndCameraPose`), bounded `Camera3DPose` JSON wire contract, and presenter-aware Split-Pane Studio 3D Viewer mouse-drag orbit/pan/zoom routing (`examples/m17-shader-scene`, Browser Studio `shader-lab` preset, [design note](docs/design/2026-11-16-m17-scene-wgsl-shader-and-viewer-camera.md)).
 - [x] **Milestone 18 — Live camera capture (`source/camera@1` via `ntcamera`):** Capability-scoped `CameraHost` (`camera:<device>` / `camera:*`, `ErrDeviceBlocked`, host-only `--camera-worker`/`--camera-stage`), `source/camera@1` (`nodes/camera_source.go`, `FuzzCameraSource`) streaming RGBA8 frames across confined Linux V4L2 (`YUYV`/`UYVY`), macOS AVFoundation (`BGRA`), browser `getUserMedia` (`ntcamera/browser` with immediate `play=false` / `Close()` track release), and zero-capability `synth:bars` test signals directly into WGSL shaders and 3D stages (`examples/m18-camera`, Browser Studio `camera-fx` preset, [design note](docs/design/2026-11-18-m18-camera-source.md)).
 - [x] **Milestone 19 — Audio & media probe (`ntvideo` + `ntaudio`):** First-class immutable stereo `nebula.AudioBuffer` (`audio/pcm`) & fail-closed `AudioHost` (`audio:<device>` / `audio:*`, `ErrAudioBlocked`), `source/media-probe@1` (`ntvideo.Probe` tags/streams, `ntvideo.Cover` album art `frame<rgba8>`, `ntvideo.Waveform` loudness table + pure-Go WAV & `synth:*`), `source/audio@1` (`ntaudio/inst/sf2` SoundFont 2 + `seq.Sequencer` MIDI lookahead, live `note` JSON chord ring, WAV & oscillators), `transform/audio-analyze@1` (Hann radix-2 FFT `spectrum` table, beat detector, and `gpu/shader@1`-compatible `uniforms`), and `surface/audio@1` (stereo peak-hold VU/EQ monitor, RIFF WAVE export, browser WebAudio, and opt-in `-tags nebula_miniaudio` speaker output; `FuzzAudioNodes`, `examples/m19-audio`, Browser Studio `audio-fx` preset, [design note](docs/design/2026-12-21-m19-audio-and-media-probe.md)).
+- [x] **Milestone 20 — Max/MSP/Jitter generative control, SVF dub delay, & vector scope:** Master BPM/swing `source/metro@1`, `[live.step]`-style Euclidean polyrhythm & scale-quantized `transform/step-seq@1` (with live on-card LED step strips), tempo-locked `transform/lfo@1`, multi-channel live SoundFont 2 fan-in rack (`source/audio@1` `synth:live` with `prog`/`pan`), and trapezoidal resonant `[svf~]` + ping-pong tape dub delay `transform/audio-delay@1` driving a WGSL Lissajous CRT vector oscilloscope (`FuzzMaxMSPNodes`, `examples/m20-maxmsp`, Browser Studio `max-msp` preset, [design note](docs/design/2026-12-21-m20-maxmsp-generative-av.md)).
 
 ## Open Collaboration
 
@@ -166,15 +168,15 @@ Run `task ci` before submitting changes. It checks Go formatting, module
 tidiness, dependency checksums, `golangci-lint`, `govulncheck`, `go vet`,
 `CGO_ENABLED=0` and race-enabled unit tests, `GOOS=js GOARCH=wasm` builds and
 Node execution tests, headless Browser Nebula Studio smoke checks across all
-ten offline presets, reproducible WASI Preview 1 guest builds, third-party
-notices, and bounded fuzzing across all fourteen fuzz targets. It requires Go
+eleven offline presets, reproducible WASI Preview 1 guest builds, third-party
+notices, and bounded fuzzing across all fifteen fuzz targets. It requires Go
 1.27.0+, a C compiler for the race detector, [Task](https://taskfile.dev), and
 Node.js.
 
 ```sh
 task check              # vet, no-cgo & -race tests, js/wasm tests, site smoke checks, WASI guests & notices
 task lint               # golangci-lint across all packages
-task fuzz               # 14 fuzz targets, 5s each (override with DURATION=30s)
+task fuzz               # 15 fuzz targets, 5s each (override with DURATION=30s)
 task ci                 # full CI preflight matching GitHub Actions
 ```
 
