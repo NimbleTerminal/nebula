@@ -248,6 +248,7 @@ type Engine struct {
 	tapReplayNotifyCh  chan struct{}
 	stopCh             chan struct{}
 	stopOnce           sync.Once
+	doneCh             chan struct{} // closed once all nodes have been released
 	started            atomic.Bool
 
 	framesCount         atomic.Uint64
@@ -354,6 +355,7 @@ func NewEngine(spec *nodegraph.Spec, cat *Catalog, opts EngineOptions) (*Engine,
 		diagNotifyCh:       make(chan struct{}, 1),
 		tapReplayNotifyCh:  make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
+		doneCh:             make(chan struct{}),
 	}
 	if opts.OnTap != nil && !opts.Tap.isEmpty() {
 		eng.SetTap(opts.Tap, opts.OnTap)
@@ -526,11 +528,46 @@ func (e *Engine) closeGPU() error {
 	return e.gpuRuntime.Close()
 }
 
-// Stop requests graceful deterministic shutdown of a running Engine.
+// Stop requests graceful deterministic shutdown of a running Engine. It does
+// not wait for shutdown, and does not release the nodes of an Engine that was
+// never run; use Close for that.
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
 		close(e.stopCh)
 	})
+}
+
+// Close stops the Engine and returns once all of its nodes have been released.
+// Callers that construct an Engine but may not reach Run must call Close to
+// avoid leaking node resources. If the Engine was never run, Close closes its
+// nodes itself, returns the first close error, and any later Run returns
+// ErrEngineAlreadyRun; otherwise it waits for Run, which reports close errors.
+//
+// Close is idempotent and safe for concurrent use, but must not be called from
+// a node or an Engine callback, since those run while Run is still in progress.
+func (e *Engine) Close() error {
+	e.Stop()
+	if !e.started.CompareAndSwap(false, true) {
+		<-e.doneCh
+		return nil
+	}
+	defer close(e.doneCh)
+	return e.releaseNodes()
+}
+
+// releaseNodes closes all nodes in reverse topological order, then the owned
+// GPURuntime, returning the first error.
+func (e *Engine) releaseNodes() error {
+	var firstErr error
+	for i := len(e.topoOrder) - 1; i >= 0; i-- {
+		if err := e.nodes[e.topoOrder[i]].closeOnce(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := e.closeGPU(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // Inject synchronously emits val from (nodeID, outlet) into the running Engine
@@ -614,6 +651,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	if !e.started.CompareAndSwap(false, true) {
 		return ErrEngineAlreadyRun
 	}
+	defer close(e.doneCh)
 	defer e.Stop()
 
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -633,8 +671,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	for _, id := range e.topoOrder {
 		e.startSourceNode(runCtx, e.nodes[id], &sourceWG)
 	}
-
-	var loopErr error
 
 loop:
 	for {
@@ -689,17 +725,7 @@ loop:
 	sourceWG.Wait()
 	e.drainExitsAndDiags()
 
-	// Close all remaining nodes in reverse topological order.
-	for i := len(e.topoOrder) - 1; i >= 0; i-- {
-		nr := e.nodes[e.topoOrder[i]]
-		if err := nr.closeOnce(); err != nil && loopErr == nil {
-			loopErr = err
-		}
-	}
-	if err := e.closeGPU(); err != nil && loopErr == nil {
-		loopErr = err
-	}
-	return loopErr
+	return e.releaseNodes()
 }
 
 func (e *Engine) startSourceNode(runCtx context.Context, nr *nodeRuntime, sourceWG *sync.WaitGroup) {
