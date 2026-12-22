@@ -321,7 +321,7 @@ func collectPolicyIssues(spec *nodegraph.Spec, cat *nebula.Catalog, policy nebul
 	}
 	addIssuesFrom(spec)
 	if cat != nil {
-		if flat, _, err := nodegraph.Flatten(spec, cat.BaseRegistry(), cat.Library(), nodegraph.FlattenOptions{Backend: nebula.BackendProfile()}); err == nil && flat != nil {
+		if flat, _, err := nodegraph.Flatten(spec, cat.BaseRegistry(), cat.Library(), nodegraph.FlattenOptions{Backend: cat.BackendProfile()}); err == nil && flat != nil {
 			addIssuesFrom(flat)
 		}
 	}
@@ -486,7 +486,7 @@ func (s *Server) handleRun(ctx context.Context, rawArgs json.RawMessage) (ngmcp.
 
 	// Fail-closed static + capability verification BEFORE instantiating Engine.
 	if _, valErr := nodegraph.Validate(spec, s.catalog.Registry(), nodegraph.ValidateOptions{
-		Backend: nebula.BackendProfile(),
+		Backend: s.catalog.BackendProfile(),
 	}); valErr != nil {
 		return ngmcp.ErrorResult(valErr, map[string]any{
 			"target": effTarget,
@@ -525,7 +525,11 @@ func (s *Server) handleRun(ctx context.Context, rawArgs json.RawMessage) (ngmcp.
 		manualClk = nebula.NewManualClock(time.Time{})
 		clk = manualClk
 		stopOnce = false
-		runCatalog = quiescentSourcesCatalog(s.catalog)
+		var catErr error
+		runCatalog, catErr = quiescentSourcesCatalog(s.catalog)
+		if catErr != nil {
+			return ngmcp.ErrorResult(catErr, nil), nil
+		}
 	}
 
 	eng, err := nebula.NewEngine(spec, runCatalog, nebula.EngineOptions{
@@ -839,20 +843,34 @@ type passiveSourceNode struct{}
 func (passiveSourceNode) Close() error { return nil }
 
 // quiescentSourcesCatalog returns a derived Catalog with identical TypeDefs,
-// inlet hotness, and capability rules, while replacing autonomous source/*
-// background loops with passive placeholders so synthetic ManualClock "inject"
-// runs execute 100% deterministically without background polling races.
-func quiescentSourcesCatalog(base *nebula.Catalog) *nebula.Catalog {
+// inlet hotness, capability rules, and graph/* components, while replacing
+// autonomous source/* background loops with passive placeholders so synthetic
+// ManualClock "inject" runs execute 100% deterministically without background
+// polling races.
+func quiescentSourcesCatalog(base *nebula.Catalog) (*nebula.Catalog, error) {
 	derived := nebula.NewCatalog()
 	for _, desc := range base.Descriptors() {
-		if desc.TypeDef.ID.Namespace == nodegraph.NamespaceSource {
+		switch desc.TypeDef.ID.Namespace {
+		case nodegraph.NamespaceGraph:
+			continue // Registered from the component Library below.
+		case nodegraph.NamespaceSource:
 			desc.Factory = func(_ nebula.NodeInit) (nebula.Node, error) {
 				return passiveSourceNode{}, nil
 			}
 		}
-		_ = derived.Register(desc)
+		if err := derived.Register(desc); err != nil {
+			return nil, err
+		}
 	}
-	return derived
+	entries := base.Library().List()
+	components := make([]nebula.SubgraphSource, 0, len(entries))
+	for _, entry := range entries {
+		components = append(components, nebula.SubgraphSource{Spec: entry.Spec, Origin: entry.Origin})
+	}
+	if _, err := derived.RegisterSubgraphs(components); err != nil {
+		return nil, err
+	}
+	return derived, nil
 }
 
 type boundedBuffer struct {
