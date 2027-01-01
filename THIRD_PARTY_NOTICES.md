@@ -68,7 +68,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## charm.land/bubbletea/v2 v2.4.1
+## charm.land/bubbletea/v2 v2.4.2
 
 ```
 MIT License
@@ -94,7 +94,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## charm.land/lipgloss/v2 v2.1.1
+## charm.land/lipgloss/v2 v2.1.2
 
 ```
 MIT License
@@ -254,7 +254,7 @@ input-colour policy so the default behaviour stays upstream's.
 If you enjoy these effects, the credit belongs upstream, with ChrisBuilds.
 ```
 
-## github.com/NimbleMarkets/ntcharts/v2 v2.12.0
+## github.com/NimbleMarkets/ntcharts/v2 v2.13.0
 
 ```
 MIT License
@@ -450,7 +450,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## github.com/bits-and-blooms/bitset v1.30.0
+## github.com/bits-and-blooms/bitset v1.30.3
 
 ```
 Copyright (c) 2014 the bitset authors. All rights reserved.
@@ -508,7 +508,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/charmbracelet/x/ansi v0.12.1
+## github.com/charmbracelet/x/ansi v0.12.4
 
 ```
 MIT License
@@ -664,7 +664,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/dlclark/regexp2/v2 v2.14.0
+## github.com/dlclark/regexp2/v2 v2.19.0
 
 ```
 The MIT License (MIT)
@@ -1054,7 +1054,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/gogpu/gpucontext v0.32.1
+## github.com/gogpu/gpucontext v0.32.3
 
 ```
 MIT License
@@ -1106,7 +1106,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/gogpu/naga v0.22.11
+## github.com/gogpu/naga v0.22.12
 
 ```
 MIT License
@@ -1190,7 +1190,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/lucasb-eyer/go-colorful v1.4.1
+## github.com/lucasb-eyer/go-colorful v1.5.0
 
 ```
 Copyright (c) 2013 Lucas Beyer
@@ -1202,7 +1202,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## github.com/mattn/go-runewidth v0.0.33
+## github.com/mattn/go-runewidth v0.0.34
 
 ```
 The MIT License (MIT)
@@ -1288,7 +1288,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## github.com/neomantra/ultraviolet v0.0.0-20261214174418-9b407e825b29 (replaces github.com/charmbracelet/ultraviolet)
+## github.com/neomantra/ultraviolet v0.0.0-20261231014519-868b075fce4e (replaces github.com/charmbracelet/ultraviolet)
 
 ```
 MIT License
@@ -1314,7 +1314,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/neomantra/wgpu v0.0.0-20261213223344-84bcc0aa131c (replaces github.com/gogpu/wgpu)
+## github.com/neomantra/wgpu v0.0.0-20261231001708-26d2e1f81ad8 (replaces github.com/gogpu/wgpu)
 
 ```
 MIT License
@@ -1845,7 +1845,7 @@ wazero
 Copyright 2020-2023 wazero authors
 ```
 
-## github.com/xo/terminfo v1.3.1
+## github.com/xo/terminfo v1.7.0
 
 ```
 The MIT License (MIT)
@@ -1871,7 +1871,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## github.com/zkrebbekx/go-mermaid v0.1.6
+## github.com/zkrebbekx/go-mermaid v0.4.3
 
 ```
 MIT License
@@ -2391,7 +2391,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## nimbleterminal.dev/booba v0.15.0
+## nimbleterminal.dev/booba v0.16.1
 
 ```
 MIT License
@@ -2425,7 +2425,7 @@ The following files are under their respective licenses:
   * ./etc/booba.png remains **All Rights Reserved** by Neomantra Corp.  You may use it only in unmodified form and only as part of this project (e.g., in forks or distributions of the project).  You may **not** extract it for unrelated use, modify it, or redistribute it separately without explicit permission.
 ```
 
-## nimbleterminal.dev/nt3d v0.16.1
+## nimbleterminal.dev/nt3d v0.17.0
 
 ```
 MIT License
@@ -2451,7 +2451,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntaudio v0.2.0
+## nimbleterminal.dev/ntaudio v0.3.0
 
 ```
 MIT License
@@ -2477,7 +2477,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntcamera v0.3.2
+## nimbleterminal.dev/ntcamera v0.4.0
 
 ```
 MIT License
@@ -2503,7 +2503,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntcanvas v0.3.1
+## nimbleterminal.dev/ntcanvas v0.4.0
 
 ```
 MIT License
@@ -2539,7 +2539,7 @@ them from the pinned modules with `task notices`. Generated runtime assets retai
 their upstream licenses.
 ```
 
-## nimbleterminal.dev/ntconfine v0.4.0
+## nimbleterminal.dev/ntconfine v0.5.0
 
 ```
 Copyright (c) 2026 Neomantra Corp. All rights reserved.
@@ -3243,7 +3243,7 @@ For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
 ```
 
-## nimbleterminal.dev/ntconfine/pkg/confine v0.4.1-0.20261215032301-16898ad98e11
+## nimbleterminal.dev/ntconfine/pkg/confine v0.5.0
 
 ```
 MIT License
@@ -3324,7 +3324,7 @@ The Go reference fonts (`Go-*.ttf`, `GoMono-*.ttf`) are unused and carry their
 own license in `LICENSE.gofont`.
 ```
 
-## nimbleterminal.dev/ntgpuimage v0.7.0
+## nimbleterminal.dev/ntgpuimage v0.8.0
 
 ```
 MIT License
@@ -3350,7 +3350,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/nthtml v0.10.1
+## nimbleterminal.dev/nthtml v0.12.0
 
 ```
 MIT License
@@ -3376,7 +3376,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntimgui v0.4.0
+## nimbleterminal.dev/ntimgui v0.5.0
 
 ```
 MIT License
@@ -3402,7 +3402,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntlayout v0.2.0
+## nimbleterminal.dev/ntlayout v0.3.0
 
 ```
 MIT License
@@ -3428,7 +3428,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntmediabox v0.4.0
+## nimbleterminal.dev/ntmediabox v0.8.0
 
 ```
 Copyright (c) 2026 Neomantra Corp. All rights reserved.
@@ -4132,7 +4132,7 @@ For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
 ```
 
-## nimbleterminal.dev/ntmediabox/pkg/mediabox v0.4.0
+## nimbleterminal.dev/ntmediabox/pkg/mediabox v0.8.0
 
 ```
 MIT License
@@ -4158,7 +4158,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntnodegraph v0.2.2
+## nimbleterminal.dev/ntnodegraph v0.3.0
 
 ```
 MIT License
@@ -4184,7 +4184,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/ntpicture v0.3.2
+## nimbleterminal.dev/ntpicture v0.4.0
 
 ```
 MIT License
@@ -4237,7 +4237,7 @@ these two fixtures. Animation decoder/player source and baseline tests are
 also adapted from Gloss under the same MIT license.
 ```
 
-## nimbleterminal.dev/ntsvg v0.7.0
+## nimbleterminal.dev/ntsvg v0.8.0
 
 ```
 MIT License
@@ -4263,7 +4263,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## nimbleterminal.dev/nttypeset v0.4.0
+## nimbleterminal.dev/nttypeset v0.6.1
 
 ```
 MIT License
@@ -4313,7 +4313,7 @@ Review the copies in `web/licenses/` against the pinned booba runtime's
 for gloss, Copyright (c) 2026 Neomantra Corp. It carries no third-party notice.
 ```
 
-## nimbleterminal.dev/ntvideo v0.9.0
+## nimbleterminal.dev/ntvideo v0.12.1
 
 ```
 MIT License
