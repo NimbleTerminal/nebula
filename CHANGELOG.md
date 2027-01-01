@@ -2,7 +2,10 @@
 
 All notable changes to `nebula` are documented in this file (standalone `ntnodegraph` and `ntlayout` changes are tracked in `nimbleterminal.dev/ntnodegraph/CHANGELOG.md` and `nimbleterminal.dev/ntlayout/CHANGELOG.md`).
 
-## [Unreleased]
+## v0.1.0 (2027-01-01)
+
+The first tagged release: the runtime, node catalog, Studio, MCP server and CLI
+built over milestones 1 to 20, listed below newest first.
 
 ### Changed (2027-01-01 — Dependencies)
 - **Requires Go 1.27** (`toolchain go1.27.5` for builds), and builds against the latest tags of the NimbleTerminal modules: `booba` v0.16.1, `nt3d` v0.17.0, `ntaudio` v0.3.0, `ntcamera` v0.4.0, `ntfonts` v0.3.1, `ntgpuimage` v0.8.0, `nthtml` v0.12.0, `ntimgui` v0.5.0, `ntlayout` v0.3.0, `ntmediabox` v0.8.0, `ntnodegraph` v0.3.0, `ntpicture` v0.4.0, `nttypeset` v0.6.1, `ntvideo` v0.12.1, and `ntcharts/v2` v2.13.0, with Bubble Tea v2.4.2, Lip Gloss v2.1.2, `gogpu/wgpu` v0.35.15, and `gogpu/naga` v0.22.12.

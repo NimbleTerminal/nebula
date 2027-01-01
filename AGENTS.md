@@ -56,3 +56,12 @@ and `ntlayout` (`nimbleterminal.dev/ntlayout` in `../ntlayout`).
   3. A concise design note in `docs/design/` recording decisions and rejected
      alternatives.
 - Keep `README.md`, `CHANGELOG.md`, and `AGENTS.md` aligned with the codebase.
+
+## Releases
+
+- Give `CHANGELOG.md` a section for the version, `## vX.Y.Z (YYYY-MM-DD)`, and
+  run `task ci`. The tag is the whole release, and a pushed tag never moves.
+- Depend on released tags of the NimbleTerminal modules. Keep the `wgpu` and
+  `ultraviolet` `replace` lines on the forks that the pinned `nt3d` uses, and
+  the copies in `README.md` in step with `go.mod`.
+- Don't commit, push, tag or release unless asked.
