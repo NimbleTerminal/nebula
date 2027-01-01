@@ -6,12 +6,6 @@ DUAL LICENSE NOTICE:
    NimbleTerminal Open-Source Linking Exception (AGPLv3 Section 7) below; OR
 2. A Commercial OEM & Enterprise License from Neomantra Corp. (see LICENSE-COMMERCIAL.md).
 
-NOTE ON `internal/nodegraph`:
-Files under `internal/nodegraph` carry an explicit `SPDX-License-Identifier: MIT`
-header and are separately licensed under the MIT License (see
-`internal/nodegraph/LICENSE`) in preparation for standalone extraction as
-`nimbleterminal.dev/ntnodegraph`.
-
 -------------------------------------------------------------------------------
 NIMBLETERMINAL OPEN-SOURCE LINKING EXCEPTION (AGPLv3 SECTION 7)
 

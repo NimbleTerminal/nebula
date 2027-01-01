@@ -7,8 +7,6 @@ Copyright (c) 2026 Neomantra Corp. All rights reserved.
 1. **The GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**, subject to the **NimbleTerminal Open-Source Linking Exception (AGPLv3 Section 7)** in [`LICENSE`](LICENSE); **OR**
 2. **A Commercial OEM & Enterprise Runtime License** from **Neomantra Corp.**
 
-*(Note: `internal/nodegraph` is licensed under the MIT License — see [`internal/nodegraph/LICENSE`](internal/nodegraph/LICENSE) — in preparation for extraction into standalone `nimbleterminal.dev/ntnodegraph`.)*
-
 ---
 
 ## When a Commercial License Is Required
