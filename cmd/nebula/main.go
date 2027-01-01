@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,20 @@ import (
 	"nimbleterminal.dev/ntnodegraph/editor"
 )
 
-var version = "dev"
+// version is what `nebula version` and the MCP server report.
+var version = func() string {
+	info, _ := debug.ReadBuildInfo()
+	return buildVersion(info)
+}()
+
+// buildVersion is the module version Go recorded in the binary: the release tag
+// for a build of a tagged checkout, or "dev" when none was recorded.
+func buildVersion(info *debug.BuildInfo) string {
+	if info == nil || info.Main.Version == "" || info.Main.Version == "(devel)" {
+		return "dev"
+	}
+	return info.Main.Version
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
