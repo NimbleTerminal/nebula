@@ -2,6 +2,14 @@
 
 All notable changes to `nebula` are documented in this file (standalone `ntnodegraph` and `ntlayout` changes are tracked in `nimbleterminal.dev/ntnodegraph/CHANGELOG.md` and `nimbleterminal.dev/ntlayout/CHANGELOG.md`).
 
+## v0.1.1 (2027-01-01)
+
+### Changed
+- Builds against `booba` v0.17.0 and Bubble Tea v2.5.0. Programs that embed Nebula keep the same `replace` lines.
+
+### Fixed
+- Browser Nebula Studio no longer freezes its tab when a graph takes longer to draw a frame than the time between its ticks (`booba` v0.17.0).
+
 ## v0.1.0 (2027-01-01)
 
 The first tagged release: the runtime, node catalog, Studio, MCP server and CLI

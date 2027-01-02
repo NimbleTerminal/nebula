@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	charm.land/bubbles/v2 v2.2.2
-	charm.land/bubbletea/v2 v2.4.2
+	charm.land/bubbletea/v2 v2.5.0
 	charm.land/lipgloss/v2 v2.1.2
 	github.com/Gaurav-Gosain/tuiffects v0.7.1
 	github.com/NimbleMarkets/ntcharts/v2 v2.13.0
@@ -22,7 +22,7 @@ require (
 	github.com/tetratelabs/wazero v1.12.0
 	gitlab.com/gomidi/midi/v2 v2.3.24
 	golang.org/x/image v0.49.0
-	nimbleterminal.dev/booba v0.16.1
+	nimbleterminal.dev/booba v0.17.0
 	nimbleterminal.dev/nt3d v0.17.0
 	nimbleterminal.dev/ntaudio v0.3.0
 	nimbleterminal.dev/ntcamera v0.4.0
