@@ -55,6 +55,13 @@ try {
     output += bubbletea_read();
   }
   assert.ok(output.includes('NEBULA STUDIO'), `${preset}: initial Nebula Studio frame rendered`);
+
+  // The query is a command of its own, so it can arrive after the first frame.
+  phase = 'osc-7501-query';
+  while (!output.includes('\x1b]7501;?')) {
+    await delay(10);
+    output += bubbletea_read();
+  }
   assert.ok(output.includes('\x1b]7501;?'), `${preset}: queries OSC 7501 action support`);
 
   // Answer OSC 7501 capability probe and verify published Terminal Actions.
